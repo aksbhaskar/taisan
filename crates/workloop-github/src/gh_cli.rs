@@ -95,6 +95,54 @@ fn valid_marker(marker: &str) -> bool {
     !marker.is_empty() && !marker.contains("-->")
 }
 
+/// Spawn retries granted on `ETXTBSY`: `execve` refuses a program
+/// file whose inode any process still holds open for writing — a
+/// just-staged stub shared across the test suite's inherited fd
+/// table, or a `gh`/`git` binary mid-deploy. The transient clears in
+/// milliseconds, so a short bounded retry inside the call's own
+/// deadline clears it rather than classifying a phantom launch
+/// refusal; a genuinely busy program still surfaces once the budget
+/// is spent. The same bound `workloop-exec`'s bounded exchange
+/// already applies.
+const ETXTBSY_RETRIES: u32 = 10;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Whether `error` is `ETXTBSY` — the exec'd inode held open for
+/// writing. Unix-only; other platforms never take the retry arm.
+#[cfg(unix)]
+fn is_etxtbsy(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_etxtbsy(_: &std::io::Error) -> bool {
+    false
+}
+
+/// `spawn()` with the ETXTBSY retry above, bounded by the call's
+/// deadline: a retry fires only while its delay still fits inside
+/// it. Every other spawn error — and the error left when the retry
+/// budget is spent — returns to the caller immediately.
+fn spawn_with_retry(
+    mut spawn: impl FnMut() -> std::io::Result<Child>,
+    deadline: Instant,
+) -> std::io::Result<Child> {
+    let mut retries = ETXTBSY_RETRIES;
+    loop {
+        match spawn() {
+            Err(error)
+                if is_etxtbsy(&error)
+                    && retries > 0
+                    && Instant::now() + ETXTBSY_RETRY_DELAY < deadline =>
+            {
+                retries -= 1;
+                std::thread::sleep(ETXTBSY_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The raw result of one `gh` invocation, before trait-level
 /// classification. `http_status` is parsed from `gh`'s stderr
 /// diagnostic and is `None` for transport-level failures (spawn,
@@ -242,7 +290,12 @@ impl GhCliApi {
         body: Option<&serde_json::Value>,
         token_override: Option<&ResolvedCredential>,
     ) -> Result<GhOutput, ApiError> {
-        let effective = self.effective_timeout(&format!("gh api {}", args.join(" ")))?;
+        let label = format!("gh api {}", args.join(" "));
+        let effective = self.effective_timeout(&label)?;
+        // One deadline for the whole call: spawn retries and the
+        // bounded wait spend the same budget, so a retry can consume
+        // authorized runtime but never extend it.
+        let deadline = Instant::now() + effective;
         let mut command = Command::new(&self.gh);
         command.arg("api").args(args);
         if let Some(hostname) = &self.hostname {
@@ -261,16 +314,16 @@ impl GhCliApi {
         if body.is_some() {
             command.arg("--input").arg("-");
         }
-        let mut child = command
+        command
             .stdin(if body.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| ApiError::Refused {
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_with_retry(|| command.spawn(), deadline).map_err(|e| ApiError::Refused {
                 reason: format!("gh spawn failed: {e}"),
             })?;
         // The stdin payload write runs on its own thread: a child
@@ -287,7 +340,7 @@ impl GhCliApi {
                 }
             })
         });
-        self.wait_bounded(&mut child, effective, &format!("gh api {}", args.join(" ")))
+        self.wait_bounded(&mut child, deadline, &label)
     }
 
     /// Spawn `program` directly — no `api` prefix — for the calls the
@@ -302,6 +355,7 @@ impl GhCliApi {
     ) -> Result<GhOutput, ApiError> {
         let label = format!("{} {}", program.display(), args.join(" "));
         let effective = self.effective_timeout(&label)?;
+        let deadline = Instant::now() + effective;
         let mut command = Command::new(program);
         command.args(args);
         if let Some(vars) = env {
@@ -310,15 +364,15 @@ impl GhCliApi {
                 command.env(key, value);
             }
         }
-        let mut child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| ApiError::Refused {
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_with_retry(|| command.spawn(), deadline).map_err(|e| ApiError::Refused {
                 reason: format!("{label} spawn failed: {e}"),
             })?;
-        self.wait_bounded(&mut child, effective, &label)
+        self.wait_bounded(&mut child, deadline, &label)
     }
 
     /// The per-call ceiling: the read window's deadline when one is
@@ -338,25 +392,24 @@ impl GhCliApi {
         }
     }
 
-    /// Wait for `child` under `effective`, draining both pipes on
-    /// reader threads into shared buffers while it runs: output larger
-    /// than the OS pipe buffer would otherwise block the child
-    /// mid-write. The call never blocks on join — a descendant
-    /// surviving the kill can hold a pipe open, so readers get only a
-    /// short flush grace. `label` names the invocation in failure
-    /// reasons; a timeout is [`ApiError::Unknown`] — the effect may
-    /// have landed.
+    /// Wait for `child` under the call's `deadline` — the same anchor
+    /// the spawn retries spent — draining both pipes on reader
+    /// threads into shared buffers while it runs: output larger than
+    /// the OS pipe buffer would otherwise block the child mid-write.
+    /// The call never blocks on join — a descendant surviving the
+    /// kill can hold a pipe open, so readers get only a short flush
+    /// grace. `label` names the invocation in failure reasons; a
+    /// timeout is [`ApiError::Unknown`] — the effect may have landed.
     fn wait_bounded(
         &self,
         child: &mut Child,
-        effective: Duration,
+        deadline: Instant,
         label: &str,
     ) -> Result<GhOutput, ApiError> {
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
         let stdout_reader = spawn_drain(child.stdout.take(), MAX_OUTPUT, &stdout_buf);
         let stderr_reader = spawn_drain(child.stderr.take(), MAX_OUTPUT, &stderr_buf);
-        let deadline = Instant::now() + effective;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -1754,5 +1807,85 @@ mod tests {
         ] {
             assert_eq!(basic64(input.as_bytes()), expected);
         }
+    }
+
+    /// #526: `spawn_with_retry` retries only `ETXTBSY` and only while
+    /// its delay still fits the deadline. The injected spawn closure
+    /// is the production seam — `run_as`/`run_plain` hand it
+    /// `|| command.spawn()` — so the fabricated error stream
+    /// exercises the loop itself, not a copy of it.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_retry_succeeds_after_a_transient_etxtbsy() {
+        let mut attempts = 0u32;
+        let mut child = spawn_with_retry(
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+                } else {
+                    Command::new("true").spawn()
+                }
+            },
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("a transient ETXTBSY must be retried through to success");
+        assert_eq!(attempts, 3, "two failures then the retried spawn");
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// A non-ETXTBSY spawn error is not retried: it surfaces on the
+    /// first attempt, and an ETXTBSY that outlives the retry budget
+    /// surfaces as the last spawn error — never swallowed, never
+    /// reclassified.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_retry_surfaces_other_errors_and_a_spent_budget() {
+        let mut attempts = 0u32;
+        let err = spawn_with_retry(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+            },
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1, "ENOENT is not the retried transient");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+
+        let mut attempts = 0u32;
+        let err = spawn_with_retry(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            },
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap_err();
+        assert_eq!(
+            attempts,
+            ETXTBSY_RETRIES + 1,
+            "the initial spawn plus every granted retry"
+        );
+        assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
+    }
+
+    /// When the delay would cross the call's deadline no retry
+    /// fires — a retry may spend the budget, never extend it.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_retry_never_sleeps_past_the_deadline() {
+        let mut attempts = 0u32;
+        let err = spawn_with_retry(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            },
+            // A deadline closer than one retry delay.
+            Instant::now() + Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1, "no retry fits inside the deadline");
+        assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
     }
 }

@@ -1357,3 +1357,186 @@ fn git_transport_spawn_failure_is_a_definite_refusal() {
         "a spawn failure never reached the host: {err:?}"
     );
 }
+
+// ----------------------------------------------------------------------
+// #526: ETXTBSY spawn retry — the CI flake's real mechanism
+// ----------------------------------------------------------------------
+
+/// Issue #526: holding the stub open for write makes every execve of
+/// its inode fail `ETXTBSY` — the same `i_writecount > 0` the CI
+/// flake hit through a sibling test's inherited fd. `Some(file)` is
+/// the held fd the caller drops inside the retry window; `None`
+/// means this platform produced no execve refusal for the held inode
+/// (macOS: a script execs through its interpreter, and a held-open
+/// binary image is SIGKILLed rather than refused — a different
+/// mechanism the retry contract does not cover), so there is nothing
+/// for the test to retry through.
+fn hold_stub_busy(path: &Path) -> Option<fs::File> {
+    let hold = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let probe = std::process::Command::new(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match probe {
+        Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => Some(hold),
+        Err(_) => None,
+        Ok(mut child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// `run_as`: the `gh api` spawn retries a transient ETXTBSY. Success
+/// is impossible while the fd is held, so an elapsed time past the
+/// hold window proves the call retried rather than succeeding first
+/// try.
+#[test]
+fn run_as_retries_etxtbsy_until_the_program_file_is_closed() {
+    let dir = tempdir("etxtbsy-run-as");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo/git/ref/heads/b) echo '{"object":{"sha":"aaa111"}}' ;;
+esac
+"#,
+    );
+    let Some(hold) = hold_stub_busy(&gh) else {
+        return;
+    };
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(hold);
+    });
+    let start = std::time::Instant::now();
+    let mut api = GhCliApi::with_gh(&gh);
+    let head = api.read_branch(&repository(), "b").unwrap();
+    let elapsed = start.elapsed();
+    releaser.join().unwrap();
+    assert_eq!(head, Some("aaa111".to_string()));
+    assert!(
+        elapsed >= std::time::Duration::from_millis(100),
+        "success was impossible while the fd was held ~150ms — the call must have retried: {elapsed:?}"
+    );
+    assert_eq!(
+        calls(&dir).lines().count(),
+        1,
+        "a refused execve never reaches the stub: {}",
+        calls(&dir)
+    );
+}
+
+/// `run_plain`: the same held-write-fd repro on the direct-program
+/// spawn site — the object transport's `git merge-base --is-ancestor`
+/// is the first `git` spawn the guarded write makes.
+#[test]
+fn run_plain_retries_etxtbsy_until_the_program_file_is_closed() {
+    let dir = tempdir("etxtbsy-run-plain");
+    let gh = stub_gh_for_push(&dir);
+    let git = stub_git(&dir, "exit 0\n");
+    let store = dir.join("handoff-repo.git");
+    fs::create_dir_all(&store).unwrap();
+    let Some(hold) = hold_stub_busy(&git) else {
+        return;
+    };
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(hold);
+    });
+    let start = std::time::Instant::now();
+    let mut api = GhCliApi::with_gh(gh)
+        .with_git(&git)
+        .with_git_transport(&store);
+    let head = api
+        .write_ref(&repository(), "b", "new000", Some("expected111"))
+        .unwrap();
+    let elapsed = start.elapsed();
+    releaser.join().unwrap();
+    assert_eq!(head, "new000");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(100),
+        "success was impossible while the fd was held ~150ms — the call must have retried: {elapsed:?}"
+    );
+    let argv = git_calls(&dir);
+    assert!(
+        argv.contains("merge-base --is-ancestor") && argv.contains(" push "),
+        "both git spawns landed once the retry cleared: {argv}"
+    );
+}
+
+/// An ETXTBSY that outlives the retry budget still classifies as a
+/// definite spawn refusal — the fd never drops, the deadline gates
+/// the retries, and the error surfaces as `Refused`, unchanged.
+#[test]
+fn etxtbsy_past_the_retry_budget_is_still_a_definite_refusal() {
+    let dir = tempdir("etxtbsy-exhausted");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo/git/ref/heads/b) echo '{"object":{"sha":"aaa111"}}' ;;
+esac
+"#,
+    );
+    // The fd is never released; retries exhaust inside ~250ms.
+    let Some(_hold) = hold_stub_busy(&gh) else {
+        return;
+    };
+    let mut api = GhCliApi::with_gh(&gh);
+    let err = api.read_branch(&repository(), "b").unwrap_err();
+    assert!(
+        matches!(err, ApiError::Refused { .. }),
+        "a permanently busy program file is a spawn refusal: {err:?}"
+    );
+    assert!(
+        calls(&dir).is_empty(),
+        "no attempt ever reached the stub: {}",
+        calls(&dir)
+    );
+}
+
+/// INV-003: spawn retries spend the *same* call budget the wait
+/// enforces — the deadline is anchored once at call time, not
+/// re-anchored after spawn. The fd is released at HOLD_MS so spawn
+/// succeeds mid-call; the stub then sleeps 30s. If `wait_bounded`
+/// still added a fresh `effective` at spawn success, the call would
+/// return at HOLD_MS + TIMEOUT_MS; sharing one deadline returns it at
+/// TIMEOUT_MS.
+#[test]
+fn spawn_retry_spends_the_wait_budget_under_the_same_deadline() {
+    const HOLD_MS: u64 = 150;
+    const TIMEOUT_MS: u64 = 350;
+    let dir = tempdir("etxtbsy-shared-deadline");
+    let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
+    let Some(hold) = hold_stub_busy(&gh) else {
+        return;
+    };
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(HOLD_MS));
+        drop(hold);
+    });
+    let start = std::time::Instant::now();
+    let mut api = GhCliApi::with_gh(&gh).with_timeout(std::time::Duration::from_millis(TIMEOUT_MS));
+    let err = api.read_branch(&repository(), "b").unwrap_err();
+    let elapsed = start.elapsed();
+    releaser.join().unwrap();
+    assert!(
+        matches!(err, ApiError::Unknown { .. }),
+        "the child is killed when the shared deadline lands: {err:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(HOLD_MS + TIMEOUT_MS),
+        "a re-anchored wait would extend the call past the hold window: {elapsed:?}"
+    );
+    assert_eq!(
+        calls(&dir).lines().count(),
+        1,
+        "the retry cleared once and the stub ran: {}",
+        calls(&dir)
+    );
+}
