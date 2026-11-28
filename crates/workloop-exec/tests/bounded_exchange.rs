@@ -158,20 +158,22 @@ fn exchange_deadline_terminates_the_process_group() {
         "expected Deadline, got {err:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(5));
-    // The whole group must be gone: no process may still carry the
-    // recorded pgid.
-    let pgid: i32 = std::fs::read_to_string(&pgid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if group_member_count(pgid) == 0 {
-            break;
+    // The deadline kill can land before the fixture's first line
+    // runs — under load the child loses the race against its own
+    // `echo $$ > pgid`, so the marker may never exist. Absence is not
+    // a failure: a leader that died before recording its pgid never
+    // spawned the `sleep` children, so nothing is left to check. When
+    // the marker did materialize, the whole group must be gone — no
+    // process may still carry the recorded pgid.
+    if let Some(pgid) = read_pgid_marker(&pgid_file) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if group_member_count(pgid) == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "process group {pgid} survived");
+            std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(Instant::now() < deadline, "process group {pgid} survived");
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -373,11 +375,9 @@ fn exchange_nonzero_exit_still_sweeps_same_group_stragglers() {
         matches!(err, ExchangeError::Exit { .. }),
         "expected Exit, got {err:?}"
     );
-    let pgid: i32 = std::fs::read_to_string(&pgid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    // Exit(3) is only reported after the leader ran `exit 3`, past
+    // the marker write — the pgid cannot be absent here.
+    let pgid = read_pgid_marker(&pgid_file).expect("leader exited past the marker write");
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if group_member_count(pgid) == 0 {
@@ -430,6 +430,23 @@ fn exchange_reports_uncertain_descendants_as_unknown() {
     );
     // Bounded: the drain grace, not the child's lifetime, decides.
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// Poll `path` briefly for the fixture's recorded pgid, returning it
+/// once the file holds a complete line. `None` means the marker never
+/// materialized — the bound killed the child before the write, so no
+/// group state remains to observe.
+fn read_pgid_marker(path: &Path) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let parsed = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| contents.trim().parse::<i32>().ok());
+        if parsed.is_some() || Instant::now() >= deadline {
+            return parsed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Count processes whose process group id equals `pgid`.
