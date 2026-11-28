@@ -10,15 +10,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
-use workloop_core::domain::sha256_hex;
+use workloop_core::domain::{ExecutionId, InvocationId, InvocationRole, sha256_hex};
 use workloop_core::executor::{
     EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCommandV1, ExecutorIdentity, ExecutorReceiptV1,
     OperationKind, endpoint_identity_digest, executor_canonical_json, launch_config_digest,
 };
 use workloop_core::identity::AdapterId;
 use workloop_core::ports::ProbeOutcome;
+use workloop_core::provenance::{SelfEffectAuthority, checkpoint_effect_digest};
+use workloop_core::worker_v2::{
+    GoalRef, RequestBase, RequestBudget, RequiredCapabilities, SpecRef, TaskBody,
+    WORKER_REQUEST_V2_FORMAT, WireRepository, WorkerRequestV2, WorkspaceGrant,
+};
 use workloop_exec::adapter::WorkerDeclaration;
 use workloop_exec::scripted::{ScriptedProcessControl, SpawnPlan};
+use workloop_exec::self_effect;
 use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::runner::item_digest;
@@ -1631,6 +1637,269 @@ fn a_fifo_out_member_is_refused_before_it_can_block() {
         json!({"stop_proof_receipt": receipt.receipt_digest}),
     )
     .expect("collect");
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+// ---------------------------------------------------------------------
+// Checkpoint flush self-effect gate
+// ---------------------------------------------------------------------
+
+const EXECUTION_ID: &str = "e-7";
+
+/// A parseable `taisan.worker.request/2` body — the stamp and gate
+/// read the staged request for the Execution/Invocation identity, so
+/// a checkpoint-bearing collect needs a real v2 body staged at
+/// prepare, not the minimal placeholder the other fixtures stage.
+fn checkpoint_request_body() -> Vec<u8> {
+    let repo = || WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: REQUEST_ID.into(),
+        invocation_id: INVOCATION_ID.into(),
+        request_digest: "0".repeat(64),
+        store_id: "store-fixture".into(),
+        work_id: "w-fixture".into(),
+        execution_id: EXECUTION_ID.into(),
+        role: InvocationRole::Coding,
+        repository: repo(),
+        base: RequestBase {
+            repository: repo(),
+            object: "0".repeat(40),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "0".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: "ws-w-fixture".into(),
+            mount: "/workspace".into(),
+            read_only: false,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: now_seconds() + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Coding,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::Coding {
+            goal: GoalRef {
+                body_ref: "goal-1".into(),
+                media_type: "text/markdown".into(),
+                bytes: 4,
+                digest: "0".repeat(64),
+            },
+            issues: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+        },
+    };
+    serde_json::to_vec(&request).expect("request serializes")
+}
+
+fn prepare_checkpoint(service: &ExecutorService, op: &str, deadline: i64) -> ExecutorReceiptV1 {
+    let config = launch_config(deadline);
+    let body = checkpoint_request_body();
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        json!({
+            "launch_config": config,
+            "launch_config_digest": launch_config_digest_of(&config),
+            "items": [
+                {
+                    "item_id": "request",
+                    "dest": "request",
+                    "path": "",
+                    "digest": item_digest(&body),
+                    "bytes": body.len(),
+                    "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+                }
+            ]
+        }),
+    )
+    .expect("prepare receipt parses")
+}
+
+/// Prepare → start → Worker writes report + checkpoint → stop → the
+/// first collect. Returns the collect receipt and the stop-proof
+/// digest a replayed collect names.
+fn drive_to_collected(fx: &Fixture, checkpoint: &[u8]) -> (ExecutorReceiptV1, String) {
+    let deadline = now_seconds() + 3600;
+    let receipt = prepare_checkpoint(&fx.service, "op-prepare", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out dir");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .expect("report");
+    std::fs::write(request_dir.join("out/checkpoint.json"), checkpoint).expect("checkpoint");
+    fx.port.exit_all(0);
+
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    (receipt, proof)
+}
+
+/// A replayed collect re-runs the serve-time gate against the durable
+/// collection — the checkpoint body is read back, stamped state is
+/// re-verified, and a tampered residue fails closed.
+fn collect_again(fx: &Fixture, op: &str, proof: &str) -> ExecutorReceiptV1 {
+    issue(
+        &fx.service,
+        op,
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect")
+}
+
+fn stamp_dir_of(fx: &Fixture) -> PathBuf {
+    fx.state
+        .request_path(REQUEST_ID)
+        .join(self_effect::SELF_EFFECT_DIR)
+}
+
+#[test]
+fn checkpoint_flush_gate_serves_the_lane_stamped_checkpoint() {
+    let fx = fixture("flush-gate-own");
+    let checkpoint = br#"{"stage":"settle","commit":"a"}"#;
+    let (receipt, _proof) = drive_to_collected(&fx, checkpoint);
+    assert_eq!(receipt.result["status"], "collected");
+    let item_ids: Vec<&str> = receipt.result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["item_id"].as_str().unwrap())
+        .collect();
+    assert!(item_ids.contains(&"checkpoint.json"));
+
+    // The collect-path stamp verifies under the single installation
+    // key at the state root — the same authority the serve-time gate
+    // loads.
+    let authority = self_effect::load_authority(fx.state.root())
+        .unwrap()
+        .expect("collect mints the state-root key");
+    self_effect::verify_checkpoint(
+        &stamp_dir_of(&fx),
+        &authority,
+        &ExecutionId(EXECUTION_ID.into()),
+        &InvocationId(INVOCATION_ID.into()),
+        INVOCATION_ID,
+        checkpoint,
+    )
+    .expect("the checkpoint stamp binds the served body");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_a_missing_stamp() {
+    let fx = fixture("flush-gate-missing");
+    let (receipt, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Residue of a crash between stamp and collect — or a deleted
+    // marker: the body stays unserved, fail closed.
+    let stamp = std::fs::read_dir(stamp_dir_of(&fx))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("one stamp file");
+    std::fs::remove_file(stamp).unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_a_non_binding_checkpoint_body() {
+    let fx = fixture("flush-gate-digest");
+    let (receipt, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Retained bytes that no longer match the stamped digest: the
+    // stamp never authenticates bytes it did not bind.
+    std::fs::write(
+        fx.state
+            .request_path(REQUEST_ID)
+            .join("out/checkpoint.json"),
+        br#"{"stage":"settle","commit":"tampered"}"#,
+    )
+    .unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_when_the_state_root_key_is_absent() {
+    let fx = fixture("flush-gate-nokey");
+    let (receipt, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Key material gone after the stamp landed (restore, migration):
+    // the read path never re-mints, and the placeholder authority
+    // cannot verify — fail closed, never serve unverifiable bytes.
+    std::fs::remove_file(fx.state.root().join(self_effect::SELF_EFFECT_KEY_FILE)).unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_a_forged_known_key_stamp() {
+    let fx = fixture("flush-gate-forged");
+    let checkpoint = br#"{"stage":"settle"}"#;
+    let (receipt, proof) = drive_to_collected(&fx, checkpoint);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Key material gone — and a stamp minted under the *published*
+    // placeholder key an attacker who can reach the stamp dir could
+    // compute: the gate's stand-in authority is freshly minted per
+    // call, so the forged MAC/key_id never verifies.
+    std::fs::remove_file(fx.state.root().join(self_effect::SELF_EFFECT_KEY_FILE)).unwrap();
+    let forged = SelfEffectAuthority::new("checkpoint-flush", [0; 32]).stamp(
+        &ExecutionId(EXECUTION_ID.into()),
+        &InvocationId(INVOCATION_ID.into()),
+        &format!("checkpoint:{INVOCATION_ID}"),
+        &checkpoint_effect_digest(checkpoint),
+    );
+    self_effect::write_stamp(&stamp_dir_of(&fx), &forged).unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
     assert_eq!(receipt.result["status"], "invalid");
     assert_eq!(receipt.result["reason"], "collection_invalid");
 }

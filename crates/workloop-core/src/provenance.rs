@@ -625,7 +625,6 @@ pub fn commit_message_with_writer_trailer(
     declared_writer: Option<&str>,
     operator: Option<&str>,
 ) -> String {
-    let mut out = message.trim_end_matches('\n').to_string();
     let mut trailers = Vec::new();
     if let Some(value) = declared_writer.and_then(trailer_value) {
         trailers.push(format!("{WRITER_TRAILER_KEY}: {value}"));
@@ -634,10 +633,18 @@ pub fn commit_message_with_writer_trailer(
         trailers.push(format!("{OPERATOR_TRAILER_KEY}: {value}"));
     }
     if trailers.is_empty() {
-        return out;
+        return message.to_string();
     }
-    if !out.is_empty() {
+    if message.trim_end_matches('\n').is_empty() {
+        return trailers.join("\n");
+    }
+    let mut out = message.to_string();
+    // The trailer block is separated from the body by one blank line —
+    // added only where the preserved bytes do not already carry it.
+    if !out.ends_with('\n') {
         out.push_str("\n\n");
+    } else if !out.ends_with("\n\n") {
+        out.push('\n');
     }
     out.push_str(&trailers.join("\n"));
     out
@@ -691,9 +698,19 @@ pub struct SelfEffectStamp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfEffectRefusal {
-    Format { found: String },
-    KeyId { found: String },
+    Format {
+        found: String,
+    },
+    KeyId {
+        found: String,
+    },
     Mac,
+    /// The MAC verified but a bound field names a different mutation
+    /// than the caller observed — a stamp copied onto a mutation it was
+    /// not minted for, not a corrupted stamp.
+    Binding {
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for SelfEffectRefusal {
@@ -704,6 +721,9 @@ impl fmt::Display for SelfEffectRefusal {
                 write!(f, "self-effect key id {found:?} is not this authority")
             }
             Self::Mac => f.write_str("self-effect MAC does not verify"),
+            Self::Binding { field } => {
+                write!(f, "self-effect stamp does not bind this mutation's {field}")
+            }
         }
     }
 }
@@ -773,7 +793,9 @@ impl SelfEffectAuthority {
         }
     }
 
-    /// Verify a stamp against the exact mutation it must bind.
+    /// Verify a stamp against the exact mutation it must bind. A
+    /// verified MAC with a bound-field mismatch is `Binding`, not `Mac` —
+    /// the stamp is authentic but minted for a different mutation.
     pub fn verify_stamp(
         &self,
         stamp: &SelfEffectStamp,
@@ -783,12 +805,15 @@ impl SelfEffectAuthority {
         effect_digest: &str,
     ) -> Result<(), SelfEffectRefusal> {
         self.verify_mac(stamp)?;
-        if &stamp.execution_id != execution_id
-            || &stamp.invocation_id != invocation_id
-            || stamp.subject != subject
-            || stamp.effect_digest != effect_digest
-        {
-            return Err(SelfEffectRefusal::Mac);
+        for (field, bound) in [
+            ("execution_id", stamp.execution_id == *execution_id),
+            ("invocation_id", stamp.invocation_id == *invocation_id),
+            ("subject", stamp.subject == subject),
+            ("effect_digest", stamp.effect_digest == effect_digest),
+        ] {
+            if !bound {
+                return Err(SelfEffectRefusal::Binding { field });
+            }
         }
         Ok(())
     }

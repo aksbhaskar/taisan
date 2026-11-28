@@ -412,7 +412,7 @@ fn prepared_workspace_receipt_carries_a_self_effect_stamp() {
 
     let control = root.join("ws").join(".prepare");
     let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
-    let authority = self_effect::load_or_create_authority(&stamp_dir, "workspace-prepare").unwrap();
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
     let receipt_path = control.join(format!(
         "{}.receipt.json",
         workloop_exec::isolation::sanitize_key(&w.0)
@@ -429,6 +429,191 @@ fn prepared_workspace_receipt_carries_a_self_effect_stamp() {
         &digest,
     )
     .unwrap();
+}
+
+/// A stamp only ever binds the receipt bytes durable at the receipt
+/// path: residue left by a crash between commit and stamp — an absent
+/// stamp, or a stamp asserting other bytes — converges on the next
+/// reuse-path prepare instead of persisting a false binding.
+#[test]
+fn receipt_stamp_binds_only_durable_receipt_bytes() {
+    let root = tmp_root("receipt-stamp-converge");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _newer) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-converge", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let source = source(&root, &src);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+    let verify = || {
+        self_effect::verify_effect(
+            &stamp_dir,
+            &authority,
+            &e,
+            &InvocationId(request.invocation_id.clone()),
+            &subject,
+            &digest,
+        )
+    };
+
+    // Residue one: the receipt is durable but the stamp never landed.
+    self_effect::remove_stamp(&stamp_dir, &subject);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    verify().unwrap();
+
+    // Residue two: a stale stamp asserts bytes that are not the receipt
+    // on disk — the reuse path re-binds the durable bytes, it does not
+    // leave the false assertion standing.
+    self_effect::stamp_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        "stale-binding",
+    )
+    .unwrap();
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    verify().unwrap();
+
+    // A durable receipt re-encoded to a different byte shape still
+    // parses to the same receipt — the reuse path stamps the disk
+    // bytes, not a re-serialized copy.
+    let pretty =
+        serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            .unwrap();
+    std::fs::write(&receipt_path, &pretty).unwrap();
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    let stamp = self_effect::read_stamp(&stamp_dir, &subject)
+        .unwrap()
+        .expect("reuse still stamps");
+    let disk_bytes = std::fs::read(&receipt_path).unwrap();
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-workspace-receipt-v1", &disk_bytes),
+        "the stamp binds the durable receipt bytes, not a re-serialized copy"
+    );
+}
+
+/// A successor request that re-binds the receipt writes new durable
+/// bytes: any stamp asserting the earlier bytes is dropped before the
+/// new receipt lands, and the fresh stamp binds the receipt on disk —
+/// never the bytes it replaced.
+#[test]
+fn rewriting_a_receipt_replaces_a_stale_stamp() {
+    let root = tmp_root("receipt-stamp-rewrite");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-rewrite", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+
+    // A retried Execution's fresh Coding request: same Work, same pin,
+    // different durable identity — the receipt is rewritten.
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let second_request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &second_request);
+    sup.prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    self_effect::verify_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(second_request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .expect("the rewritten receipt's stamp binds the durable bytes");
+}
+
+/// Releasing a receipt removes its self-effect stamp too — the marker
+/// must not outlive the effect it bound.
+#[test]
+fn release_receipt_removes_the_stamp() {
+    let root = tmp_root("release-stamp");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, _e, rid, _r) = coding_fixture(&store, "p-release", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    assert!(
+        self_effect::read_stamp(&stamp_dir, &subject)
+            .unwrap()
+            .is_some()
+    );
+
+    workloop_exec::workspace::release_receipt(&root.join("ws"), &w.0);
+    assert!(
+        self_effect::read_stamp(&stamp_dir, &subject)
+            .unwrap()
+            .is_none(),
+        "the stamp is released with the receipt it bound"
+    );
+}
+
+/// A self-effect key that violates the `file:` credential acceptance
+/// rule fails prepare closed — the lane never stamps under a key it
+/// would refuse as secret material.
+#[test]
+fn prepare_refuses_a_non_owner_only_self_effect_key() {
+    let root = tmp_root("prepare-weak-key");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (_w, _e, rid, _r) = coding_fixture(&store, "p-weakkey", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    let control = root.join("ws").join(".prepare");
+    std::fs::create_dir_all(&control).unwrap();
+    let key_path = control.join(self_effect::SELF_EFFECT_KEY_FILE);
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+    std::fs::set_permissions(
+        &key_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+
+    assert!(
+        sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+            .is_err(),
+        "a group/world-readable self-effect key fails prepare"
+    );
 }
 
 #[test]

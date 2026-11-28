@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use workloop_core::domain::{ExecutionId, InvocationId};
 use workloop_core::provenance::{SelfEffectAuthority, checkpoint_effect_digest};
 use workloop_exec::self_effect::{
-    read_stamp, stamp_checkpoint, stamp_effect, verify_checkpoint, verify_effect,
+    SELF_EFFECT_KEY_FILE, load_authority, load_or_create_authority, read_stamp, stamp_checkpoint,
+    stamp_effect, verify_checkpoint, verify_effect,
 };
 
 fn tmp_root(tag: &str) -> PathBuf {
@@ -118,7 +119,7 @@ fn checkpoint_flush_stamp_binds_the_written_bytes() {
 }
 
 #[test]
-fn self_effect_stamp_write_refuses_a_symlink_slot() {
+fn self_effect_stamp_symlink_slot_is_refused_on_read_and_replaced_on_write() {
     let root = tmp_root("symlink");
     let authority = authority();
     let subject = "workspace:ws-w-1/receipt";
@@ -140,6 +141,30 @@ fn self_effect_stamp_write_refuses_a_symlink_slot() {
     assert!(
         read_stamp(&root, subject).is_err(),
         "a symlink at the stamp path is refused, never followed"
+    );
+    // The write side does not refuse the slot: the atomic rename
+    // replaces the planted link with the real stamp — the target is
+    // never written through and the outside file is untouched.
+    stamp_effect(
+        &root,
+        &authority,
+        &execution(),
+        &invocation(),
+        subject,
+        digest,
+    )
+    .unwrap();
+    assert!(
+        !std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the rename replaces the planted symlink with a regular stamp"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"{}");
+    assert_eq!(
+        read_stamp(&root, subject).unwrap().unwrap().subject,
+        subject
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -168,6 +193,84 @@ fn self_effect_stamp_read_refuses_an_oversized_file() {
         read_stamp(&root, subject).is_err(),
         "an oversized stamp is refused before parsing"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn self_effect_key_refuses_non_owner_only_modes() {
+    let root = tmp_root("key-mode");
+    let key_dir = root.join("keys");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let key_path = key_dir.join(SELF_EFFECT_KEY_FILE);
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+    std::fs::set_permissions(
+        &key_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(
+        load_authority(&key_dir).is_err(),
+        "a group/world-readable key file is refused, never accepted"
+    );
+    assert!(
+        load_or_create_authority(&key_dir).is_err(),
+        "a weak-mode key is refused, not silently replaced"
+    );
+    // The owner-only file the lane mints still loads.
+    std::fs::set_permissions(
+        &key_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(load_authority(&key_dir).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The `file:` credential rule also demands the key be owned by the
+/// effective user — proving it takes a file owned by another uid,
+/// which only root can stage. Run explicitly as root:
+/// `cargo test -p workloop-exec self_effect_key_refuses_a_non_owner_owned_file -- --ignored`.
+#[test]
+#[ignore = "requires root to chown the key file"]
+fn self_effect_key_refuses_a_non_owner_owned_file() {
+    assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
+    let root = tmp_root("key-owner");
+    let key_dir = root.join("keys");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let key_path = key_dir.join(SELF_EFFECT_KEY_FILE);
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+    std::fs::set_permissions(
+        &key_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    // Any uid other than 0 (the test's euid) is a foreign owner.
+    nix_chown(&key_path, 65534);
+    assert!(
+        load_authority(&key_dir).is_err(),
+        "a key owned by another uid is refused"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+fn nix_chown(path: &Path, uid: u32) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) }, 0);
+}
+
+#[test]
+fn load_authority_never_mints_a_key() {
+    let root = tmp_root("load-only");
+    let key_dir = root.join("keys");
+    // Read path on a missing directory: no key materializes.
+    assert!(load_authority(&key_dir).unwrap().is_none());
+    assert!(!key_dir.join(SELF_EFFECT_KEY_FILE).exists());
+    // Same for an existing but empty key directory.
+    std::fs::create_dir_all(&key_dir).unwrap();
+    assert!(load_authority(&key_dir).unwrap().is_none());
+    assert!(!key_dir.join(SELF_EFFECT_KEY_FILE).exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 

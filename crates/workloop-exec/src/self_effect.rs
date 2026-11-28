@@ -46,16 +46,59 @@ impl From<std::io::Error> for SelfEffectError {
     }
 }
 
-/// The installation-held self-effect key file kept beside the stamps.
+/// The installation-held self-effect key file. One key file exists per
+/// lane component scope — the executor's state root, the workspace
+/// lane's control area, or the remote endpoint's shared self-effects
+/// directory — never inside a worker-writable path.
 pub const SELF_EFFECT_KEY_FILE: &str = ".self-effect-key";
 
+/// The authority one key file yields. The key id is a tagged
+/// fingerprint of the key bytes — never a caller label — so every load
+/// site of the same key file produces the same authority: a stamp
+/// minted on one lane write path verifies under the same key loaded on
+/// another, and no call-site label can split a shared key into
+/// mismatched authorities.
+fn authority_from_key(key: [u8; 32]) -> SelfEffectAuthority {
+    SelfEffectAuthority::new(sha256_hex("self-effect-key-id-v1", &key), key)
+}
+
+/// An authority no persisted stamp can verify against — the stand-in a
+/// read path uses when the component's key file is absent. The key is
+/// minted fresh per call so a forgeable published-constant key (an
+/// all-zero or labeled placeholder) can never satisfy `verify_mac`: an
+/// absent key fails closed for real.
+pub fn placeholder_authority() -> SelfEffectAuthority {
+    let mut key = [0u8; 32];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .is_err()
+    {
+        // No RNG — still never a published constant: mix in
+        // process-unique material.
+        let seed = sha256_hex(
+            "self-effect-placeholder-v1",
+            format!(
+                "{}:{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )
+            .as_bytes(),
+        );
+        key.copy_from_slice(&seed.as_bytes()[..32]);
+    }
+    authority_from_key(key)
+}
+
 /// Load the installation's self-effect key, creating it once (mode 0600)
-/// when absent. The key lives in the lane-controlled directory, never in
-/// a worker-writable workspace path.
-pub fn load_or_create_authority(
-    dir: &Path,
-    key_id: &str,
-) -> Result<SelfEffectAuthority, SelfEffectError> {
+/// when absent. `dir` is the component's self-effect key directory —
+/// shared by every lane write path in that scope so a stamp minted on
+/// one path verifies under the same authority on another. The key lives
+/// in the lane-controlled directory, never in a worker-writable
+/// workspace path.
+pub fn load_or_create_authority(dir: &Path) -> Result<SelfEffectAuthority, SelfEffectError> {
     std::fs::create_dir_all(dir)?;
     let metadata = std::fs::symlink_metadata(dir)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -65,7 +108,7 @@ pub fn load_or_create_authority(
     }
     let path = dir.join(SELF_EFFECT_KEY_FILE);
     if let Some(key) = read_key(&path)? {
-        return Ok(SelfEffectAuthority::new(key_id, key));
+        return Ok(authority_from_key(key));
     }
     let mut key = [0u8; 32];
     {
@@ -92,19 +135,37 @@ pub fn load_or_create_authority(
         Ok(()) => {
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::File::open(dir).and_then(|handle| handle.sync_all());
-            Ok(SelfEffectAuthority::new(key_id, key))
+            Ok(authority_from_key(key))
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(&tmp);
             let key = read_key(&path)?
                 .ok_or_else(|| SelfEffectError::Invalid("self-effect key is absent".into()))?;
-            Ok(SelfEffectAuthority::new(key_id, key))
+            Ok(authority_from_key(key))
         }
         Err(error) => {
             let _ = std::fs::remove_file(&tmp);
             Err(error.into())
         }
     }
+}
+
+/// Load the installation's self-effect key without minting one — the
+/// read-path counterpart of [`load_or_create_authority`]. `None` only
+/// when the component's key file is absent; a refused key file is an
+/// error, never a silent `None`.
+pub fn load_authority(dir: &Path) -> Result<Option<SelfEffectAuthority>, SelfEffectError> {
+    let metadata = match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(SelfEffectError::Invalid(
+            "self-effect key directory is a symlink or not a directory".into(),
+        ));
+    }
+    Ok(read_key(&dir.join(SELF_EFFECT_KEY_FILE))?.map(authority_from_key))
 }
 
 fn read_key(path: &Path) -> Result<Option<[u8; 32]>, SelfEffectError> {
@@ -122,6 +183,23 @@ fn read_key(path: &Path) -> Result<Option<[u8; 32]>, SelfEffectError> {
         return Err(SelfEffectError::Invalid(
             "self-effect key is not a 32-byte regular file".into(),
         ));
+    }
+    #[cfg(unix)]
+    {
+        // Secret material at rest follows the `file:` credential rule:
+        // owned by the effective user with owner-only permissions.
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o077 != 0 {
+            return Err(SelfEffectError::Invalid(
+                "self-effect key permissions are not owner-only".into(),
+            ));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid {
+            return Err(SelfEffectError::Invalid(
+                "self-effect key is not owned by the effective user".into(),
+            ));
+        }
     }
     let mut file = std::fs::OpenOptions::new()
         .read(true)

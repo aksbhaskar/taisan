@@ -34,6 +34,7 @@ use workloop_exec::remote_prepare::{self, PrepareError, RemotePrepareLayout};
 use workloop_exec::remote_transfer::{
     self, TransferBound, TransferError, TransferStore, item_chunks,
 };
+use workloop_exec::self_effect;
 use workloop_exec::workspace::RepositorySource;
 use workloop_store::sqlite::SqliteStore;
 
@@ -389,16 +390,21 @@ fn rig(tag: &str) -> (Rig, String) {
     // managed workspace root is the second scoped root.
     let custody_root = root.join("exec/custody");
     let exec_transfers = TransferStore::new(custody_root.join("transfers"));
+    // One installation-held self-effects directory per endpoint —
+    // prepare and custody mint and verify under the same authority.
+    let self_effects = root.join("exec/self-effects");
     let rig = Rig {
         exec_prepare: RemotePrepareLayout {
             workspace_root: root.join("exec/ws"),
             io_root: custody_root.join("io"),
             scratch: root.join("exec/scratch"),
+            self_effects: self_effects.clone(),
         },
         custody: CustodyLayout {
             workspace_root: root.join("exec/ws"),
             custody_root: custody_root.clone(),
             transfers: exec_transfers.clone(),
+            self_effects,
         },
         collect_layout: RemoteCollectLayout {
             repository: handoff_repo.clone(),
@@ -842,6 +848,190 @@ fn a_coding_request_roundtrips_coordinator_to_executor_and_back() {
     assert_eq!(record.stop_proof, "stop-proof-digest");
     assert!(!record.report_truncated);
     assert_eq!(record.artifact_ids, vec![artifact_id]);
+}
+
+/// The endpoint's self-effects live in one installation-held
+/// directory: prepare receipts and checkpoint flushes mint under the
+/// same authority, and the remote receipt's subject/tag never claims
+/// the local workspace receipt's schema.
+#[test]
+fn remote_self_effects_share_one_endpoint_key() {
+    let (rig, base) = rig("self-effects");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    // The remote prepare receipt stamps under its own subject and
+    // digest tag — its four-field schema is not the local
+    // `workspace:` receipt's encoding, and no shared stamp dir can
+    // confuse the two.
+    let subject = format!("remote-workspace:ws-{}/receipt", seeded.work_id.0);
+    let stamp = self_effect::read_stamp(&rig.custody.self_effects, &subject)
+        .unwrap()
+        .expect("prepare stamps the endpoint's self-effects dir");
+    let receipt_bytes = std::fs::read(
+        rig.exec_prepare
+            .scratch
+            .join(format!("prepared-{}.json", seeded.work_id.0)),
+    )
+    .unwrap();
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-remote-prepare-receipt-v1", &receipt_bytes),
+    );
+    assert!(
+        self_effect::read_stamp(
+            &rig.custody.self_effects,
+            &format!("workspace:ws-{}/receipt", seeded.work_id.0),
+        )
+        .unwrap()
+        .is_none(),
+        "the remote receipt never claims the local schema's subject"
+    );
+
+    // The checkpoint flush minted at collection and the prepare
+    // receipt both verify under the endpoint's one key — the
+    // authority a consumer loads, whichever path it observes.
+    let checkpoint_body = br#"{"stage":"settle"}"#;
+    std::fs::write(prepared.out_dir.join("checkpoint.json"), checkpoint_body).unwrap();
+    worker_produce(&rig, &prepared, "dist/result.json", b"RESULT");
+    remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        "col-1",
+        CHUNK,
+    )
+    .unwrap();
+    let execution_id = ExecutionId(prepared.request.execution_id.clone());
+    let invocation_id = InvocationId(prepared.request.invocation_id.clone());
+    // One load of the endpoint key yields the single authority every
+    // stamp in this directory verifies under — no per-effect label
+    // splits it: the custody path's checkpoint stamp and the prepare
+    // path's receipt stamp verify under the same loaded authority.
+    let endpoint_authority =
+        self_effect::load_or_create_authority(&rig.custody.self_effects).unwrap();
+    self_effect::verify_effect(
+        &rig.custody.self_effects,
+        &endpoint_authority,
+        &execution_id,
+        &invocation_id,
+        &subject,
+        &sha256_hex("self-effect-remote-prepare-receipt-v1", &receipt_bytes),
+    )
+    .expect("a prepare-minted stamp verifies under the endpoint authority");
+    self_effect::verify_checkpoint(
+        &rig.custody.self_effects,
+        &endpoint_authority,
+        &execution_id,
+        &invocation_id,
+        &prepared.request.invocation_id,
+        checkpoint_body,
+    )
+    .expect("a custody-minted stamp verifies under the endpoint authority");
+}
+
+/// A replayed prepare reuses the durable receipt: the stamp binds the
+/// bytes on disk — a receipt file that parses identically but encodes
+/// differently must be stamped as it stands, not re-normalized into
+/// bytes the disk does not hold.
+#[test]
+fn remote_prepare_reuse_stamps_the_durable_receipt_bytes() {
+    let (rig, base) = rig("reuse-stamp");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![],
+        1 << 20,
+        1 << 20,
+    );
+    prepare_side(&rig, &seeded, "tr-in-1");
+
+    // Re-encode the durable receipt so its bytes differ while it still
+    // parses to the same receipt — the replay then proves the stamp
+    // tracks the durable encoding.
+    let receipt_path = rig
+        .exec_prepare
+        .scratch
+        .join(format!("prepared-{}.json", seeded.work_id.0));
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+
+    prepare_side(&rig, &seeded, "tr-in-2");
+
+    let disk_bytes = std::fs::read(&receipt_path).unwrap();
+    let subject = format!("remote-workspace:ws-{}/receipt", seeded.work_id.0);
+    let stamp = self_effect::read_stamp(&rig.custody.self_effects, &subject)
+        .unwrap()
+        .expect("the replayed prepare still stamps");
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-remote-prepare-receipt-v1", &disk_bytes),
+        "the stamp binds the durable receipt bytes, not a re-serialized copy"
+    );
+}
+
+/// A rewrite (non-reuse) drops the stamp asserting earlier bytes
+/// before the new receipt commits: a stale marker planted on the
+/// subject is replaced by one binding the fresh durable bytes, never
+/// left asserting bytes the disk no longer holds.
+#[test]
+fn remote_prepare_rewrite_replaces_a_stale_stamp() {
+    let (rig, base) = rig("rewrite-stamp");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![],
+        1 << 20,
+        1 << 20,
+    );
+    prepare_side(&rig, &seeded, "tr-in-1");
+
+    // A stale marker asserting bytes that are not the receipt — the
+    // residue a crash between commit and stamp would leave.
+    let subject = format!("remote-workspace:ws-{}/receipt", seeded.work_id.0);
+    let authority = self_effect::load_or_create_authority(&rig.custody.self_effects).unwrap();
+    self_effect::stamp_effect(
+        &rig.custody.self_effects,
+        &authority,
+        &ExecutionId(seeded.request.execution_id.clone()),
+        &InvocationId(seeded.invocation_id.clone()),
+        &subject,
+        "stale-binding",
+    )
+    .unwrap();
+    // Corrupt the durable receipt so the next prepare cannot reuse —
+    // it rebuilds and rewrites the receipt.
+    let receipt_path = rig
+        .exec_prepare
+        .scratch
+        .join(format!("prepared-{}.json", seeded.work_id.0));
+    std::fs::write(&receipt_path, b"not-a-receipt").unwrap();
+
+    prepare_side(&rig, &seeded, "tr-in-2");
+
+    let disk_bytes = std::fs::read(&receipt_path).unwrap();
+    let stamp = self_effect::read_stamp(&rig.custody.self_effects, &subject)
+        .unwrap()
+        .expect("rewrite re-stamps");
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-remote-prepare-receipt-v1", &disk_bytes),
+        "the rewritten receipt's stamp binds the durable bytes"
+    );
 }
 
 /// A zero-byte required artifact proves no bytes: remote verification

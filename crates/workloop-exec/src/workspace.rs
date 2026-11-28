@@ -305,11 +305,23 @@ fn write_receipt(
         f.write_all(&bytes).map_err(PreparationError::Io)?;
         f.sync_all().map_err(PreparationError::Io)?;
     }
+    // A stamp only ever binds the receipt bytes durable at the receipt
+    // path: drop any stamp naming earlier bytes before the new receipt
+    // lands, commit the receipt, then stamp what is on disk. A crash
+    // anywhere in this sequence leaves an honest unverifiable hold —
+    // never a stamp asserting bytes the disk does not hold.
+    let stamp_dir = control.join(SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{work_id}/receipt");
+    self_effect::remove_stamp(&stamp_dir, &subject);
+    if let Err(error) = std::fs::rename(&tmp, receipt_path(control, work_id)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PreparationError::Io(error));
+    }
+    fsync_dir(control)?;
     if let Some(stamp) = stamp {
-        let subject = format!("workspace:ws-{work_id}/receipt");
         let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
         self_effect::stamp_effect(
-            &control.join(SELF_EFFECT_DIR),
+            &stamp_dir,
             stamp.authority,
             stamp.execution_id,
             stamp.invocation_id,
@@ -318,8 +330,40 @@ fn write_receipt(
         )
         .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
     }
-    std::fs::rename(&tmp, receipt_path(control, work_id)).map_err(PreparationError::Io)?;
-    fsync_dir(control)
+    Ok(())
+}
+
+/// Re-stamp a reused receipt whose self-effect marker never landed or
+/// binds different bytes — the convergence the commit-then-stamp order
+/// cannot reach on a no-write path. A stamp already binding the durable
+/// receipt bytes stays: it may have been minted by an earlier Execution
+/// of this request, and that attribution is the truth.
+fn ensure_receipt_stamp(
+    control: &Path,
+    work_id: &str,
+    receipt_bytes: &[u8],
+    stamp: Option<ReceiptStamp<'_>>,
+) -> Result<(), PreparationError> {
+    let Some(stamp) = stamp else { return Ok(()) };
+    let stamp_dir = control.join(SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{work_id}/receipt");
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", receipt_bytes);
+    let io = |error: self_effect::SelfEffectError| {
+        PreparationError::Io(std::io::Error::other(error.to_string()))
+    };
+    match self_effect::read_stamp(&stamp_dir, &subject).map_err(io)? {
+        Some(existing) if existing.effect_digest == digest => Ok(()),
+        _ => self_effect::stamp_effect(
+            &stamp_dir,
+            stamp.authority,
+            stamp.execution_id,
+            stamp.invocation_id,
+            &subject,
+            &digest,
+        )
+        .map(|_| ())
+        .map_err(io),
+    }
 }
 
 fn rename_noreplace(from: &Path, to: &Path) -> Result<(), PreparationError> {
@@ -1274,9 +1318,8 @@ fn prepare_locked(
         }
         Err(e) => return Err(PreparationError::Io(e)),
     }
-    let stamp_authority =
-        self_effect::load_or_create_authority(&control.join(SELF_EFFECT_DIR), "workspace-prepare")
-            .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
+    let stamp_authority = self_effect::load_or_create_authority(&control)
+        .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
     let stamp_execution = ExecutionId(gate.request.execution_id.clone());
     let stamp_invocation = InvocationId(gate.request.invocation_id.clone());
     let receipt_stamp = ReceiptStamp {
@@ -1321,6 +1364,16 @@ fn prepare_locked(
                     &gate.head,
                     &gate.declared_artifacts,
                 )?;
+                // The reused receipt may carry no stamp — or a stale
+                // one — after a crash in a previous commit-then-stamp
+                // window; converge it under the same flock.
+                let control = control.clone();
+                let work_id = gate.work.id.0.clone();
+                // The stamp binds the receipt bytes durable at the
+                // receipt path — read them back rather than trusting a
+                // re-serialization to reproduce the same encoding.
+                let receipt_bytes = std::fs::read(receipt_path(&control, &gate.work.id.0))
+                    .map_err(PreparationError::Io)?;
                 revalidate(
                     store,
                     request_id,
@@ -1328,7 +1381,14 @@ fn prepare_locked(
                     handoff,
                     now_unix_seconds,
                     &gate,
-                    || Ok(()),
+                    move || {
+                        ensure_receipt_stamp(
+                            &control,
+                            &work_id,
+                            &receipt_bytes,
+                            Some(receipt_stamp),
+                        )
+                    },
                 )?;
             } else {
                 // A different durable request of the same Work may take

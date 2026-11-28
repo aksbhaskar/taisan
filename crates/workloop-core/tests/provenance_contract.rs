@@ -290,15 +290,49 @@ fn self_effect_stamp_is_bound_to_its_subject_and_digest() {
             .verify_stamp(&stamp, &execution, &invocation, "checkpoint:a", "digest-a")
             .is_ok()
     );
-    assert!(
-        authority
-            .verify_stamp(&stamp, &execution, &invocation, "checkpoint:b", "digest-a")
-            .is_err()
+    // A bound-field mismatch is `Binding`, not `Mac` — the MAC
+    // verified, so the stamp is authentic but minted for a different
+    // mutation.
+    assert_eq!(
+        authority.verify_stamp(&stamp, &execution, &invocation, "checkpoint:b", "digest-a"),
+        Err(SelfEffectRefusal::Binding { field: "subject" })
     );
-    assert!(
-        authority
-            .verify_stamp(&stamp, &execution, &invocation, "checkpoint:a", "digest-b")
-            .is_err()
+    assert_eq!(
+        authority.verify_stamp(&stamp, &execution, &invocation, "checkpoint:a", "digest-b"),
+        Err(SelfEffectRefusal::Binding {
+            field: "effect_digest"
+        })
+    );
+    assert_eq!(
+        authority.verify_stamp(
+            &stamp,
+            &ExecutionId("e-2".into()),
+            &invocation,
+            "checkpoint:a",
+            "digest-a"
+        ),
+        Err(SelfEffectRefusal::Binding {
+            field: "execution_id"
+        })
+    );
+    assert_eq!(
+        authority.verify_stamp(
+            &stamp,
+            &execution,
+            &InvocationId("inv-2".into()),
+            "checkpoint:a",
+            "digest-a"
+        ),
+        Err(SelfEffectRefusal::Binding {
+            field: "invocation_id"
+        })
+    );
+    // A tampered MAC stays `Mac` — the stamp itself is not authentic.
+    let mut forged = stamp.clone();
+    forged.mac = "00".repeat(32);
+    assert_eq!(
+        authority.verify_stamp(&forged, &execution, &invocation, "checkpoint:a", "digest-a"),
+        Err(SelfEffectRefusal::Mac)
     );
 }
 
