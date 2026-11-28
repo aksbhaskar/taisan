@@ -26,7 +26,8 @@ use workloop_core::executor::{
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
-    BranchState, Completeness, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact,
+    BranchState, Completeness, HostActionStatus, NormalizedEffectFact, Observation,
+    ObservationFact, RemoteFenceClass,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
 use workloop_core::store::{Effect, HostAction, HostActionIntent, Store};
@@ -1058,10 +1059,26 @@ fn remote_dispatch_resumes_after_crash_between_prepare_and_start() {
     assert!(recorded[1].receipt_body.is_none(), "start never answered");
     assert!(invocation_for(&rig.store, &seeded.request_id).is_none());
 
-    // Second pass: the recorded prepare receipt is adopted; only the
-    // recorded start command reaches the wire — verbatim.
+    // The deadline's durable anchor: admission committed the
+    // Execution's started timestamp at the first pass's own clock,
+    // so any later pass re-derives the identical binding from the
+    // recorded value — never from its own `now`.
+    assert_eq!(
+        rig.store
+            .transact(|tx| tx.execution(&seeded.execution_id))
+            .unwrap()
+            .and_then(|e| e.started_unix_seconds),
+        Some(NOW),
+        "admission anchors the deadline the resume must re-derive"
+    );
+
+    // Second pass, a later wall clock: the recorded prepare receipt
+    // is adopted; only the recorded start command reaches the wire —
+    // verbatim. The binding's deadline anchored at the Execution's
+    // recorded start, so the resumed pass re-derives the identical
+    // binding instead of refusing a different launch identity.
     factory.feed(vec![started()]);
-    sup.consume_requests(&rig.store, NOW).unwrap();
+    sup.consume_requests(&rig.store, NOW + 300).unwrap();
 
     let sent = factory.sent();
     assert_eq!(sent.len(), 3, "prepare, failed start, replayed start");
@@ -1097,6 +1114,87 @@ fn remote_start_refusal_is_placement_unavailable() {
         vec!["request.placement_unavailable".to_string()]
     );
     assert!(invocation_for(&rig.store, &seeded.request_id).is_none());
+}
+
+/// A binding whose sealed body no longer matches its digest is the
+/// `record_corrupt` fence `reconcile_once` emits — the production
+/// sweep fences the cursor durably instead of dropping the fault
+/// with the report the caller discards.
+#[test]
+fn corrupt_binding_in_the_sweep_fences_record_corrupt() {
+    let rig = rig("corrupt-binding");
+    let seeded = seed_remote_review(&rig, "remote-review-corrupt-binding");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    assert_eq!(factory.sent().len(), 2, "dispatch sent prepare+start");
+
+    // Tamper with the durable binding body — the digest no longer
+    // covers it, so `fields()` refuses the row on read.
+    let Rig {
+        store,
+        bodies,
+        source,
+        handoff_repo,
+        scratch,
+        root,
+        base,
+        head,
+    } = rig;
+    drop(store);
+    rusqlite::Connection::open(root.join("store.db"))
+        .unwrap()
+        .execute_batch("UPDATE executor_bindings SET binding_body=X'7b7d';")
+        .unwrap();
+    let rig = Rig {
+        store: SqliteStore::open(&root.join("store.db"), 1).unwrap(),
+        bodies,
+        source,
+        handoff_repo,
+        scratch,
+        root,
+        base,
+        head,
+    };
+
+    let report = drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        report.reconcile.fenced,
+        vec![(seeded.request_id.clone(), RemoteFenceClass::RecordCorrupt)]
+    );
+    assert_eq!(
+        factory.sent().len(),
+        2,
+        "a corrupt binding fences before any wire send"
+    );
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert_eq!(cursor.fenced_class.as_deref(), Some("record_corrupt"));
+    // The durable `RemoteFence` fact lands beside the cursor — the
+    // fenced cursor alone is never the whole signal.
+    let fence_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fence_facts, vec![RemoteFenceClass::RecordCorrupt]);
 }
 
 // =====================================================================
@@ -1241,6 +1339,297 @@ fn a_remote_review_finding_seals_the_round() {
         .unwrap();
     assert_eq!(occurrences.len(), 1);
     assert_eq!(occurrences[0].source_key, "find-1");
+}
+
+/// A finalized remote collection that omits the report member is the
+/// durable `invalid` row plus the `absent` report classification —
+/// never acknowledged, never wedged in the pending-report set, and a
+/// later pass repairs the same verdict silently.
+#[test]
+fn an_incomplete_remote_collection_is_invalid_and_never_acknowledged() {
+    let rig = rig("incomplete");
+    let seeded = seed_remote_review(&rig, "remote-review-incomplete");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    factory.feed(vec![collected(
+        "col-1",
+        &[("runtime.log", b"log tail", "worker")],
+    )]);
+
+    // Pass 1 proves the writer gone; pass 2 collects.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Absent".to_string()]
+    );
+    assert!(
+        !op_kinds(&rig.store, &seeded.request_id).contains(&OperationKind::Acknowledge)
+            && !factory
+                .sent()
+                .iter()
+                .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "an invalid collection is never acknowledged"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_report_invocations())
+            .unwrap()
+            .iter()
+            .all(|i| i.request_id != seeded.request_id),
+        "the report slot resolved; the invocation left the pending set"
+    );
+
+    // A later pass replays the terminal verdict silently — the same
+    // derived classification, still no acknowledge, no second row.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Absent".to_string()]
+    );
+    assert!(
+        !factory
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::Acknowledge)
+    );
+}
+
+/// A durable `invalid` collection whose sealed body fails
+/// verification is the same corruption class a bad binding is: the
+/// sweep fences `record_corrupt` durably and still resolves the
+/// report slot — never a discarded fault retried every pass while
+/// the invocation wedges in the pending set.
+#[test]
+fn a_corrupt_collection_fences_and_resolves_the_report_slot() {
+    let rig = rig("corrupt-collection");
+    let seeded = seed_remote_review(&rig, "remote-review-corrupt-collection");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    // Pass 1 proves the writer gone — the invocation is pending its
+    // report slot.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+
+    // A crash left a terminal `invalid` row whose sealed body no
+    // longer verifies — the crash window INV-005's repair pass serves.
+    rusqlite::Connection::open(rig.root.join("store.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO executor_collections \
+             (request_id, invocation_id, collection_id, collection_digest, \
+              collection_body, body_digest, state, invalid_reason, recorded_seq) \
+             VALUES (?1, ?2, 'col-corrupt', 'deadbeef', \
+              X'7b7d', 'corrupt', 'invalid', 'collection_incomplete', 1)",
+            rusqlite::params![seeded.request_id, invocation.id.0],
+        )
+        .unwrap();
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert_eq!(
+        cursor.fenced_class.as_deref(),
+        Some("record_corrupt"),
+        "a corrupt sealed row fences durably, not per-pass"
+    );
+    let fence_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fence_facts, vec![RemoteFenceClass::RecordCorrupt]);
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"collection_invalid\"] }".to_string()],
+        "the report slot resolves invalid — never absent over a corrupt row"
+    );
+    assert!(
+        !op_kinds(&rig.store, &seeded.request_id).contains(&OperationKind::Acknowledge)
+            && !factory
+                .sent()
+                .iter()
+                .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "a fenced invalid collection is never acknowledged"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_report_invocations())
+            .unwrap()
+            .iter()
+            .all(|i| i.request_id != seeded.request_id),
+        "the report slot resolved; the invocation left the pending set"
+    );
+
+    // A later pass stays silent — the fence stands and the report
+    // already resolved, so nothing re-derives or re-emits.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"collection_invalid\"] }".to_string()]
+    );
+    let fence_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fence_facts, vec![RemoteFenceClass::RecordCorrupt]);
+}
+
+/// A staging io fault while materializing receipt items is bounded
+/// retryable infrastructure — it writes no durable `invalid` row,
+/// and clearing the fault lets the recorded `collected` receipt land
+/// its collection on a later pass.
+#[test]
+fn a_transient_staging_fault_retries_the_collection() {
+    let rig = rig("staging-fault");
+    let seeded = seed_remote_review(&rig, "remote-review-staging-fault");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "success",
+        "completed",
+        vec![],
+    );
+    factory.feed(vec![
+        collected("col-1", &[("report.json", &report_body, "worker")]),
+        collected("col-1", &[("report.json", &report_body, "worker")]),
+        acknowledged(),
+    ]);
+
+    // Pass 1 proves the writer gone; the collection pass then wedges
+    // on a staging path that cannot be created.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    std::fs::create_dir_all(&rig.scratch).unwrap();
+    std::fs::write(rig.scratch.join("remote-collect"), b"blocked").unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "a transient fault persists no terminal row"
+    );
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert_eq!(cursor.consecutive_faults, 1);
+    assert!(
+        cursor.fenced_class.is_none(),
+        "a transient fault never fences"
+    );
+
+    // Clearing the fault lets the same receipt land its collection —
+    // the honest retry a terminal `invalid` row would have blocked.
+    std::fs::remove_file(rig.scratch.join("remote-collect")).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
 }
 
 /// Zero findings pass only with complete valid coverage: a

@@ -626,12 +626,24 @@ pub fn drive_remote(
                 Ok(f) => f,
                 Err(e) => {
                     // A corrupt binding row is reconcile's RecordCorrupt
-                    // fence; with no session the durable writer_state
-                    // read is all the pass can do — record the fault.
-                    report.reconcile.faults.push((
-                        binding.request_id.clone(),
-                        format!("binding failed verification: {e}"),
-                    ));
+                    // fence — emit it durably, the same arm
+                    // `reconcile_one_inner` runs: the fenced cursor is
+                    // what keeps this request closed on later passes,
+                    // and the report the caller discards is not it.
+                    if let Err(fence_err) = emit_fence(
+                        store,
+                        config,
+                        &binding.request_id,
+                        RemoteFenceClass::RecordCorrupt,
+                        &format!("executor binding failed verification: {e}"),
+                        now_unix_seconds,
+                        &mut report.reconcile,
+                    ) {
+                        report
+                            .reconcile
+                            .faults
+                            .push((binding.request_id.clone(), fence_err.to_string()));
+                    }
                     continue;
                 }
             };
@@ -728,9 +740,49 @@ fn drive_collection(
         return Ok(false);
     };
     let mut local_report = ReconcileReport::default();
-    let collection = store.transact(|tx| tx.executor_collection(request_id))?;
+    let collection = match store.transact(|tx| tx.executor_collection(request_id)) {
+        Ok(collection) => collection,
+        Err(StoreError::Internal { ref detail })
+            if detail.contains("failed integrity verification") =>
+        {
+            // A row the read-side digest check refuses is the same
+            // corruption class a bad binding is — fence durably and
+            // still resolve the report slot, rather than faulting
+            // into the discarded report every pass while the
+            // invocation wedges in the pending set.
+            fence_corrupt_collection(
+                store,
+                config,
+                &request,
+                &invocation,
+                &format!("executor collection failed verification: {detail}"),
+                now_unix_seconds,
+                &mut local_report,
+            )?;
+            return Ok(true);
+        }
+        Err(e) => return Err(e.into()),
+    };
     match collection.as_ref().map(|c| c.state) {
-        Some(ExecutorCollectionState::Acknowledged | ExecutorCollectionState::Invalid) => {
+        Some(ExecutorCollectionState::Acknowledged) => {
+            return Ok(true);
+        }
+        Some(ExecutorCollectionState::Invalid) => {
+            // A durable `invalid` row is terminal — never
+            // acknowledged, never recollected — but the invocation's
+            // report slot still resolves here: a pass that crashed
+            // between the row commit and the report emit repairs on
+            // this pass, deriving the identical classification from
+            // the sealed row.
+            emit_terminal_collection_report(
+                store,
+                config,
+                &request,
+                &invocation,
+                collection.as_ref().expect("matched Some"),
+                now_unix_seconds,
+                &mut local_report,
+            )?;
             return Ok(true);
         }
         Some(ExecutorCollectionState::Collected) => {
@@ -928,14 +980,14 @@ fn collect_items(
     let materialized =
         match materialize_receipt_items(&transfer_dir, &fields.limits, request_id, receipt) {
             Ok(m) => m,
-            Err(reason) => {
+            Err(MaterializeRefusal::Invalid(reason)) => {
                 record_terminal_collection(
                     store,
                     fields,
                     request_id,
                     invocation,
                     terminal,
-                    &reason,
+                    reason,
                     now_unix_seconds,
                 )?;
                 emit_remote_report(
@@ -944,13 +996,33 @@ fn collect_items(
                     request,
                     invocation,
                     ReportClassification::Invalid {
-                        reasons: vec![reason],
+                        reasons: vec![reason.to_string()],
                     },
                     None,
                     None,
                     now_unix_seconds,
                 )?;
                 return Ok(true);
+            }
+            // A staging io fault or a failed local digest is
+            // coordinator-side infrastructure — the same bounded
+            // retryable fault a `collect_remote` fault counts —
+            // never durable terminal evidence an honest retry would
+            // have to overwrite.
+            Err(MaterializeRefusal::Fault(detail)) => {
+                count_fault(
+                    store,
+                    config,
+                    request_id,
+                    &store.transact(|tx| tx.executor_reconcile(request_id))?,
+                    policy,
+                    max_faults,
+                    RemoteFenceClass::Unanswerable,
+                    &format!("collection materialization failed: {detail}"),
+                    now_unix_seconds,
+                    report,
+                )?;
+                return Ok(false);
             }
         };
 
@@ -1021,6 +1093,23 @@ fn collect_items(
         }
     };
 
+    // A durable `invalid` collection resolves the report slot and is
+    // never acknowledged — the worker's own report classification
+    // never rides in as Present evidence over a row the contract
+    // calls terminal-invalid.
+    if collected.collection.state == ExecutorCollectionState::Invalid {
+        emit_terminal_collection_report(
+            store,
+            config,
+            request,
+            invocation,
+            &collected.collection,
+            now_unix_seconds,
+            report,
+        )?;
+        return Ok(true);
+    }
+
     // The report evidence: classify the receipt's report bytes
     // against the recorded request binding and retain them — a
     // replayed durable row still carries the receipt bytes for the
@@ -1071,8 +1160,6 @@ fn collect_items(
             now_unix_seconds,
         )?;
     }
-    let _ = collected;
-
     drive_acknowledge(
         store,
         config,
@@ -1324,6 +1411,103 @@ fn report_body_digest_marker(evidence: &Option<WorkerReportEvidence>) -> String 
         .unwrap_or_else(|| "absent".to_string())
 }
 
+/// A collection row that fails sealed verification — whether at the
+/// store's read-side integrity check or `record()`'s re-verify — is
+/// the same corruption class a bad binding is: fence it durably
+/// instead of faulting into the discarded report every pass, and
+/// still resolve the report slot as `collection_invalid` so the
+/// invocation leaves the pending-report set.
+fn fence_corrupt_collection(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    request: &InvocationRequest,
+    invocation: &Invocation,
+    detail: &str,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    emit_fence(
+        store,
+        config,
+        &request.request_id,
+        RemoteFenceClass::RecordCorrupt,
+        detail,
+        now_unix_seconds,
+        report,
+    )?;
+    emit_remote_report(
+        store,
+        config,
+        request,
+        invocation,
+        ReportClassification::Invalid {
+            reasons: vec!["collection_invalid".to_string()],
+        },
+        None,
+        None,
+        now_unix_seconds,
+    )
+}
+
+/// Emit the terminal `WorkerReport` classification a durable
+/// `invalid` collection resolves to — derived from the sealed row
+/// alone so the committing pass and every later repair pass emit the
+/// identical fact and `emit_remote_report`'s dedup replays it
+/// silently. A `collection_incomplete` row whose declared entries
+/// carried no report member is `Absent`; every other invalid reason
+/// names the closed token the row recorded. An invalid collection is
+/// never acknowledged and never produces `Present` evidence
+/// (`ExecutorCollectionState::Invalid`, contract §6).
+fn emit_terminal_collection_report(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    request: &InvocationRequest,
+    invocation: &Invocation,
+    collection: &ExecutorCollection,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let record = match collection.record() {
+        Ok(record) => record,
+        Err(e) => {
+            return fence_corrupt_collection(
+                store,
+                config,
+                request,
+                invocation,
+                &format!("executor collection failed verification: {e}"),
+                now_unix_seconds,
+                report,
+            );
+        }
+    };
+    let reason = collection
+        .invalid_reason
+        .clone()
+        .unwrap_or_else(|| "collection_invalid".to_string());
+    let has_report = record
+        .entries
+        .iter()
+        .any(|e| canonical_item_id(&e.item_id) == "report");
+    let classification = if reason == "collection_incomplete" && !has_report {
+        ReportClassification::Absent
+    } else {
+        ReportClassification::Invalid {
+            reasons: vec![reason],
+        }
+    };
+    emit_remote_report(
+        store,
+        config,
+        request,
+        invocation,
+        classification,
+        None,
+        None,
+        now_unix_seconds,
+    )
+}
+
 /// The items a `collected` receipt carried, staged into the
 /// canonical transfer layout `collect_remote` reads. Item ids are
 /// normalized from the endpoint's file-named vocabulary
@@ -1368,12 +1552,23 @@ fn canonical_item_id(endpoint_id: &str) -> &str {
     }
 }
 
+/// Why the receipt's inline items did not materialize — the same
+/// split `collect_remote`'s `ProducedRefusal` keeps. `Invalid` names
+/// the durable row's terminal closed reason — the declared item set
+/// itself is refused; `Fault` is transient coordinator-side
+/// infrastructure (staging io, local digest/manifest construction) —
+/// retryable, never persisted as invalid evidence.
+enum MaterializeRefusal {
+    Invalid(&'static str),
+    Fault(String),
+}
+
 fn materialize_receipt_items(
     transfer_dir: &Path,
     limits: &workloop_core::executor::ExecutorLimits,
     request_id: &str,
     receipt: &ExecutorReceiptV1,
-) -> Result<MaterializedCollection, String> {
+) -> Result<MaterializedCollection, MaterializeRefusal> {
     let items = receipt
         .result
         .get("items")
@@ -1381,7 +1576,7 @@ fn materialize_receipt_items(
         .cloned()
         .unwrap_or_default();
     if items.len() as u64 > limits.max_item_count {
-        return Err("limit_exceeded".into());
+        return Err(MaterializeRefusal::Invalid("limit_exceeded"));
     }
     let collection_id = receipt
         .result
@@ -1397,16 +1592,17 @@ fn materialize_receipt_items(
         let endpoint_id = item
             .get("item_id")
             .and_then(|i| i.as_str())
-            .ok_or_else(|| "collection_invalid".to_string())?;
+            .ok_or(MaterializeRefusal::Invalid("collection_invalid"))?;
         let item_id = canonical_item_id(endpoint_id);
         let raw = item
             .get("data_b64")
             .and_then(|d| d.as_str())
-            .ok_or_else(|| "collection_invalid".to_string())?;
-        let body = base64_decode(raw).map_err(|_| "collection_invalid".to_string())?;
+            .ok_or(MaterializeRefusal::Invalid("collection_invalid"))?;
+        let body =
+            base64_decode(raw).map_err(|_| MaterializeRefusal::Invalid("collection_invalid"))?;
         total = total.saturating_add(body.len() as u64);
         if total > limits.max_output_bytes {
-            return Err("limit_exceeded".into());
+            return Err(MaterializeRefusal::Invalid("limit_exceeded"));
         }
         let digest = item_content_digest(&body);
         if item
@@ -1415,7 +1611,7 @@ fn materialize_receipt_items(
             .and_then(|d| d.as_str())
             .is_some_and(|d| d != digest)
         {
-            return Err("collection_invalid".into());
+            return Err(MaterializeRefusal::Invalid("collection_invalid"));
         }
         let path = item
             .get("path")
@@ -1444,8 +1640,8 @@ fn materialize_receipt_items(
         });
         bodies.push((item_id.to_string(), body));
     }
-    let computed_digest =
-        collection_digest(&entries).map_err(|e| format!("collection digest: {e}"))?;
+    let computed_digest = collection_digest(&entries)
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection digest: {e}")))?;
     let collection_digest = receipt
         .result
         .get("collection_digest")
@@ -1453,18 +1649,19 @@ fn materialize_receipt_items(
         .unwrap_or_default()
         .to_string();
     if collection_digest != computed_digest {
-        return Err("collection_invalid".into());
+        return Err(MaterializeRefusal::Invalid("collection_invalid"));
     }
     // Stage the bodies where `collect_remote`'s `verified_item`
     // reads them: `items/<item_file_name(id)>` per item.
     let items_dir = transfer_dir.join("items");
-    std::fs::create_dir_all(&items_dir).map_err(|e| format!("collection staging: {e}"))?;
+    std::fs::create_dir_all(&items_dir)
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection staging: {e}")))?;
     for (item_id, body) in &bodies {
         std::fs::write(
             crate::remote_transfer::item_path(transfer_dir, item_id),
             body,
         )
-        .map_err(|e| format!("collection staging: {e}"))?;
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection staging: {e}")))?;
     }
     let manifest = ExecutorTransferV1::declared(
         format!("tr-out-{request_id}"),
@@ -1472,7 +1669,7 @@ fn materialize_receipt_items(
         PREPARE_CHUNK_BYTES,
         declared,
     )
-    .map_err(|e| format!("collection manifest refused: {e}"))?;
+    .map_err(|_| MaterializeRefusal::Invalid("collection_invalid"))?;
     Ok(MaterializedCollection {
         manifest,
         collection_id,

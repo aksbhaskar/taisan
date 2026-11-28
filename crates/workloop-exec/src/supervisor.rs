@@ -3022,15 +3022,20 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
-        // The binding's absolute deadline: dispatch time plus the
-        // Execution's authorized runtime budget — replayed commands
-        // keep the recorded fields, so a restart can never refund
-        // runtime (contract §8).
+        // The binding's absolute deadline anchors at the Execution's
+        // recorded start — written once at first dispatch — plus the
+        // authorized runtime budget: the same anchor the durable
+        // request body's `budget.deadline_unix_seconds` carries, so a
+        // replayed dispatch re-derives the identical binding and a
+        // restart can never refund runtime (contract §8).
         let deadline_unix_ms = store
             .transact(|tx| tx.execution(&request.execution_id))?
             .map(|e| {
-                now_unix_seconds
-                    .saturating_add(e.budget.runtime_limit_seconds as i64)
+                e.started_unix_seconds
+                    .unwrap_or(now_unix_seconds)
+                    .saturating_add(
+                        i64::try_from(e.budget.runtime_limit_seconds).unwrap_or(i64::MAX),
+                    )
                     .saturating_mul(1000)
             })
             .unwrap_or(now_unix_seconds.saturating_mul(1000));
@@ -4002,14 +4007,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
-    /// Retry report collection for resolved v2 Invocations whose
-    /// required process observations are durable but whose accepted
-    /// report fact is not. Normally `finish_invocation` collects inline
-    /// right after the terminal commit; this sweep only has work when a
-    /// pass crashed in that window. Collection re-checks the
-    /// launch-then-terminal gate and is idempotent, so an invocation
-    /// that never produced a readable report records `absent` once and
-    /// leaves the set.
     /// The remote-lifecycle step of one run-loop pass (#380): one
     /// session per bound endpoint drives reconcile for every durable
     /// executor binding, then `collect`/`acknowledge` for writers
@@ -4079,6 +4076,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
+    /// Retry report collection for resolved v2 Invocations whose
+    /// required process observations are durable but whose accepted
+    /// report fact is not. Normally `finish_invocation` collects inline
+    /// right after the terminal commit; this sweep only has work when a
+    /// pass crashed in that window. Collection re-checks the
+    /// launch-then-terminal gate and is idempotent, so an invocation
+    /// that never produced a readable report records `absent` once and
+    /// leaves the set.
     fn collect_deferred_reports_scoped(
         &self,
         store: &impl Store,
