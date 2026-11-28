@@ -326,11 +326,7 @@ impl ScriptedFactory {
     /// Feed the next sweep pass's answers — a shared script lets one
     /// endpoint answer across the passes the driver runs.
     fn feed(&self, answers: Vec<Value>) {
-        self.shared
-            .lock()
-            .unwrap()
-            .script
-            .extend(answers);
+        self.shared.lock().unwrap().script.extend(answers);
     }
 
     /// Drop the endpoint mid-flight: the shared flag makes every
