@@ -17,9 +17,12 @@
 use std::path::Path;
 
 use workloop_core::domain::{InvocationId, InvocationRequest};
-use workloop_core::store::{Store, StoreError, TxView};
+use workloop_core::executor::ExecutorLimits;
+use workloop_core::placement::BoundEndpoint;
+use workloop_core::store::{BodyCatalog, Store, StoreError, TxView};
 use workloop_core::worker_v2::WorkerRequestBody;
 
+use crate::remote_reconcile::RemoteTransport;
 use crate::request_v2::V2Dispatch;
 
 /// The durable-store surface the dispatch port records against:
@@ -33,6 +36,10 @@ pub trait RemoteStore {
         &self,
         f: &mut dyn FnMut(&mut dyn TxView) -> Result<(), StoreError>,
     ) -> Result<(), StoreError>;
+
+    /// The retained-body catalogue path exports resolve input refs
+    /// against — the same catalogue [`Store::body_catalog`] exposes.
+    fn body_catalog(&self) -> &dyn BodyCatalog;
 }
 
 impl<S: Store + ?Sized> RemoteStore for S {
@@ -42,6 +49,28 @@ impl<S: Store + ?Sized> RemoteStore for S {
     ) -> Result<(), StoreError> {
         Store::transact(self, |tx| f(tx))
     }
+
+    fn body_catalog(&self) -> &dyn BodyCatalog {
+        Store::body_catalog(self)
+    }
+}
+
+/// A run of `RemoteStore::transact` that carries a value out of the
+/// erased closure — the read side of the port's store surface. The
+/// closure must be deterministic: the underlying store may run it
+/// more than once under serialization retry.
+pub fn remote_read<R>(
+    store: &dyn RemoteStore,
+    f: impl Fn(&mut dyn TxView) -> Result<R, StoreError>,
+) -> Result<R, StoreError> {
+    let mut out = None;
+    store.transact(&mut |tx| {
+        out = Some(f(tx)?);
+        Ok(())
+    })?;
+    out.ok_or_else(|| StoreError::Internal {
+        detail: "remote store read returned no value".into(),
+    })
 }
 
 /// The launch context one remote-bound request carries across the
@@ -61,6 +90,18 @@ pub struct RemoteLaunch<'a> {
     /// transferred input crosses as content-addressed bodies, never a
     /// coordinator path.
     pub scratch_root: &'a Path,
+    /// The approved isolation profile the remote run is bound to —
+    /// the endpoint refuses a prepare naming another.
+    pub profile_id: &'a str,
+    /// The absolute authorized-runtime deadline the binding records
+    /// (contract §8): every minted operation's remaining budget is
+    /// measured against it, and a restart can never refund runtime.
+    pub deadline_unix_ms: i64,
+    /// The finite per-Invocation bounds the binding seals — input,
+    /// output, item count, and operation timeout (contract §8's
+    /// "missing, zero, or unsupported required limit refuses
+    /// binding" set).
+    pub limits: &'a ExecutorLimits,
     pub now_unix_seconds: i64,
 }
 
@@ -87,15 +128,18 @@ pub struct RemoteDispatchOutcome {
 #[derive(Debug)]
 pub enum RemoteDispatchError {
     /// The bound endpoint cannot be reached or bound: the session
-    /// refused, a credential reference would not resolve, or the
+    /// refused, a credential reference would not resolve, the
+    /// endpoint typed a terminal refusal for the request, or the
     /// transport failed before the remote Invocation was proven
     /// started. The caller records a `placement_unavailable` dispatch
     /// refusal — a named Attention, never a local re-dispatch.
     Unavailable { detail: String },
     /// Coordinator-side infrastructure (store, filesystem, git)
-    /// failed before the verdict was reachable. The request stays
-    /// pending; the durable executor rows make a later pass a resume,
-    /// never a second remote start under a new identity.
+    /// failed before the verdict was reachable, or the wire answered
+    /// `unknown`/`unavailable` — an unproven outcome, never a
+    /// terminal refusal. The request stays pending; the durable
+    /// executor rows make a later pass a resume, never a second
+    /// remote start under a new identity.
     Fault(String),
 }
 
@@ -131,4 +175,17 @@ pub trait RemoteDispatch: Send + Sync {
         body: &WorkerRequestBody,
         launch: &RemoteLaunch<'_>,
     ) -> Result<RemoteDispatchOutcome, RemoteDispatchError>;
+
+    /// Open one authenticated session to a bound endpoint — the
+    /// channel the reconcile and collection drives run over after
+    /// dispatch. `Unavailable` names a session that could not be
+    /// established or authenticated; `Fault` names coordinator-side
+    /// infrastructure. The returned transport's responder incarnation
+    /// is the fencing input every operation on it is compared
+    /// against.
+    fn session(
+        &self,
+        endpoint: &BoundEndpoint,
+        now_unix_ms: i64,
+    ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError>;
 }

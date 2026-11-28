@@ -790,6 +790,8 @@ fn a_coding_request_roundtrips_coordinator_to_executor_and_back() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof-digest",
         NOW,
     )
@@ -891,6 +893,8 @@ fn an_empty_required_artifact_is_missing_not_present() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1021,6 +1025,8 @@ fn an_empty_blob_with_an_inconsistent_descriptor_is_corrupt() {
             &limits(),
             &seeded.request_id,
             &collection_id,
+            &assembled.digest,
+            None,
             "stop-proof",
             NOW,
         )
@@ -1407,6 +1413,8 @@ fn repeated_collection_replays_without_duplicating() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1423,6 +1431,8 @@ fn repeated_collection_replays_without_duplicating() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1550,6 +1560,8 @@ fn lost_acknowledgement_replays_the_tombstone() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1622,6 +1634,8 @@ fn lost_acknowledgement_replays_the_tombstone() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1672,6 +1686,8 @@ fn oversized_report_and_log_truncate_honestly() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1760,6 +1776,8 @@ fn a_foreign_handoff_manifest_is_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1835,6 +1853,8 @@ fn a_conflicting_collection_does_not_replay_the_durable_row() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1867,6 +1887,8 @@ fn a_conflicting_collection_does_not_replay_the_durable_row() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &changed.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1900,6 +1922,8 @@ fn a_conflicting_collection_does_not_replay_the_durable_row() {
         &limits(),
         &seeded.request_id,
         "col-other",
+        &renamed.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1968,6 +1992,8 @@ fn a_transient_fault_does_not_poison_the_collection() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1995,6 +2021,8 @@ fn a_transient_fault_does_not_poison_the_collection() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2206,6 +2234,8 @@ fn a_collection_without_a_report_records_incomplete() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2247,6 +2277,8 @@ fn a_collection_without_a_report_records_incomplete() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2302,6 +2334,8 @@ fn an_over_limit_collection_is_refused() {
         &tight,
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2368,6 +2402,8 @@ fn an_over_item_count_collection_is_refused() {
         &tight,
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2496,6 +2532,8 @@ fn an_empty_output_file_finalizes_and_collects() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2601,6 +2639,8 @@ fn an_invalid_collection_leaves_no_artifact_evidence() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2734,6 +2774,8 @@ fn an_existing_handoff_row_for_another_produced_is_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3131,6 +3173,8 @@ fn a_malformed_handoff_manifest_records_collection_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3195,6 +3239,22 @@ fn a_bundle_the_quarantine_refuses_records_collection_invalid() {
         .collect();
     assembled.manifest =
         ExecutorTransferV1::declared("tr-out-1", &collection_id, CHUNK, items).unwrap();
+    // The tampered body changes the declared entry set, so the
+    // collection identity changes with it — re-digest exactly as
+    // `assemble_collection` does over the shipped bytes.
+    assembled.digest = workloop_core::executor::collection_digest(
+        &assembled
+            .items
+            .iter()
+            .map(|i| workloop_core::executor::CollectionEntry {
+                item_id: i.item_id.clone(),
+                bytes: i.body.len() as u64,
+                content_digest: item_content_digest(&i.body),
+                source: i.source.clone(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let dir = ship_collection(&assembled, &rig.coord_transfers);
     let collected = remote_collect::collect_remote(
         &rig.store,
@@ -3204,6 +3264,8 @@ fn a_bundle_the_quarantine_refuses_records_collection_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3310,6 +3372,8 @@ fn a_noop_fix_is_nothing_produced() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3457,6 +3521,8 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         &limits(),
         &seeded.request_id,
         "col-other",
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3522,6 +3588,8 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )

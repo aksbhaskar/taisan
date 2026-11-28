@@ -241,6 +241,18 @@ impl<C: Read + Write> workloop_exec::remote_reconcile::RemoteTransport for Remot
         RemoteExecutor::session_incarnation(self)
     }
 
+    /// The protocol version `hello` selected — the verbatim session
+    /// value the durable binding seals.
+    fn protocol_version(&self) -> &str {
+        &self.view.protocol_version
+    }
+
+    /// The capability set the hello-reply declared — verbatim, so the
+    /// binding's `capabilities_digest` covers what was actually said.
+    fn capabilities(&self) -> &[String] {
+        &self.view.capabilities
+    }
+
     fn issue_recorded(
         &mut self,
         command: &ExecutorCommandV1,
@@ -250,5 +262,102 @@ impl<C: Read + Write> workloop_exec::remote_reconcile::RemoteTransport for Remot
                 detail: e.to_string(),
             }
         })
+    }
+}
+
+/// The framed channel over an `ssh` subprocess's stdio — the
+/// reference transport's client half (`docs/remote-executor-endpoint.md`
+/// §3): the endpoint's restricted-SSH forced command bridges stdio to
+/// the durable service's unix socket, so this side is a plain
+/// read/write stream. `-T` keeps ssh from requesting a pty and
+/// `BatchMode` refuses interactive authentication — an unattended
+/// coordinator never prompts. No remote command is supplied: the
+/// forced command the endpoint's authorized_keys entry pins is the
+/// only command a restricted session may run.
+struct SshChannel {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+}
+
+impl SshChannel {
+    fn spawn(host: &str, port: u16) -> std::io::Result<Self> {
+        let mut child = std::process::Command::new("ssh")
+            .args(["-T", "-o", "BatchMode=yes", "-p", &port.to_string(), host])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            // ssh diagnostics stay off the framed channel — stderr is
+            // inherited so an operator sees them, never a frame read.
+            .stderr(std::process::Stdio::inherit())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "ssh stdin not piped")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "ssh stdout not piped")
+        })?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+}
+
+impl Read for SshChannel {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stdout.read(buf)
+    }
+}
+
+impl Write for SshChannel {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stdin.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stdin.flush()
+    }
+}
+
+impl Drop for SshChannel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The production `RemoteSessionFactory`: resolve the bound
+/// descriptor's credential references, dial the endpoint over the
+/// configured transport (`ssh` is the only transport kind the
+/// placement contract admits), and run the adapter's
+/// handshake-plus-hello. Credential *values* exist only inside the
+/// resolved `CoordinatorEndpoint` — never in a durable row, log, or
+/// error string.
+pub struct SshSessionFactory;
+
+impl workloop_exec::remote_driver::RemoteSessionFactory for SshSessionFactory {
+    fn open(
+        &self,
+        endpoint: &workloop_core::placement::BoundEndpoint,
+        now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        let binding = CoordinatorEndpoint::resolve(endpoint).map_err(|detail| {
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable { detail }
+        })?;
+        let channel = SshChannel::spawn(&endpoint.host, endpoint.port).map_err(|e| {
+            workloop_exec::remote_dispatch::RemoteDispatchError::Fault(format!(
+                "ssh session channel: {e}"
+            ))
+        })?;
+        let executor = RemoteExecutor::connect(channel, &binding, now_unix_ms).map_err(|e| {
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: e.to_string(),
+            }
+        })?;
+        Ok(Box::new(executor))
     }
 }

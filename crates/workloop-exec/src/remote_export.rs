@@ -472,6 +472,38 @@ pub fn export_request_transfer(
     let body = store
         .transact(|tx| tx.worker_request_body(request_id))?
         .ok_or_else(|| invalid("no durable request body for remote export"))?;
+    export_items(
+        &body,
+        store.body_catalog(),
+        bodies,
+        source,
+        handoff_repo,
+        scratch,
+        transfer_id,
+        request_id,
+        chunk_size,
+    )
+}
+
+/// The body-level half of [`export_request_transfer`]: the remote
+/// dispatch driver calls it with the durable body it was handed —
+/// the erased store the port gives it cannot run the `Store`-typed
+/// reads the wrapper performs.
+///
+/// `collection_id` is the transfer's collection identity — the
+/// request id; `transfer_id` the transfer's own identity.
+#[allow(clippy::too_many_arguments)]
+pub fn export_items(
+    body: &workloop_core::worker_v2::WorkerRequestBody,
+    catalog: &dyn workloop_core::store::BodyCatalog,
+    bodies: &BodyStore,
+    source: &RepositorySource,
+    handoff_repo: Option<&Path>,
+    scratch: &Path,
+    transfer_id: &str,
+    collection_id: &str,
+    chunk_size: u64,
+) -> Result<ExportedTransfer, ExportError> {
     if !body.verifies() {
         return Err(ExportError::Refusal(DispatchRefusal::BodyCorrupt {
             detail: "durable request body fails verification".into(),
@@ -482,7 +514,7 @@ pub fn export_request_transfer(
             detail: format!("durable request body does not parse: {e}"),
         })
     })?;
-    if request.request_id != request_id {
+    if request.request_id != collection_id {
         return Err(invalid("durable request body names a different request"));
     }
     if request.base.repository != request.repository {
@@ -496,7 +528,6 @@ pub fn export_request_transfer(
         ));
     }
 
-    let catalog = store.body_catalog();
     let mut items = Vec::new();
     items.push(ExportedItem {
         item_id: REQUEST_ITEM.into(),
@@ -547,7 +578,7 @@ pub fn export_request_transfer(
 
     let manifest = ExecutorTransferV1::declared(
         transfer_id,
-        request_id,
+        collection_id,
         chunk_size,
         items
             .iter()
