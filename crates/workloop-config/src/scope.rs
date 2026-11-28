@@ -1,0 +1,540 @@
+//! Forbidden/allowed path matching for a Worker or operator scope.
+//!
+//! A path is matched after both lexical normalization (`.` / `..` /
+//! redundant separators) and physical resolution of the longest existing
+//! prefix (symlinked prefixes included). The same canonical form is used
+//! for the candidate and every configured entry, so an equivalent spelling
+//! cannot slip past a deny. A per-scope permission that overlaps a global
+//! forbidden rule is not silently allowed or denied: it produces the
+//! explicit [`PolicyConflictEscalation`](workloop_core::policy_conflict::PolicyConflictEscalation)
+//! record owned by Core.
+
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+use workloop_core::policy_conflict::PolicyConflictEscalation;
+
+/// The most path entries one scope may carry. A scope beyond the bound is
+/// refused before any filesystem work, never evaluated partially.
+pub const MAX_PATH_ENTRIES: usize = 1024;
+
+/// The most bytes one configured path entry may carry.
+pub const MAX_PATH_ENTRY_BYTES: usize = 4096;
+
+/// The most bytes one candidate path may carry.
+pub const MAX_PATH_BYTES: usize = 4096;
+
+/// What evaluating one candidate path against a scope concluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathDecision {
+    /// The path is permitted (either no allow-list is configured or an
+    /// allow entry matches) and no forbidden entry matches.
+    Allowed,
+    /// The path is not covered by the configured allow-list.
+    NotAllowed,
+    /// A global forbidden entry matches and no scoped permission overlaps.
+    Forbidden { rule: String },
+    /// A scoped permission and a global forbidden rule both match. The
+    /// caller must record the escalation; it must not retry verification
+    /// against the same unchanging pair.
+    Escalate(PolicyConflictEscalation),
+}
+
+impl PathDecision {
+    /// Whether the path may proceed.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+
+    /// Whether the decision requires an operator escalation record.
+    pub fn is_escalation(&self) -> bool {
+        matches!(self, Self::Escalate(_))
+    }
+}
+
+/// A root-relative scope. `allowed` entries widen the scope; `forbidden`
+/// entries are global and always dominate a matching `allowed` entry by
+/// escalating the conflict to an operator decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathScope {
+    root: PathBuf,
+    allowed: Vec<String>,
+    forbidden: Vec<String>,
+}
+
+impl PathScope {
+    /// Build a scope rooted at `root`. An empty `allowed` list means the
+    /// scope imposes no allow-list restriction; forbidden rules still
+    /// apply. `root` is canonicalized best-effort so a symlinked checkout
+    /// and its physical spelling compare as one tree.
+    pub fn new(root: impl Into<PathBuf>, allowed: Vec<String>, forbidden: Vec<String>) -> Self {
+        let root = absolute_root(&root.into());
+        let root = root.canonicalize().unwrap_or(root);
+        Self {
+            root,
+            allowed,
+            forbidden,
+        }
+    }
+
+    /// The canonical root this scope resolves relative paths against.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The configured allow-list, in declaration order.
+    pub fn allowed(&self) -> &[String] {
+        &self.allowed
+    }
+
+    /// The configured forbidden rules, in declaration order.
+    pub fn forbidden(&self) -> &[String] {
+        &self.forbidden
+    }
+
+    /// Evaluate one path. Bounds are checked before any filesystem work.
+    pub fn evaluate(&self, path: impl AsRef<Path>) -> Result<PathDecision, String> {
+        evaluate_path(&self.root, path.as_ref(), &self.allowed, &self.forbidden)
+    }
+
+    /// Whether the path is forbidden, regardless of any scoped permission.
+    pub fn forbidden_rule(&self, path: impl AsRef<Path>) -> Result<Option<String>, String> {
+        path_forbidden_rule(&self.root, path.as_ref(), &self.forbidden)
+    }
+
+    /// Whether the path matches an allow entry, regardless of forbidden
+    /// rules.
+    pub fn allowed_rule(&self, path: impl AsRef<Path>) -> Result<Option<String>, String> {
+        path_allowed_rule(&self.root, path.as_ref(), &self.allowed)
+    }
+}
+
+/// Evaluate `path` against `allowed` and `forbidden` under `root`.
+///
+/// Precedence: a forbidden match with no overlapping scoped permission is
+/// [`PathDecision::Forbidden`]; a forbidden match that also matches a
+/// scoped permission is [`PathDecision::Escalate`]; otherwise an allowed
+/// match (or an empty allow-list) is [`PathDecision::Allowed`]. A non-empty
+/// allow-list with no match is [`PathDecision::NotAllowed`].
+pub fn evaluate_path(
+    root: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+    allowed: &[String],
+    forbidden: &[String],
+) -> Result<PathDecision, String> {
+    let root = root.as_ref();
+    let path = path.as_ref();
+    check_entries(allowed, "allowed")?;
+    check_entries(forbidden, "forbidden")?;
+    check_candidate(path)?;
+
+    let forbidden_rule = path_forbidden_rule(root, path, forbidden)?;
+    let allowed_rule = path_allowed_rule(root, path, allowed)?;
+    Ok(match (forbidden_rule, allowed_rule) {
+        (Some(forbidden), Some(allowed)) => PathDecision::Escalate(PolicyConflictEscalation::new(
+            &display_path(root, path),
+            &allowed,
+            &forbidden,
+        )),
+        (Some(rule), None) => PathDecision::Forbidden { rule },
+        (None, Some(_)) => PathDecision::Allowed,
+        (None, None) if allowed.is_empty() => PathDecision::Allowed,
+        (None, None) => PathDecision::NotAllowed,
+    })
+}
+
+/// Whether `path` matches any forbidden entry.
+pub fn path_forbidden(
+    root: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+    forbidden: &[String],
+) -> bool {
+    path_forbidden_rule(root, path, forbidden)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Return the first forbidden entry matching `path`, in declaration order.
+pub fn path_forbidden_rule(
+    root: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+    forbidden: &[String],
+) -> Result<Option<String>, String> {
+    let root = root.as_ref();
+    let path = path.as_ref();
+    check_entries(forbidden, "forbidden")?;
+    check_candidate(path)?;
+    Ok(first_match(root, path, forbidden))
+}
+
+/// Whether `path` matches any allow entry. An empty allow-list returns
+/// `true` (no restriction).
+pub fn path_allowed(root: impl AsRef<Path>, path: impl AsRef<Path>, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    path_allowed_rule(root, path, allowed)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Return the first allow entry matching `path`, in declaration order.
+pub fn path_allowed_rule(
+    root: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+    allowed: &[String],
+) -> Result<Option<String>, String> {
+    let root = root.as_ref();
+    let path = path.as_ref();
+    check_entries(allowed, "allowed")?;
+    check_candidate(path)?;
+    Ok(first_match(root, path, allowed))
+}
+
+/// Forbidden wins over allowed; a conflict is denied. Callers that need
+/// the explicit escalation record should use [`evaluate_path`].
+pub fn path_permitted(
+    root: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+    allowed: &[String],
+    forbidden: &[String],
+) -> bool {
+    matches!(
+        evaluate_path(root, path, allowed, forbidden),
+        Ok(PathDecision::Allowed)
+    )
+}
+
+/// Whether two path-entry sets overlap: equal entries or one containing
+/// the other, after canonicalization. Empty entries are ignored.
+pub fn scope_entries_overlap(root: impl AsRef<Path>, first: &[String], second: &[String]) -> bool {
+    let root = root.as_ref();
+    let first = canonical_entries(root, first);
+    let second = canonical_entries(root, second);
+    first.iter().any(|a| {
+        second
+            .iter()
+            .any(|b| is_same_or_under(a, b) || is_same_or_under(b, a))
+    })
+}
+
+/// Whether any allowed entry overlaps any forbidden entry under `root`.
+pub fn allowed_forbidden_overlap(
+    root: impl AsRef<Path>,
+    allowed: &[String],
+    forbidden: &[String],
+) -> bool {
+    scope_entries_overlap(root, allowed, forbidden)
+}
+
+/// Lexically normalize `path` against `root`: make it absolute, fold `.`
+/// and `..`, and collapse redundant separators. Never touches the
+/// filesystem.
+pub fn normalize_path(root: impl AsRef<Path>, path: impl AsRef<Path>) -> PathBuf {
+    let root = absolute_root(root.as_ref());
+    let path = path.as_ref();
+    let mut out = PathBuf::new();
+    if path.is_absolute() {
+        // Preserve the filesystem root rather than inheriting `root`.
+    } else {
+        push_components(&mut out, &root);
+    }
+    push_components(&mut out, path);
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+/// Canonicalize `path` against `root`: lexical normalization first, then
+/// resolve the longest existing prefix with `fs::canonicalize` and append
+/// the remaining (not-yet-existing) components. A symlinked prefix that
+/// exists is therefore always resolved; a path that does not exist yet is
+/// still normalized consistently with its existing ancestors.
+pub fn canonicalize_path(root: impl AsRef<Path>, path: impl AsRef<Path>) -> PathBuf {
+    resolve_existing_prefix(&normalize_path(root, path))
+}
+
+/// The display form used in diagnostics and escalation records: the
+/// canonical path relative to `root` when it lies under the root, else the
+/// canonical absolute path.
+pub fn display_path(root: impl AsRef<Path>, path: impl AsRef<Path>) -> String {
+    let root = root.as_ref();
+    let path = path.as_ref();
+    let canonical = canonicalize_path(root, path);
+    let root = canonicalize_path(root, Path::new("."));
+    match canonical.strip_prefix(&root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative.display().to_string(),
+        _ => canonical.display().to_string(),
+    }
+}
+
+fn check_entries(entries: &[String], kind: &str) -> Result<(), String> {
+    if entries.len() > MAX_PATH_ENTRIES {
+        return Err(format!(
+            "{kind} path entries: {} exceeds the {MAX_PATH_ENTRIES} entry bound",
+            entries.len()
+        ));
+    }
+    for entry in entries {
+        if entry.len() > MAX_PATH_ENTRY_BYTES {
+            return Err(format!(
+                "{kind} path entry exceeds the {MAX_PATH_ENTRY_BYTES} byte bound"
+            ));
+        }
+        if entry.as_bytes().contains(&0) {
+            return Err(format!("{kind} path entry contains a NUL byte"));
+        }
+    }
+    Ok(())
+}
+
+fn check_candidate(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() > MAX_PATH_BYTES {
+        return Err(format!("path exceeds the {MAX_PATH_BYTES} byte bound"));
+    }
+    if bytes.contains(&0) {
+        return Err("path contains a NUL byte".into());
+    }
+    Ok(())
+}
+
+fn absolute_root(root: &Path) -> PathBuf {
+    if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    }
+}
+
+fn push_components(out: &mut PathBuf, path: &Path) {
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => {
+                out.clear();
+                out.push("/");
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    // Above the root remains the root; `..` from `/` is
+                    // `/`, matching the kernel's normalization.
+                    out.push("/");
+                }
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+}
+
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = cursor.canonicalize() {
+            let mut result = canonical;
+            for part in suffix.iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        let Some(name) = cursor.file_name().map(|name| name.to_os_string()) else {
+            return path.to_path_buf();
+        };
+        suffix.push(name);
+        if !cursor.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+fn first_match(root: &Path, path: &Path, entries: &[String]) -> Option<String> {
+    let canonical = canonicalize_path(root, path);
+    let lexical = normalize_path(root, path);
+    entries
+        .iter()
+        .filter(|entry| !entry.is_empty())
+        .find(|entry| entry_matches(root, &canonical, &lexical, entry))
+        .cloned()
+}
+
+fn entry_matches(root: &Path, canonical: &Path, lexical: &Path, entry: &str) -> bool {
+    if has_glob(entry) {
+        let pattern = canonicalize_pattern(root, entry);
+        let pattern_text = pattern.to_string_lossy();
+        return glob_match(&pattern_text, &canonical.to_string_lossy())
+            || glob_match(&pattern_text, &lexical.to_string_lossy());
+    }
+    let rule = canonicalize_path(root, Path::new(entry));
+    is_same_or_under(canonical, &rule) || is_same_or_under(lexical, &rule)
+}
+
+fn canonical_entries(root: &Path, entries: &[String]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if has_glob(entry) {
+                canonicalize_pattern(root, entry)
+            } else {
+                canonicalize_path(root, Path::new(entry))
+            }
+        })
+        .collect()
+}
+
+fn has_glob(entry: &str) -> bool {
+    entry.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
+}
+
+fn canonicalize_pattern(root: &Path, entry: &str) -> PathBuf {
+    let pattern = Path::new(entry);
+    let lexical = normalize_path(root, pattern);
+    // Resolve only the components before the first wildcard; leave the
+    // wildcard suffix intact for matching.
+    let mut prefix = PathBuf::new();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut wildcard_seen = false;
+    for component in lexical.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if !wildcard_seen && has_glob(&text) {
+            wildcard_seen = true;
+        }
+        if wildcard_seen {
+            match component {
+                Component::RootDir => suffix.push(OsString::from("/")),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if suffix.pop().is_none() {
+                        prefix.pop();
+                    }
+                }
+                Component::Normal(name) => suffix.push(name.to_os_string()),
+                Component::Prefix(p) => suffix.push(p.as_os_str().to_os_string()),
+            }
+        } else {
+            prefix.push(component.as_os_str());
+        }
+    }
+    let mut resolved = resolve_existing_prefix(&prefix);
+    for part in suffix {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// A small, bounded glob matcher over `/`-separated path text. `?` matches
+/// one non-`/` character, `*` matches any run without `/`, `**` crosses
+/// separators, and `[abc]`/`[a-z]` match one listed character.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn walk(p: &[char], t: &[char]) -> bool {
+        let Some(&head) = p.first() else {
+            return t.is_empty();
+        };
+        match head {
+            '*' => {
+                let double = p.get(1) == Some(&'*');
+                let rest = if double { &p[2..] } else { &p[1..] };
+                for cut in 0..=t.len() {
+                    if !double && cut > 0 && t[cut - 1] == '/' {
+                        break;
+                    }
+                    if walk(rest, &t[cut..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            '?' => !t.is_empty() && t[0] != '/' && walk(&p[1..], &t[1..]),
+            '[' => {
+                let Some(close) = p.iter().position(|&c| c == ']') else {
+                    return !t.is_empty() && t[0] == '[' && walk(&p[1..], &t[1..]);
+                };
+                if t.is_empty() {
+                    return false;
+                }
+                let class = &p[1..close];
+                let mut matched = false;
+                let mut i = 0;
+                while i < class.len() {
+                    if i + 2 < class.len() && class[i + 1] == '-' {
+                        let (lo, hi) = (class[i], class[i + 2]);
+                        if lo <= t[0] && t[0] <= hi {
+                            matched = true;
+                        }
+                        i += 3;
+                    } else {
+                        if class[i] == t[0] {
+                            matched = true;
+                        }
+                        i += 1;
+                    }
+                }
+                matched && walk(&p[close + 1..], &t[1..])
+            }
+            '\\' if p.len() > 1 => !t.is_empty() && t[0] == p[1] && walk(&p[2..], &t[1..]),
+            _ => !t.is_empty() && t[0] == head && walk(&p[1..], &t[1..]),
+        }
+    }
+    walk(&p, &t)
+}
+
+fn is_same_or_under(candidate: &Path, rule: &Path) -> bool {
+    candidate == rule || candidate.starts_with(rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_normalization_folds_dot_and_dotdot() {
+        assert_eq!(
+            normalize_path(Path::new("/repo"), Path::new("./a//b/../c")),
+            PathBuf::from("/repo/a/c")
+        );
+    }
+
+    #[test]
+    fn a_bare_name_denies_its_descendants_but_not_shared_prefixes() {
+        let entries = vec!["secret".to_string()];
+        assert!(path_forbidden(
+            Path::new("/repo"),
+            Path::new("secret/file"),
+            &entries
+        ));
+        assert!(!path_forbidden(
+            Path::new("/repo"),
+            Path::new("secretive/file"),
+            &entries
+        ));
+    }
+
+    #[test]
+    fn glob_entries_match_canonical_and_lexical_spellings() {
+        let entries = vec!["**/*.pem".to_string()];
+        assert!(path_forbidden(
+            Path::new("/repo"),
+            Path::new("certs/key.pem"),
+            &entries
+        ));
+        assert!(!path_forbidden(
+            Path::new("/repo"),
+            Path::new("certs/key.txt"),
+            &entries
+        ));
+    }
+}

@@ -6,6 +6,13 @@
 
 pub mod preflight;
 pub mod profile;
+pub mod scope;
+
+pub use scope::{
+    PathDecision, PathScope, allowed_forbidden_overlap, canonicalize_path, display_path,
+    evaluate_path, normalize_path, path_allowed, path_allowed_rule, path_forbidden,
+    path_forbidden_rule, path_permitted, scope_entries_overlap,
+};
 
 use std::collections::BTreeSet;
 use std::io::Write;

@@ -1,0 +1,201 @@
+use std::path::{Path, PathBuf};
+
+use workloop_config::scope::{
+    PathDecision, PathScope, allowed_forbidden_overlap, canonicalize_path, evaluate_path,
+    normalize_path, path_allowed, path_forbidden, path_forbidden_rule, scope_entries_overlap,
+};
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-scope-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("secret")).unwrap();
+        std::fs::write(dir.join("secret/file"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/file"), "x").unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The closed bypass-spelling matrix from the issue body. Every spelling
+/// must match the same denied path.
+fn bypass_spellings(root: &Path) -> Vec<String> {
+    let absolute = root.join("secret/file");
+    vec![
+        absolute.display().to_string(),
+        "secret/file".to_string(),
+        "./secret/file".to_string(),
+        "sub/../secret/file".to_string(),
+        format!("{}//secret/./file", root.display()),
+        "link/file".to_string(),
+    ]
+}
+
+#[test]
+fn every_bypass_spelling_matches_the_denied_path() {
+    let root = Root::new("matrix");
+    std::os::unix::fs::symlink(root.path().join("secret"), root.path().join("link")).unwrap();
+    let forbidden = vec!["secret".to_string()];
+    for spelling in bypass_spellings(root.path()) {
+        assert!(
+            path_forbidden(root.path(), Path::new(&spelling), &forbidden),
+            "spelling {spelling:?} bypassed the deny"
+        );
+        let rule = path_forbidden_rule(root.path(), Path::new(&spelling), &forbidden)
+            .unwrap()
+            .expect("a matching rule");
+        assert_eq!(rule, "secret");
+    }
+}
+
+#[test]
+fn canonicalization_is_idempotent_and_prefix_safe() {
+    let root = Root::new("canonical");
+    let absolute = canonicalize_path(root.path(), Path::new("secret/file"));
+    assert_eq!(
+        absolute,
+        canonicalize_path(root.path(), Path::new("sub/../secret/file"))
+    );
+    assert_eq!(
+        normalize_path(root.path(), Path::new("./secret//file")),
+        root.path().join("secret/file")
+    );
+    assert!(!path_forbidden(
+        root.path(),
+        Path::new("secretive/file"),
+        &["secret".to_string()]
+    ));
+}
+
+#[test]
+fn allow_list_matches_canonical_spellings_and_forbidden_still_wins() {
+    let root = Root::new("allow");
+    let allowed = vec!["public".to_string()];
+    let forbidden = vec!["secret".to_string()];
+    assert!(path_allowed(
+        root.path(),
+        Path::new("./public/file"),
+        &allowed
+    ));
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("secret/file"),
+        &allowed
+    ));
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("secret/file"),
+        &forbidden
+    ));
+    assert!(!workloop_config::scope::path_permitted(
+        root.path(),
+        Path::new("secret/file"),
+        &allowed,
+        &forbidden
+    ));
+}
+
+#[test]
+fn scoped_permission_overlapping_a_global_forbidden_rule_escalates() {
+    let root = Root::new("conflict");
+    let allowed = vec!["secret".to_string()];
+    let forbidden = vec!["secret/file".to_string()];
+    let decision = evaluate_path(
+        root.path(),
+        Path::new("./secret/file"),
+        &allowed,
+        &forbidden,
+    )
+    .expect("a decision");
+    let PathDecision::Escalate(record) = decision else {
+        panic!("expected an explicit escalation, got {decision:?}");
+    };
+    assert_eq!(record.path, "secret/file");
+    assert_eq!(record.scoped_permission, "secret");
+    assert_eq!(record.global_forbidden, "secret/file");
+    assert!(!record.escalation_id.is_empty());
+}
+
+#[test]
+fn the_same_conflict_yields_the_same_escalation_record() {
+    let root = Root::new("conflict-stable");
+    let allowed = vec!["secret".to_string()];
+    let forbidden = vec!["secret/file".to_string()];
+    let first = evaluate_path(root.path(), Path::new("secret/file"), &allowed, &forbidden).unwrap();
+    let second = evaluate_path(
+        root.path(),
+        Path::new("./secret/../secret/file"),
+        &allowed,
+        &forbidden,
+    )
+    .unwrap();
+    let PathDecision::Escalate(a) = first else {
+        panic!("first decision must escalate");
+    };
+    let PathDecision::Escalate(b) = second else {
+        panic!("second decision must escalate");
+    };
+    assert_eq!(a, b);
+}
+
+#[test]
+fn overlap_helpers_compare_canonical_entries_not_string_prefixes() {
+    let root = Root::new("overlap");
+    assert!(scope_entries_overlap(
+        root.path(),
+        &["secret".to_string()],
+        &["./secret/file".to_string()]
+    ));
+    assert!(!scope_entries_overlap(
+        root.path(),
+        &["secret".to_string()],
+        &["secretive".to_string()]
+    ));
+    assert!(allowed_forbidden_overlap(
+        root.path(),
+        &["secret".to_string()],
+        &["secret/file".to_string()]
+    ));
+}
+
+#[test]
+fn path_scope_evaluates_the_same_matrix_and_reports_conflicts() {
+    let root = Root::new("path-scope");
+    std::os::unix::fs::symlink(root.path().join("secret"), root.path().join("link")).unwrap();
+    let scope = PathScope::new(
+        root.path(),
+        vec!["secret".to_string()],
+        vec!["secret/file".to_string()],
+    );
+    for spelling in bypass_spellings(root.path()) {
+        let decision = scope.evaluate(&spelling).unwrap();
+        assert!(
+            decision.is_escalation(),
+            "{spelling:?} did not escalate: {decision:?}"
+        );
+    }
+    let blocked = PathScope::new(root.path(), Vec::new(), vec!["secret".to_string()]);
+    assert!(matches!(
+        blocked.evaluate("secret/file").unwrap(),
+        PathDecision::Forbidden { .. }
+    ));
+}

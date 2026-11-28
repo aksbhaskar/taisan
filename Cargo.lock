@@ -803,6 +803,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "workloop-config",
  "workloop-core",
  "workloop-github",
  "workloop-store",

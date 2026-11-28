@@ -1,0 +1,345 @@
+use std::path::{Path, PathBuf};
+
+use workloop_exec::guard::{
+    GuardPolicy, MAX_PIPELINE_SEGMENTS, MAX_WRAPPER_DEPTH, NON_UNWRAPPABLE_EXECUTORS,
+    RefusalReason, SHELL_COMMAND_SHELLS, UNWRAPPABLE_WRAPPERS, evaluate_command, is_allowed,
+    is_denied,
+};
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-guard-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("secret")).unwrap();
+        std::fs::write(dir.join("secret/file"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/file"), "x").unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spellings(root: &Path) -> Vec<String> {
+    vec![
+        root.join("secret/file").display().to_string(),
+        "secret/file".to_string(),
+        "./secret/file".to_string(),
+        "sub/../secret/file".to_string(),
+        format!("{}//secret/./file", root.display()),
+        "link/file".to_string(),
+    ]
+}
+
+fn guard_policy(root: &Path, allowed: &[&str], forbidden: &[&str]) -> GuardPolicy {
+    GuardPolicy::new(
+        root,
+        allowed.iter().map(|s| s.to_string()).collect(),
+        forbidden.iter().map(|s| s.to_string()).collect(),
+    )
+}
+
+/// Each wrapper spelling carries its own representative options and env
+/// assignments; the inner argv must still be evaluated.
+fn wrapped(wrapper: &str, inner: &str) -> String {
+    match wrapper {
+        "env" => format!("env FOO=1 {inner}"),
+        "nohup" => format!("nohup {inner}"),
+        "nice" => format!("nice -n 5 {inner}"),
+        "ionice" => format!("ionice -c 3 {inner}"),
+        "stdbuf" => format!("stdbuf -o0 {inner}"),
+        "timeout" => format!("timeout 5 {inner}"),
+        "time" => format!("time {inner}"),
+        "setsid" => format!("setsid {inner}"),
+        "sudo" => format!("sudo -u root {inner}"),
+        "doas" => format!("doas -u root {inner}"),
+        "command" => format!("command {inner}"),
+        "builtin" => format!("builtin {inner}"),
+        "exec" => format!("exec {inner}"),
+        other => panic!("unknown wrapper {other}"),
+    }
+}
+
+#[test]
+fn wrapper_inventory_is_exactly_the_closed_list() {
+    assert_eq!(
+        UNWRAPPABLE_WRAPPERS,
+        &[
+            "env", "nohup", "nice", "ionice", "stdbuf", "timeout", "time", "setsid", "sudo",
+            "doas", "command", "builtin", "exec",
+        ]
+    );
+    assert_eq!(SHELL_COMMAND_SHELLS, &["sh", "bash", "dash", "zsh"]);
+    assert!(NON_UNWRAPPABLE_EXECUTORS.contains(&"xargs"));
+    assert!(NON_UNWRAPPABLE_EXECUTORS.contains(&"find"));
+    assert!(NON_UNWRAPPABLE_EXECUTORS.contains(&"parallel"));
+}
+
+#[test]
+fn every_spelling_and_every_unwrappable_wrapper_matches_the_deny() {
+    let root = Root::new("matrix");
+    std::os::unix::fs::symlink(root.path().join("secret"), root.path().join("link")).unwrap();
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    for spelling in spellings(root.path()) {
+        let bare = format!("cat {spelling}");
+        let refusal =
+            evaluate_command(&bare, &policy).expect_err("the bare spelling must be denied");
+        assert!(matches!(
+            refusal.reason,
+            RefusalReason::ForbiddenPath { .. }
+        ));
+        for wrapper in UNWRAPPABLE_WRAPPERS {
+            let command = wrapped(wrapper, &format!("cat {spelling}"));
+            let refusal = evaluate_command(&command, &policy)
+                .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+            assert!(
+                matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+                "{command:?} refused for the wrong reason: {:?}",
+                refusal.reason
+            );
+        }
+    }
+}
+
+trait UnwrapErrOrElse<T, E> {
+    fn unwrap_err_or_else<F: FnOnce() -> E>(self, f: F) -> E;
+}
+
+impl<T, E> UnwrapErrOrElse<T, E> for Result<T, E> {
+    fn unwrap_err_or_else<F: FnOnce() -> E>(self, f: F) -> E {
+        match self {
+            Ok(_) => f(),
+            Err(e) => e,
+        }
+    }
+}
+
+#[test]
+fn shell_c_strings_are_recursively_evaluated() {
+    let root = Root::new("shell");
+    std::os::unix::fs::symlink(root.path().join("secret"), root.path().join("link")).unwrap();
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    for shell in SHELL_COMMAND_SHELLS {
+        for spelling in spellings(root.path()) {
+            let command = format!("{shell} -c 'cat {spelling}'");
+            let refusal = evaluate_command(&command, &policy)
+                .unwrap_err_or_else(|| panic!("{command:?} bypassed the shell deny"));
+            assert!(matches!(
+                refusal.reason,
+                RefusalReason::ForbiddenPath { .. }
+            ));
+        }
+        let benign = format!("{shell} -c 'cat public/file'");
+        assert!(evaluate_command(&benign, &policy).is_ok(), "{benign}");
+    }
+    // `-lc` style and `--command` are the same form.
+    assert!(evaluate_command("bash -lc 'cat secret/file'", &policy).is_err());
+    assert!(evaluate_command("bash --command='cat public/file'", &policy).is_ok());
+}
+
+#[test]
+fn an_unparseable_shell_string_refuses_and_missing_inline_refuses() {
+    let root = Root::new("shell-refuse");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    let refusal = evaluate_command("bash -c 'echo \"unterminated'", &policy)
+        .expect_err("unbalanced inline quote must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::UnparseableShellCommand { .. }
+    ));
+    let refusal = evaluate_command("bash -c 'echo $(id)'", &policy)
+        .expect_err("command substitution must not pass as an allowlisted shell");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::UnparseableShellCommand { .. }
+    ));
+    let refusal = evaluate_command("bash -c", &policy).expect_err("missing inline string");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ShellHasNoCommand { .. }
+    ));
+}
+
+#[test]
+fn wrapper_recursion_is_bounded_and_exceeding_it_refuses() {
+    let root = Root::new("depth");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    let at_bound = format!("{}cat public/file", "env ".repeat(MAX_WRAPPER_DEPTH));
+    assert!(evaluate_command(&at_bound, &policy).is_ok(), "at bound");
+    let over_bound = format!("{}cat public/file", "env ".repeat(MAX_WRAPPER_DEPTH + 1));
+    let refusal = evaluate_command(&over_bound, &policy).expect_err("over bound refuses");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::WrapperDepthExceeded { .. }
+    ));
+}
+
+#[test]
+fn a_wrapper_without_an_inner_command_refuses() {
+    let root = Root::new("no-inner");
+    let policy = guard_policy(root.path(), &["env"], &[]);
+    let refusal = evaluate_command("env", &policy).expect_err("env alone has no command");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::WrapperHasNoCommand { .. }
+    ));
+}
+
+#[test]
+fn nested_wrappers_strip_options_and_env_assignments_recursively() {
+    let root = Root::new("nested");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    let result = evaluate_command(
+        "sudo env FOO=1 nice -n 2 timeout 5 stdbuf -o0 cat public/file",
+        &policy,
+    );
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn a_pipeline_is_allowed_when_every_segment_is_allowed() {
+    let root = Root::new("pipeline-allow");
+    let policy = guard_policy(root.path(), &["git grep", "awk", "head"], &["secret"]);
+    assert!(is_allowed(
+        "git grep needle | awk '{print $1}' | head -n 5",
+        &policy
+    ));
+    assert!(is_denied("git grep needle | awk '{print $1}' | head -n 5", &policy).is_none());
+}
+
+#[test]
+fn a_pipeline_names_the_denied_segment() {
+    let root = Root::new("pipeline-deny");
+    let policy = guard_policy(root.path(), &["git grep", "head"], &[]);
+    let refusal = evaluate_command("git grep needle | awk | head", &policy)
+        .expect_err("awk is not allowlisted");
+    assert_eq!(refusal.segment_index, 2);
+    assert!(refusal.segment.contains("awk"), "{refusal}");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+
+    let policy = guard_policy(root.path(), &["git grep", "rm", "head"], &["secret"]);
+    let refusal = evaluate_command("git grep needle | rm secret/file | head", &policy)
+        .expect_err("the middle segment is denied");
+    assert_eq!(refusal.segment_index, 2);
+    assert!(refusal.segment.contains("rm secret/file"), "{refusal}");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn composed_pipeline_with_a_wrapper_segment_is_evaluated_segmentwise() {
+    let root = Root::new("pipeline-wrapper");
+    let policy = guard_policy(root.path(), &["git grep", "awk", "head"], &[]);
+    assert!(evaluate_command("git grep needle | env FOO=1 awk '{print}' | head", &policy).is_ok());
+}
+
+#[test]
+fn non_unwrappable_executors_are_matched_on_their_own_identity_only() {
+    let root = Root::new("executors");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    for executor in [
+        "xargs cat public/file",
+        "parallel cat public/file",
+        "find . -exec cat public/file \\;",
+    ] {
+        let refusal = evaluate_command(executor, &policy)
+            .expect_err("an unallowlisted executor is default-deny");
+        assert!(matches!(
+            refusal.reason,
+            RefusalReason::ExecutorNotAllowed { .. }
+        ));
+    }
+    let allowed = guard_policy(root.path(), &["xargs", "find", "parallel"], &[]);
+    assert!(evaluate_command("xargs cat public/file", &allowed).is_ok());
+    assert!(evaluate_command("parallel cat public/file", &allowed).is_ok());
+    assert!(evaluate_command("find . -exec cat public/file \\;", &allowed).is_ok());
+}
+
+#[test]
+fn only_the_closed_inventory_is_unwrapped() {
+    let root = Root::new("not-wrapper");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    let refusal =
+        evaluate_command("envoy cat public/file", &policy).expect_err("envoy is a command");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+}
+
+#[test]
+fn direct_argv_evaluation_uses_the_same_path_rules() {
+    let root = Root::new("argv");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let refusal = workloop_exec::guard::evaluate_argv(
+        &["cat".to_string(), "secret/file".to_string()],
+        &policy,
+    )
+    .expect_err("direct argv path deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn an_empty_allowlist_is_default_deny_for_every_command() {
+    let root = Root::new("empty-allow");
+    let policy = guard_policy(root.path(), &[], &[]);
+    let refusal = evaluate_command("cat public/file", &policy).expect_err("default deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    assert!(evaluate_command("xargs cat public/file", &policy).is_err());
+}
+
+#[test]
+fn empty_unparseable_and_over_segment_commands_refuse() {
+    let root = Root::new("bounds");
+    let policy = guard_policy(root.path(), &["cat", "echo", "head"], &[]);
+    let refusal = evaluate_command("   ", &policy).expect_err("empty command");
+    assert!(matches!(refusal.reason, RefusalReason::EmptyCommand));
+    let refusal = evaluate_command("echo 'unterminated", &policy).expect_err("parse failure");
+    assert!(matches!(refusal.reason, RefusalReason::Unparseable { .. }));
+    let refusal =
+        evaluate_command("echo ok | | head", &policy).expect_err("empty pipeline segment");
+    assert!(matches!(refusal.reason, RefusalReason::Unparseable { .. }));
+    let segments = vec!["cat public/file"; MAX_PIPELINE_SEGMENTS + 1].join(" | ");
+    let refusal = evaluate_command(&segments, &policy).expect_err("segment bound");
+    assert!(matches!(refusal.reason, RefusalReason::TooManySegments));
+}
+
+#[test]
+fn redirection_targets_are_path_checked_too() {
+    let root = Root::new("redirect");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let refusal = evaluate_command("cat public/file > secret/file", &policy)
+        .expect_err("a redirection into a denied path must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
