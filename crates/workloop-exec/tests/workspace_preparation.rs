@@ -9,6 +9,7 @@ use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_core::worker_v2::*;
 use workloop_exec::handoff::{HandoffLayout, artifact_ref};
+use workloop_exec::self_effect;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_exec::workspace::{PreparationError, RepositorySource};
 use workloop_store::sqlite::SqliteStore;
@@ -397,6 +398,37 @@ fn coding_workspace_pins_exact_base_not_the_moved_source_head() {
     assert_eq!(prepared.head, base, "pinned to base, not the moved head");
     assert_eq!(prepared.request_digest, request.request_digest);
     assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+}
+
+#[test]
+fn prepared_workspace_receipt_carries_a_self_effect_stamp() {
+    let root = tmp_root("receipt-stamp");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _newer) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-stamp", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let authority = self_effect::load_or_create_authority(&stamp_dir, "workspace-prepare").unwrap();
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    self_effect::verify_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .unwrap();
 }
 
 #[test]

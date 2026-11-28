@@ -13,6 +13,7 @@ use workloop_core::worker_v2::{FixOrigin, TaskBody, WorkerRequestV2};
 use crate::bounded::{self, ExchangeBounds, ExchangeError};
 use crate::handoff::{self, HandoffLayout};
 use crate::isolation;
+use crate::self_effect::{self, SELF_EFFECT_DIR};
 
 #[derive(Debug, Clone)]
 pub struct RepositorySource {
@@ -273,13 +274,26 @@ impl Receipt {
     }
 }
 
-fn write_receipt(control: &Path, work_id: &str, receipt: &Receipt) -> Result<(), PreparationError> {
+#[derive(Clone, Copy)]
+struct ReceiptStamp<'a> {
+    authority: &'a workloop_core::provenance::SelfEffectAuthority,
+    execution_id: &'a ExecutionId,
+    invocation_id: &'a InvocationId,
+}
+
+fn write_receipt(
+    control: &Path,
+    work_id: &str,
+    receipt: &Receipt,
+    stamp: Option<ReceiptStamp<'_>>,
+) -> Result<(), PreparationError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = control.join(format!(
         ".receipt-{}-{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    let bytes = receipt.to_json().to_string().into_bytes();
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -288,9 +302,21 @@ fn write_receipt(control: &Path, work_id: &str, receipt: &Receipt) -> Result<(),
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
             .map_err(PreparationError::Io)?;
-        f.write_all(receipt.to_json().to_string().as_bytes())
-            .map_err(PreparationError::Io)?;
+        f.write_all(&bytes).map_err(PreparationError::Io)?;
         f.sync_all().map_err(PreparationError::Io)?;
+    }
+    if let Some(stamp) = stamp {
+        let subject = format!("workspace:ws-{work_id}/receipt");
+        let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+        self_effect::stamp_effect(
+            &control.join(SELF_EFFECT_DIR),
+            stamp.authority,
+            stamp.execution_id,
+            stamp.invocation_id,
+            &subject,
+            &digest,
+        )
+        .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
     }
     std::fs::rename(&tmp, receipt_path(control, work_id)).map_err(PreparationError::Io)?;
     fsync_dir(control)
@@ -1248,6 +1274,16 @@ fn prepare_locked(
         }
         Err(e) => return Err(PreparationError::Io(e)),
     }
+    let stamp_authority =
+        self_effect::load_or_create_authority(&control.join(SELF_EFFECT_DIR), "workspace-prepare")
+            .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
+    let stamp_execution = ExecutionId(gate.request.execution_id.clone());
+    let stamp_invocation = InvocationId(gate.request.invocation_id.clone());
+    let receipt_stamp = ReceiptStamp {
+        authority: &stamp_authority,
+        execution_id: &stamp_execution,
+        invocation_id: &stamp_invocation,
+    };
     let _flock = acquire_flock(&lock_path(&control, &gate.work.id.0))?;
     let receipt = read_receipt(&control, &gate.work.id.0)?;
     let same_pin = |r: &Receipt| {
@@ -1332,6 +1368,7 @@ fn prepare_locked(
                                 head,
                                 ..receipt
                             },
+                            Some(receipt_stamp),
                         )
                     },
                 )?;
@@ -1403,6 +1440,7 @@ fn prepare_locked(
                         base: gate.base.clone(),
                         head: gate.head.clone(),
                     },
+                    Some(receipt_stamp),
                 )?;
                 rename_noreplace(&staging, &final_path)?;
                 fsync_dir(&workspace_root)
@@ -1430,7 +1468,12 @@ fn prepare_locked(
 /// request"). A missing receipt is a no-op; a symlink at the path is
 /// removed as a link, never followed.
 pub fn release_receipt(workspace_root: &Path, work_id: &str) {
-    let _ = std::fs::remove_file(receipt_path(&control_area(workspace_root), work_id));
+    let control = control_area(workspace_root);
+    let _ = std::fs::remove_file(receipt_path(&control, work_id));
+    self_effect::remove_stamp(
+        &control.join(SELF_EFFECT_DIR),
+        &format!("workspace:ws-{work_id}/receipt"),
+    );
 }
 
 pub fn prepare(
