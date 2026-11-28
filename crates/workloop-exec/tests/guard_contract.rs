@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use workloop_config::scope::{MAX_PATH_BYTES, MAX_PATH_ENTRIES, MAX_PATH_ENTRY_BYTES};
 use workloop_exec::guard::{
     GuardPolicy, MAX_COMMAND_BYTES, MAX_PIPELINE_SEGMENTS, MAX_TOKEN_BYTES, MAX_TOKENS,
     MAX_WRAPPER_DEPTH, NON_UNWRAPPABLE_EXECUTORS, RefusalReason, SHELL_COMMAND_SHELLS,
@@ -531,4 +532,71 @@ fn evaluate_argv_enforces_the_same_bounds_as_evaluate_command() {
     // A literal `$`/`~` in an exec vector is not a shell expansion — the
     // vector is already split, no shell runs on it.
     assert!(evaluate_argv(&["cat".to_string(), "$HOME".to_string()], &policy).is_ok());
+}
+
+#[test]
+fn an_unevaluable_path_token_or_entry_list_refuses_rather_than_passing_the_deny() {
+    let root = Root::new("path-refuse");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // A token may reach MAX_TOKEN_BYTES while the matcher bounds a
+    // candidate at MAX_PATH_BYTES: the matcher refuses to evaluate it,
+    // so the deny must refuse too rather than report the path clear.
+    let long = format!("secret/{}", "x".repeat(MAX_PATH_BYTES));
+    let refusal = evaluate_command(&format!("cat {long}"), &policy)
+        .expect_err("an over-bound candidate must not bypass the deny");
+    assert!(
+        matches!(refusal.reason, RefusalReason::PathMatchRefused { .. }),
+        "refused for the wrong reason: {:?}",
+        refusal.reason
+    );
+    // The same applies through every candidate source: a redirect target
+    // over the bound is refused, not silently allowed.
+    let refusal = evaluate_command(&format!("cat public/file > {long}"), &policy)
+        .expect_err("an over-bound redirect target must not bypass the deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+    // A forbidden list over MAX_PATH_ENTRIES makes every candidate
+    // unevaluable: the policy defaults to deny rather than dropping the
+    // list. A single over-bound entry fails closed the same way.
+    let over_bound = vec!["x".to_string(); MAX_PATH_ENTRIES + 1];
+    let policy = GuardPolicy::new(root.path(), vec!["cat".to_string()], over_bound);
+    let refusal = evaluate_command("cat public/file", &policy)
+        .expect_err("an over-bound forbidden list must refuse, not allow");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+    let over_bound = vec!["x".repeat(MAX_PATH_ENTRY_BYTES + 1)];
+    let policy = GuardPolicy::new(root.path(), vec!["cat".to_string()], over_bound);
+    let refusal = evaluate_command("cat public/file", &policy)
+        .expect_err("an over-bound forbidden entry must refuse, not allow");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+}
+
+#[test]
+fn a_long_operand_refuses_under_a_configured_forbidden_list() {
+    let root = Root::new("long-operand");
+    // The evaluator cannot tell a data argument from a path spelling —
+    // every operand is a candidate, and a candidate over the matcher's
+    // bound cannot be cleared. Under a configured forbidden list a long
+    // operand therefore refuses even when it names no denied path:
+    // fail-closed over-refusal, pinned deliberately.
+    let policy = guard_policy(root.path(), &["echo"], &["secret"]);
+    let message = "x".repeat(MAX_PATH_BYTES + 1);
+    let refusal = evaluate_command(&format!("echo {message}"), &policy)
+        .expect_err("an over-bound operand must refuse under a forbidden list");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+    // With no forbidden list there is nothing to match against: the
+    // early return skips the candidate bound check entirely and the
+    // same operand is allowed.
+    let open = guard_policy(root.path(), &["echo"], &[]);
+    assert!(evaluate_command(&format!("echo {message}"), &open).is_ok());
 }

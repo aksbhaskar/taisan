@@ -143,16 +143,17 @@ pub fn evaluate_path(
     })
 }
 
-/// Whether `path` matches any forbidden entry.
+/// Whether `path` matches any forbidden entry. Input the matcher cannot
+/// evaluate — an over-bound or NUL-carrying candidate or entry list —
+/// reports `true`: like [`path_allowed`] and [`path_permitted`], this
+/// convenience predicate collapses a refusal into the deny direction so
+/// an unchecked path is never reported clear.
 pub fn path_forbidden(
     root: impl AsRef<Path>,
     path: impl AsRef<Path>,
     forbidden: &[String],
 ) -> bool {
-    path_forbidden_rule(root, path, forbidden)
-        .ok()
-        .flatten()
-        .is_some()
+    !matches!(path_forbidden_rule(root, path, forbidden), Ok(None))
 }
 
 /// Return the first forbidden entry matching `path`, in declaration order.

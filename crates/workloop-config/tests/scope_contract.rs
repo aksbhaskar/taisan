@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use workloop_config::scope::{
-    PathDecision, PathScope, allowed_forbidden_overlap, canonicalize_path, evaluate_path,
-    normalize_path, path_allowed, path_forbidden, path_forbidden_rule, scope_entries_overlap,
+    MAX_PATH_BYTES, MAX_PATH_ENTRIES, PathDecision, PathScope, allowed_forbidden_overlap,
+    canonicalize_path, evaluate_path, normalize_path, path_allowed, path_forbidden,
+    path_forbidden_rule, scope_entries_overlap,
 };
 
 struct Root(PathBuf);
@@ -155,6 +156,36 @@ fn the_same_conflict_yields_the_same_escalation_record() {
         panic!("second decision must escalate");
     };
     assert_eq!(a, b);
+}
+
+#[test]
+fn path_forbidden_fails_closed_on_input_the_matcher_cannot_evaluate() {
+    let root = Root::new("fail-closed");
+    let forbidden = vec!["secret".to_string()];
+    // A candidate over MAX_PATH_BYTES is refused evaluation: the deny
+    // predicate must not report the unchecked path clear.
+    let long = format!("secret/{}", "x".repeat(MAX_PATH_BYTES));
+    assert!(path_forbidden(root.path(), Path::new(&long), &forbidden));
+    // A NUL-carrying candidate is refused evaluation the same way.
+    use std::os::unix::ffi::OsStrExt;
+    let nul = Path::new(std::ffi::OsStr::from_bytes(b"secret/\0file"));
+    assert!(path_forbidden(root.path(), nul, &forbidden));
+    // An entry list over MAX_PATH_ENTRIES fails closed too: every
+    // candidate is unevaluable, so every candidate reports forbidden.
+    let over_bound = vec!["x".to_string(); MAX_PATH_ENTRIES + 1];
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("public/file"),
+        &over_bound
+    ));
+    // Evaluable non-matching input still reports clear.
+    assert!(!path_forbidden(
+        root.path(),
+        Path::new("public/file"),
+        &forbidden
+    ));
+    // The Result-carrying API still surfaces the refusal honestly.
+    assert!(path_forbidden_rule(root.path(), Path::new(&long), &forbidden).is_err());
 }
 
 #[test]

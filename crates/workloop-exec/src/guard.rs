@@ -72,6 +72,12 @@ pub enum RefusalReason {
     CommandNotAllowed { command: String },
     /// A path-like token matched a global forbidden rule.
     ForbiddenPath { path: String, rule: String },
+    /// The forbidden-path matcher refused to evaluate a path token: an
+    /// over-bound or NUL-carrying candidate, or an entry list over its
+    /// own bound. A path that cannot be checked is refused rather than
+    /// allowed — reporting it clear would fail open on exactly the
+    /// inputs the matcher's bounds reject.
+    PathMatchRefused { path: String, detail: String },
     /// An argv word or redirect target carries a shell expansion
     /// (`$VAR`, `${...}`, `~`, a glob character, or backticks inside
     /// double quotes) the evaluator cannot statically evaluate. The
@@ -106,6 +112,9 @@ impl fmt::Display for RefusalReason {
             }
             Self::ForbiddenPath { path, rule } => {
                 write!(f, "path '{path}' matches forbidden rule '{rule}'")
+            }
+            Self::PathMatchRefused { path, detail } => {
+                write!(f, "path '{path}' cannot be checked: {detail}")
             }
             Self::UnevaluableExpansion { token } => write!(
                 f,
@@ -835,23 +844,38 @@ fn check_paths(
     let name = program_name(segment.argv.first().map(String::as_str).unwrap_or_default());
     let deny = |candidate: &str| -> Result<(), CommandRefusal> {
         let candidate_path = Path::new(candidate);
-        if let Ok(Some(rule)) =
-            path_forbidden_rule(&policy.root, candidate_path, &policy.forbidden_paths)
-        {
-            let display = canonicalize_path(&policy.root, candidate_path)
-                .display()
-                .to_string();
-            return Err(refusal(
+        match path_forbidden_rule(&policy.root, candidate_path, &policy.forbidden_paths) {
+            Ok(Some(rule)) => {
+                let display = canonicalize_path(&policy.root, candidate_path)
+                    .display()
+                    .to_string();
+                Err(refusal(
+                    segment,
+                    segment_index,
+                    segment.argv.first().cloned().unwrap_or_default(),
+                    RefusalReason::ForbiddenPath {
+                        path: display,
+                        rule,
+                    },
+                ))
+            }
+            Ok(None) => Ok(()),
+            // A candidate the matcher refuses to evaluate (over the path
+            // byte bound or NUL-carrying) — or an entry list over its own
+            // bound — cannot be cleared, so the segment refuses rather
+            // than reporting the path not-forbidden. Every operand is a
+            // candidate, so an over-bound data argument refuses the same
+            // way: the evaluator cannot tell it apart from a path.
+            Err(detail) => Err(refusal(
                 segment,
                 segment_index,
                 segment.argv.first().cloned().unwrap_or_default(),
-                RefusalReason::ForbiddenPath {
-                    path: display,
-                    rule,
+                RefusalReason::PathMatchRefused {
+                    path: candidate.to_string(),
+                    detail,
                 },
-            ));
+            )),
         }
-        Ok(())
     };
     let mut operands = false;
     for token in segment.argv.iter().skip(1).map(String::as_str) {
