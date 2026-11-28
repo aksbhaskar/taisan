@@ -419,7 +419,7 @@ impl GhCliApi {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    flush_readers(&[&stdout_reader, &stderr_reader]);
+                    flush_readers(&[&stdout_reader, &stderr_reader], deadline);
                     return Err(ApiError::Unknown {
                         reason: format!("{label} timed out"),
                     });
@@ -427,14 +427,14 @@ impl GhCliApi {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    flush_readers(&[&stdout_reader, &stderr_reader]);
+                    flush_readers(&[&stdout_reader, &stderr_reader], deadline);
                     return Err(ApiError::Unknown {
                         reason: format!("{label} wait failed: {e}"),
                     });
                 }
             }
         };
-        flush_readers(&[&stdout_reader, &stderr_reader]);
+        flush_readers(&[&stdout_reader, &stderr_reader], deadline);
         let stdout = buffer_string(&stdout_buf);
         let stderr = buffer_string(&stderr_buf);
         Ok(GhOutput {
@@ -950,11 +950,13 @@ fn spawn_drain(
 
 /// Give pipe readers a short flush window after the child exits —
 /// long enough for the final bytes, short enough that a descendant
-/// holding a pipe open cannot stall the call past the deadline.
-/// Unfinished readers are detached; whatever they already drained
-/// stays in the shared buffer.
-fn flush_readers(readers: &[&JoinHandle<()>]) {
-    let grace = Instant::now() + Duration::from_secs(2);
+/// holding a pipe open cannot stall the call past the deadline. The
+/// grace spends the same call budget: it ends at `deadline` or after
+/// two seconds, whichever lands first, so a straggler never extends
+/// the call past its anchor. Unfinished readers are detached;
+/// whatever they already drained stays in the shared buffer.
+fn flush_readers(readers: &[&JoinHandle<()>], deadline: Instant) {
+    let grace = (Instant::now() + Duration::from_secs(2)).min(deadline);
     while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1887,5 +1889,35 @@ mod tests {
         .unwrap_err();
         assert_eq!(attempts, 1, "no retry fits inside the deadline");
         assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
+    }
+
+    /// #526 follow-up: the flush grace spends the call's own budget —
+    /// a reader that never reaches EOF is abandoned at the deadline,
+    /// not at the two-second cap, and a deadline already spent ends
+    /// the grace immediately. The platform-independent counterpart to
+    /// the transport-level `spawn_retry_spends_the_wait_budget_under_the_same_deadline`,
+    /// which exercises the same bound only where `ETXTBSY` reproduces.
+    #[test]
+    fn flush_readers_never_waits_past_the_call_deadline() {
+        let stuck: JoinHandle<()> = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let start = Instant::now();
+        flush_readers(&[&stuck], Instant::now());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "a spent deadline ends the grace immediately"
+        );
+
+        let stuck: JoinHandle<()> = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let start = Instant::now();
+        flush_readers(&[&stuck], Instant::now() + Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the grace ends at the deadline, not the two-second cap: {elapsed:?}"
+        );
     }
 }
