@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use workloop_exec::guard::{
-    GuardPolicy, MAX_PIPELINE_SEGMENTS, MAX_WRAPPER_DEPTH, NON_UNWRAPPABLE_EXECUTORS,
-    RefusalReason, SHELL_COMMAND_SHELLS, UNWRAPPABLE_WRAPPERS, evaluate_command, is_allowed,
-    is_denied,
+    GuardPolicy, MAX_COMMAND_BYTES, MAX_PIPELINE_SEGMENTS, MAX_TOKEN_BYTES, MAX_TOKENS,
+    MAX_WRAPPER_DEPTH, NON_UNWRAPPABLE_EXECUTORS, RefusalReason, SHELL_COMMAND_SHELLS,
+    UNWRAPPABLE_WRAPPERS, evaluate_argv, evaluate_command, is_allowed, is_denied,
 };
 
 struct Root(PathBuf);
@@ -342,4 +342,193 @@ fn redirection_targets_are_path_checked_too() {
         refusal.reason,
         RefusalReason::ForbiddenPath { .. }
     ));
+}
+
+#[test]
+fn unexpanded_shell_constructs_are_refused_not_matched_literally() {
+    let root = Root::new("expansion");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    for command in [
+        // A denied path delivered through expansion must not be matched
+        // literally and passed.
+        "cat secret/$D/file",
+        "cat $HOME/file",
+        "cat ${HOME}/file",
+        "cat $HOME",
+        "cat $9",
+        "cat ${!ref}",
+        "cat $'x'",
+        "cat ~/file",
+        "cat ~other/file",
+        "cat DIR=~/file",
+        "cat secret/*",
+        "cat secret/f?le",
+        "cat secret/[fg]ile",
+        "cat \"public/$VAR\"",
+        "cat \"`id`/file\"",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} passed an unevaluable expansion"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::UnevaluableExpansion { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // A shell -c string carrying an expansion refuses the same way.
+    let refusal = evaluate_command("bash -c 'cat secret/$P'", &policy)
+        .expect_err("inline expansion must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::UnevaluableExpansion { .. }
+    ));
+    // Single quoting keeps `$`, `~`, and glob characters literal — the
+    // literal spelling is matched like any other path.
+    for benign in ["cat 'public/$D/file'", "cat '~/file'", "cat 'public/*'"] {
+        assert!(
+            evaluate_command(benign, &policy).is_ok(),
+            "{benign:?} is literal"
+        );
+    }
+    // A quoted expansion char under a denied prefix still denies — the
+    // literal spelling is checked, not the expansion.
+    let refusal = evaluate_command("cat 'secret/$D/file'", &policy)
+        .expect_err("a literal path inside a denied prefix");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A `$`/`~` that cannot start an expansion stays literal.
+    assert!(evaluate_command("cat file$", &policy).is_ok());
+    assert!(evaluate_command("cat file~", &policy).is_ok());
+    assert!(evaluate_command("cat a~b", &policy).is_ok());
+}
+
+#[test]
+fn root_shifting_wrapper_options_refuse_in_every_spelling() {
+    let root = Root::new("root-shift");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    for command in [
+        "env -C public cat public/file",
+        "env -Cpublic cat public/file",
+        "env --chdir public cat public/file",
+        "env --chdir=public cat public/file",
+        "sudo -D public cat public/file",
+        "sudo -Dpublic cat public/file",
+        "sudo --chdir public cat public/file",
+        "sudo --chdir=public cat public/file",
+        "sudo -R public cat public/file",
+        "sudo --chroot public cat public/file",
+        "sudo --chroot=public cat public/file",
+    ] {
+        evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} shifted the resolution root"));
+    }
+    // A root-shifting spelling whose value is itself forbidden names the
+    // forbidden path.
+    let refusal = evaluate_command("env --chdir=secret cat public/file", &policy)
+        .expect_err("forbidden chdir value");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn attached_path_valued_wrapper_options_are_deny_checked() {
+    let root = Root::new("attached-operand");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    for command in [
+        "doas -Csecret/cfg cat public/file",
+        "time -osecret/log cat public/file",
+        "time --output=secret/log cat public/file",
+        "sudo -Dsecret cat public/file",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The split spellings deny on the bare value token, as before.
+    let refusal = evaluate_command("doas -C secret/cfg cat public/file", &policy)
+        .expect_err("split form denied on the value token");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn unknown_wrapper_options_refuse_instead_of_silently_stripping() {
+    let root = Root::new("unknown-option");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    // `-S`/`--split-string` lets env construct argv the evaluator cannot
+    // see; an option the inventory does not name is refused.
+    for command in [
+        "env -S 'cat public/file'",
+        "env --split-string='cat public/file'",
+        "env --bogus cat public/file",
+        "sudo -E cat public/file",
+        "sudo -n cat public/file",
+        "nice --bogus cat public/file",
+    ] {
+        evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} silently stripped an unknown option"));
+    }
+}
+
+#[test]
+fn dash_prefixed_operands_after_end_of_options_are_checked() {
+    let root = Root::new("dash-operands");
+    let policy = guard_policy(root.path(), &["cat"], &["-secret", "FOO=bar"]);
+    for command in ["cat -- -secret", "cat -- FOO=bar"] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The same spelling before `--` is an option token, not a path, and a
+    // `-`-prefixed entry that never matches an operand does not deny.
+    assert!(evaluate_command("cat -secret", &policy).is_ok());
+    let policy = guard_policy(root.path(), &["cat"], &["-secret"]);
+    assert!(evaluate_command("cat -- public/file", &policy).is_ok());
+    let refusal = evaluate_command(
+        "cat -- secret/file",
+        &guard_policy(root.path(), &["cat"], &["secret"]),
+    )
+    .expect_err("a denied operand after -- still refuses");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn evaluate_argv_enforces_the_same_bounds_as_evaluate_command() {
+    let root = Root::new("argv-bounds");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    let refusal = evaluate_argv(&vec!["cat".to_string(); MAX_TOKENS + 1], &policy)
+        .expect_err("token count bound");
+    assert!(matches!(refusal.reason, RefusalReason::OverBound { .. }));
+    let refusal = evaluate_argv(
+        &["cat".to_string(), "x".repeat(MAX_TOKEN_BYTES + 1)],
+        &policy,
+    )
+    .expect_err("token byte bound");
+    assert!(matches!(refusal.reason, RefusalReason::OverBound { .. }));
+    let refusal = evaluate_argv(
+        &vec!["x".repeat(MAX_TOKEN_BYTES / 2); MAX_COMMAND_BYTES / (MAX_TOKEN_BYTES / 2) + 2],
+        &policy,
+    )
+    .expect_err("command byte bound");
+    assert!(matches!(refusal.reason, RefusalReason::OverBound { .. }));
+    // A literal `$`/`~` in an exec vector is not a shell expansion — the
+    // vector is already split, no shell runs on it.
+    assert!(evaluate_argv(&["cat".to_string(), "$HOME".to_string()], &policy).is_ok());
 }

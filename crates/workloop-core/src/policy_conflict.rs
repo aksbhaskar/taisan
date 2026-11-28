@@ -6,6 +6,17 @@
 //! same unchanging pair forever. This module records the conflict as one
 //! deterministic escalation record so the operator decision is visible and
 //! a re-observation deduplicates instead of re-waking the run.
+//!
+//! This module owns the record, not the matching. Path resolution —
+//! lexical normalization, symlink resolution, glob support — lives in
+//! `workloop-config`'s canonical scope matcher (`scope::evaluate_path`,
+//! `PathScope`), which is the single resolver deciding whether a grant
+//! and a forbidden rule both cover a path. A second lexical-only resolver
+//! here would miss spellings the canonical matcher catches (a symlinked
+//! prefix needs filesystem reads) and would derive a different
+//! `escalation_id` for the same conflict, breaking re-observation
+//! deduplication — so callers resolve through the canonical matcher and
+//! only build the record here.
 
 use serde::{Deserialize, Serialize};
 
@@ -66,86 +77,15 @@ impl PolicyConflictEscalation {
     }
 }
 
-/// The result of resolving a path against a scoped allow-list and the
-/// global forbidden rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyConflictResolution {
-    /// The path matches the scope and no forbidden rule.
-    Allowed,
-    /// The path matches a forbidden rule with no overlapping scoped grant.
-    Forbidden { rule: String },
-    /// A scoped grant and a forbidden rule both match: escalate.
-    Escalate(PolicyConflictEscalation),
-}
-
-impl PolicyConflictResolution {
-    pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::Allowed)
-    }
-
-    pub fn escalation(&self) -> Option<&PolicyConflictEscalation> {
-        match self {
-            Self::Escalate(record) => Some(record),
-            _ => None,
-        }
-    }
-}
-
-/// Resolve `path` against scoped grants and global forbidden entries using
-/// lexical path normalization (`.`/`..`/redundant separators folded).
-///
-/// A forbidden rule with no overlapping grant is a plain refusal; a
-/// forbidden rule that also matches a scoped grant is an explicit
-/// escalation. With no forbidden match the scope decides: a matching grant
-/// (or no grants at all) allows, a non-empty grant list with no match is
-/// allowed only when the caller's scope is closed — represented here as
-/// `Allowed` because allow-list closure is enforced by the path matcher;
-/// this function's question is only conflict resolution.
-pub fn resolve_policy_conflict(
-    path: &str,
-    scoped_allowed: &[String],
-    global_forbidden: &[String],
-) -> PolicyConflictResolution {
-    let normalized = normalize_text(path);
-    let forbidden = global_forbidden
-        .iter()
-        .find(|entry| entry_matches(&normalized, entry));
-    let allowed = scoped_allowed
-        .iter()
-        .find(|entry| entry_matches(&normalized, entry));
-    match (forbidden, allowed) {
-        (Some(forbidden), Some(allowed)) => PolicyConflictResolution::Escalate(
-            PolicyConflictEscalation::new(&normalized, allowed, forbidden),
-        ),
-        (Some(forbidden), None) => PolicyConflictResolution::Forbidden {
-            rule: forbidden.clone(),
-        },
-        (None, Some(_)) | (None, None) => PolicyConflictResolution::Allowed,
-    }
-}
-
-/// Alias spelling used by scope-aware callers.
-pub fn resolve_scope_conflict(
-    path: &str,
-    scoped_allowed: &[String],
-    global_forbidden: &[String],
-) -> PolicyConflictResolution {
-    resolve_policy_conflict(path, scoped_allowed, global_forbidden)
-}
-
 /// Build the escalation record directly when the caller has already
-/// established that both a scoped grant and a global rule match.
+/// established — through the canonical scope matcher — that both a
+/// scoped grant and a global rule match.
 pub fn escalation_for_conflict(
     path: &str,
     scoped_permission: &str,
     global_forbidden: &str,
 ) -> PolicyConflictEscalation {
     PolicyConflictEscalation::new(&normalize_text(path), scoped_permission, global_forbidden)
-}
-
-/// Whether a path independently matches a configured entry.
-pub fn path_matches_entry(path: &str, entry: &str) -> bool {
-    entry_matches(&normalize_text(path), entry)
 }
 
 fn normalize_text(path: &str) -> String {
@@ -172,45 +112,17 @@ fn normalize_text(path: &str) -> String {
     }
 }
 
-fn entry_matches(path: &str, entry: &str) -> bool {
-    if entry.is_empty() {
-        return false;
-    }
-    let rule = normalize_text(entry);
-    if path == rule {
-        return true;
-    }
-    let prefix = if rule.ends_with('/') {
-        rule
-    } else {
-        format!("{rule}/")
-    };
-    path.starts_with(&prefix)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn overlapping_grant_and_forbidden_escalates() {
-        let resolution = resolve_policy_conflict(
-            "secret/file",
-            &["secret".to_string()],
-            &["secret/file".to_string()],
-        );
-        let record = resolution.escalation().expect("an escalation record");
+    fn an_established_conflict_records_the_pair() {
+        let record = escalation_for_conflict("secret/file", "secret", "secret/file");
         assert_eq!(record.path, "secret/file");
         assert_eq!(record.scoped_permission, "secret");
         assert_eq!(record.global_forbidden, "secret/file");
-    }
-
-    #[test]
-    fn a_forbidden_rule_alone_is_a_plain_refusal() {
-        assert!(matches!(
-            resolve_policy_conflict("secret/file", &[], &["secret".to_string()]),
-            PolicyConflictResolution::Forbidden { .. }
-        ));
+        assert!(!record.escalation_id.is_empty());
     }
 
     #[test]

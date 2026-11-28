@@ -437,59 +437,90 @@ fn canonicalize_pattern(root: &Path, entry: &str) -> PathBuf {
 /// A small, bounded glob matcher over `/`-separated path text. `?` matches
 /// one non-`/` character, `*` matches any run without `/`, `**` crosses
 /// separators, and `[abc]`/`[a-z]` match one listed character.
+///
+/// Matching is iterative: a mismatch backtracks to the most recent `*` or
+/// `**`, which absorbs one more text character per retry. The star's
+/// consumed range only grows, so total work is O(|pattern| x |text|) in
+/// the worst case — the byte bounds on entries and candidates bound the
+/// evaluation cost, and a `**`-heavy pattern cannot backtrack
+/// exponentially.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    fn walk(p: &[char], t: &[char]) -> bool {
-        let Some(&head) = p.first() else {
-            return t.is_empty();
-        };
-        match head {
-            '*' => {
-                let double = p.get(1) == Some(&'*');
-                let rest = if double { &p[2..] } else { &p[1..] };
-                for cut in 0..=t.len() {
-                    if !double && cut > 0 && t[cut - 1] == '/' {
-                        break;
-                    }
-                    if walk(rest, &t[cut..]) {
-                        return true;
-                    }
+
+    fn class_matches(class: &[char], tc: char) -> bool {
+        let mut matched = false;
+        let mut i = 0;
+        while i < class.len() {
+            if i + 2 < class.len() && class[i + 1] == '-' {
+                let (lo, hi) = (class[i], class[i + 2]);
+                if lo <= tc && tc <= hi {
+                    matched = true;
                 }
-                false
+                i += 3;
+            } else {
+                if class[i] == tc {
+                    matched = true;
+                }
+                i += 1;
             }
-            '?' => !t.is_empty() && t[0] != '/' && walk(&p[1..], &t[1..]),
-            '[' => {
-                let Some(close) = p.iter().position(|&c| c == ']') else {
-                    return !t.is_empty() && t[0] == '[' && walk(&p[1..], &t[1..]);
-                };
-                if t.is_empty() {
-                    return false;
+        }
+        matched
+    }
+
+    /// The pattern length consumed when the token at `p[pi]` matches the
+    /// text character `tc` (`[` classes and `\` escapes span more than
+    /// one pattern character), else `None`. `*` is consumed by the outer
+    /// loop, never here.
+    fn match_one(p: &[char], pi: usize, tc: char) -> Option<usize> {
+        match p[pi] {
+            '?' => (tc != '/').then_some(1),
+            '[' => match p[pi + 1..].iter().position(|&c| c == ']') {
+                Some(offset) => {
+                    let close = pi + 1 + offset;
+                    class_matches(&p[pi + 1..close], tc).then_some(close + 1 - pi)
                 }
-                let class = &p[1..close];
-                let mut matched = false;
-                let mut i = 0;
-                while i < class.len() {
-                    if i + 2 < class.len() && class[i + 1] == '-' {
-                        let (lo, hi) = (class[i], class[i + 2]);
-                        if lo <= t[0] && t[0] <= hi {
-                            matched = true;
-                        }
-                        i += 3;
-                    } else {
-                        if class[i] == t[0] {
-                            matched = true;
-                        }
-                        i += 1;
-                    }
-                }
-                matched && walk(&p[close + 1..], &t[1..])
-            }
-            '\\' if p.len() > 1 => !t.is_empty() && t[0] == p[1] && walk(&p[2..], &t[1..]),
-            _ => !t.is_empty() && t[0] == head && walk(&p[1..], &t[1..]),
+                None => (tc == '[').then_some(1),
+            },
+            '\\' if pi + 1 < p.len() => (tc == p[pi + 1]).then_some(2),
+            c => (tc == c).then_some(1),
         }
     }
-    walk(&p, &t)
+
+    let mut pi = 0;
+    let mut ti = 0;
+    // The most recent star's resume point: the pattern index just past
+    // the star, the text index it next absorbs, and whether it crosses
+    // `/`. On a mismatch the star absorbs one more character and the
+    // pattern resumes after it.
+    let mut star: Option<(usize, usize, bool)> = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            let step = if p.get(pi + 1) == Some(&'*') { 2 } else { 1 };
+            star = Some((pi + step, ti, step == 2));
+            pi += step;
+            continue;
+        }
+        if pi < p.len()
+            && let Some(consumed) = match_one(&p, pi, t[ti])
+        {
+            pi += consumed;
+            ti += 1;
+            continue;
+        }
+        match star {
+            Some((resume_pi, star_ti, crosses)) if crosses || t[star_ti] != '/' => {
+                star = Some((resume_pi, star_ti + 1, crosses));
+                pi = resume_pi;
+                ti = star_ti + 1;
+            }
+            _ => return false,
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn is_same_or_under(candidate: &Path, rule: &Path) -> bool {
@@ -534,6 +565,39 @@ mod tests {
         assert!(!path_forbidden(
             Path::new("/repo"),
             Path::new("certs/key.txt"),
+            &entries
+        ));
+    }
+
+    #[test]
+    fn glob_semantics_are_preserved_by_the_iterative_matcher() {
+        assert!(glob_match("/a/b/c", "/a/b/c"));
+        assert!(!glob_match("/a/*/c", "/a/b/x/c"));
+        assert!(glob_match("/a/**/c", "/a/b/x/c"));
+        assert!(glob_match("/a/?/c", "/a/b/c"));
+        assert!(!glob_match("/a/?/c", "/a//c"));
+        assert!(glob_match("/a/[xy]/c", "/a/x/c"));
+        assert!(glob_match("/a/[a-z]/c", "/a/x/c"));
+        assert!(!glob_match("/a/[xy]/c", "/a/z/c"));
+        assert!(glob_match("/a/\\*/c", "/a/*/c"));
+        assert!(!glob_match("/a/b/*", "/a/b/c/d"));
+        assert!(glob_match("/x/**", "/x/"));
+        assert!(!glob_match("/x/**", "/x"));
+        assert!(glob_match("**/b", "/a/c/b"));
+        assert!(!glob_match("**/b", "/a/c/bx"));
+        assert!(glob_match("/a/[", "/a/["));
+    }
+
+    #[test]
+    fn a_star_heavy_pattern_cannot_backtrack_without_bound() {
+        // A `**`-heavy pattern against a long non-matching candidate:
+        // the iterative matcher returns in bounded work where the old
+        // recursive walk would backtrack exponentially.
+        let entries = vec!["**/**/**/**/**/**/**/**/z".to_string()];
+        let long = format!("{}b", "a/".repeat(1500));
+        assert!(!path_forbidden(
+            Path::new("/repo"),
+            Path::new(&long),
             &entries
         ));
     }

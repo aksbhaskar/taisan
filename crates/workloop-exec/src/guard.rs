@@ -9,6 +9,13 @@
 //! Non-unwrappable executors (`xargs`, `find -exec`/`-execdir`,
 //! `parallel`, ...) are matched on their own identity only: their argv is
 //! constructed at runtime, so the evaluator never pretends to see inside.
+//!
+//! Anything the evaluator cannot statically evaluate is refused rather
+//! than passed through: shell expansions (`$VAR`, `${...}`, `~`, glob
+//! characters, command substitution inside double quotes), wrapper options
+//! that shift the inner command's resolution root (`env -C`, `sudo -D`,
+//! `sudo -R`, `--chdir`, `--chroot`), and wrapper options outside the
+//! closed per-wrapper inventory.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -65,6 +72,12 @@ pub enum RefusalReason {
     CommandNotAllowed { command: String },
     /// A path-like token matched a global forbidden rule.
     ForbiddenPath { path: String, rule: String },
+    /// An argv word or redirect target carries a shell expansion
+    /// (`$VAR`, `${...}`, `~`, a glob character, or backticks inside
+    /// double quotes) the evaluator cannot statically evaluate. The
+    /// word is refused rather than matched literally, so a denied path
+    /// cannot be delivered through an expansion.
+    UnevaluableExpansion { token: String },
     /// A wrapper nested beyond [`MAX_WRAPPER_DEPTH`].
     WrapperDepthExceeded { wrapper: String, depth: usize },
     /// A wrapper had no inner command to evaluate.
@@ -94,6 +107,10 @@ impl fmt::Display for RefusalReason {
             Self::ForbiddenPath { path, rule } => {
                 write!(f, "path '{path}' matches forbidden rule '{rule}'")
             }
+            Self::UnevaluableExpansion { token } => write!(
+                f,
+                "token '{token}' carries a shell expansion the evaluator cannot statically evaluate"
+            ),
             Self::WrapperDepthExceeded { wrapper, depth } => write!(
                 f,
                 "wrapper '{wrapper}' exceeds the {MAX_WRAPPER_DEPTH} wrapper depth bound (at {depth})"
@@ -252,7 +269,10 @@ pub fn is_denied(command: &str, policy: &GuardPolicy) -> Option<CommandRefusal> 
 
 /// Evaluate one argv vector (already split, no shell operators) under
 /// `policy`. Useful for callers that receive a direct exec vector rather
-/// than a command string.
+/// than a command string. The same token, byte, and count bounds
+/// [`evaluate_command`] enforces apply here: a direct exec vector is not
+/// a way around the resource bounds. Tokens are literal argv — no shell
+/// expansion runs on an exec vector — so they are matched as written.
 pub fn evaluate_argv(argv: &[String], policy: &GuardPolicy) -> Result<(), CommandRefusal> {
     if argv.is_empty() {
         return Err(CommandRefusal {
@@ -262,10 +282,29 @@ pub fn evaluate_argv(argv: &[String], policy: &GuardPolicy) -> Result<(), Comman
             reason: RefusalReason::EmptyCommand,
         });
     }
+    let over_bound = |kind: &'static str| CommandRefusal {
+        segment_index: 0,
+        segment: String::new(),
+        command: String::new(),
+        reason: RefusalReason::OverBound { kind },
+    };
+    if argv.len() > MAX_TOKENS {
+        return Err(over_bound("argv token count"));
+    }
+    for token in argv {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(over_bound("argv token"));
+        }
+    }
+    let rendered = argv.join(" ");
+    if rendered.len() > MAX_COMMAND_BYTES {
+        return Err(over_bound("command string"));
+    }
     let segment = Segment {
         argv: argv.to_vec(),
         redirects: Vec::new(),
-        rendered: argv.join(" "),
+        rendered,
+        unevaluable: None,
     };
     evaluate_segment(&segment, 1, 0, policy)
 }
@@ -275,11 +314,27 @@ struct Segment {
     argv: Vec<String>,
     redirects: Vec<String>,
     rendered: String,
+    /// The first argv word or redirect target carrying a shell expansion
+    /// the evaluator cannot statically evaluate, if any. Set only by the
+    /// command-string tokenizer: a direct exec vector is already literal.
+    unevaluable: Option<String>,
+}
+
+/// One tokenized argv word. `expandable` marks a word carrying a shell
+/// expansion the evaluator cannot statically evaluate — parameter
+/// expansion (`$VAR`, `${...}`, `$'...'`, `$"..."`, `$((...))`), tilde
+/// expansion in expandable position, glob characters (`*`, `?`, `[`),
+/// or command substitution inside double quotes. Quoting is honored:
+/// `'$VAR'` is literal and stays unmarked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    text: String,
+    expandable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
-    Word(String),
+    Word(Word),
     Separator,
     Redirect,
 }
@@ -295,21 +350,49 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
     }
     let mut tokens = Vec::new();
     let mut word = String::new();
+    let mut expandable = false;
     let mut chars = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
 
-    fn flush(tokens: &mut Vec<Token>, word: &mut String) -> Result<(), String> {
+    fn flush(
+        tokens: &mut Vec<Token>,
+        word: &mut String,
+        expandable: &mut bool,
+    ) -> Result<(), String> {
         if !word.is_empty() {
             if word.len() > MAX_TOKEN_BYTES {
                 return Err("token exceeds its byte bound".into());
             }
-            tokens.push(Token::Word(std::mem::take(word)));
+            tokens.push(Token::Word(Word {
+                text: std::mem::take(word),
+                expandable: std::mem::take(expandable),
+            }));
             if tokens.len() > MAX_TOKENS {
                 return Err("command has too many tokens".into());
             }
         }
+        *expandable = false;
         Ok(())
+    }
+
+    /// Whether the character after a `$` starts an expansion the
+    /// evaluator cannot statically evaluate: parameter expansion
+    /// (`$VAR`, `${...}`, positional and special parameters), command
+    /// substitution `$(...`, arithmetic `$((...`, or the `$'...'`/`$"..."`
+    /// quoting forms. Inside double quotes only expansion forms are
+    /// unevaluable — `$'`/`$"` are literal there.
+    fn expansion_follows(
+        chars: &mut std::iter::Peekable<std::str::Chars>,
+        in_quotes: bool,
+    ) -> bool {
+        let Some(&c) = chars.peek() else {
+            return false;
+        };
+        matches!(c, '{' | '(' | '@' | '*' | '#' | '?' | '$' | '!' | '-')
+            || c.is_ascii_alphanumeric()
+            || c == '_'
+            || (!in_quotes && matches!(c, '\'' | '"'))
     }
 
     while let Some(c) = chars.next() {
@@ -330,6 +413,16 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                     };
                     word.push(next);
                 }
+                // Command substitution and parameter expansion still
+                // expand inside double quotes; they cannot be evaluated.
+                '`' => {
+                    expandable = true;
+                    word.push(c);
+                }
+                '$' if expansion_follows(&mut chars, true) => {
+                    expandable = true;
+                    word.push(c);
+                }
                 _ => word.push(c),
             }
             continue;
@@ -349,25 +442,43 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
             '`' => {
                 return Err("command substitution is not statically evaluable".into());
             }
+            // Parameter, command-substitution, and quoting expansions:
+            // the evaluator sees the token, not its value.
+            '$' if expansion_follows(&mut chars, false) => {
+                expandable = true;
+                word.push(c);
+            }
+            // Tilde expansion applies at word start and (in assignment
+            // context) after `=` or `:`; other positions are literal.
+            '~' if word.is_empty() || word.ends_with('=') || word.ends_with(':') => {
+                expandable = true;
+                word.push(c);
+            }
+            // Filename globbing expands against the live directory; the
+            // evaluator cannot know which paths it produces.
+            '*' | '?' | '[' => {
+                expandable = true;
+                word.push(c);
+            }
             '#' if word.is_empty() => {
                 // A shell comment runs to the end of the line.
                 for next in chars.by_ref() {
                     if next == '\n' {
-                        flush(&mut tokens, &mut word)?;
+                        flush(&mut tokens, &mut word, &mut expandable)?;
                         tokens.push(Token::Separator);
                         break;
                     }
                 }
             }
             '|' => {
-                flush(&mut tokens, &mut word)?;
+                flush(&mut tokens, &mut word, &mut expandable)?;
                 if chars.peek() == Some(&'|') {
                     chars.next();
                 }
                 tokens.push(Token::Separator);
             }
             '&' => {
-                flush(&mut tokens, &mut word)?;
+                flush(&mut tokens, &mut word, &mut expandable)?;
                 if chars.peek() == Some(&'&') {
                     chars.next();
                 } else if chars.peek() == Some(&'>') {
@@ -380,11 +491,11 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Separator);
             }
             ';' => {
-                flush(&mut tokens, &mut word)?;
+                flush(&mut tokens, &mut word, &mut expandable)?;
                 tokens.push(Token::Separator);
             }
             '<' | '>' => {
-                flush(&mut tokens, &mut word)?;
+                flush(&mut tokens, &mut word, &mut expandable)?;
                 // Consume the remaining redirection punctuation (`>>`,
                 // `>&`, `<>`, ...). The target is the next word.
                 while matches!(chars.peek(), Some('<') | Some('>') | Some('&')) {
@@ -393,7 +504,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Redirect);
             }
             c if c.is_whitespace() => {
-                flush(&mut tokens, &mut word)?;
+                flush(&mut tokens, &mut word, &mut expandable)?;
             }
             _ => word.push(c),
         }
@@ -401,7 +512,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
     if in_single || in_double {
         return Err("unterminated quote".into());
     }
-    flush(&mut tokens, &mut word)?;
+    flush(&mut tokens, &mut word, &mut expandable)?;
     Ok(tokens)
 }
 
@@ -409,6 +520,7 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
     let mut segments = Vec::new();
     let mut argv: Vec<String> = Vec::new();
     let mut redirects: Vec<String> = Vec::new();
+    let mut unevaluable: Option<String> = None;
     let mut expect_redirect = false;
     let mut separators = 0usize;
     let mut ended_on_separator = false;
@@ -417,6 +529,7 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
         segments: &mut Vec<Segment>,
         argv: &mut Vec<String>,
         redirects: &mut Vec<String>,
+        unevaluable: &mut Option<String>,
         ended_on_separator: &mut bool,
     ) {
         if !argv.is_empty() {
@@ -425,6 +538,7 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
                 argv: std::mem::take(argv),
                 redirects: std::mem::take(redirects),
                 rendered,
+                unevaluable: unevaluable.take(),
             });
             *ended_on_separator = false;
         }
@@ -433,11 +547,14 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
     for token in tokens {
         match token {
             Token::Word(word) => {
+                if word.expandable && unevaluable.is_none() {
+                    unevaluable = Some(word.text.clone());
+                }
                 if expect_redirect {
-                    redirects.push(word);
+                    redirects.push(word.text);
                     expect_redirect = false;
                 } else {
-                    argv.push(word);
+                    argv.push(word.text);
                 }
             }
             Token::Redirect => {
@@ -462,6 +579,7 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
                     &mut segments,
                     &mut argv,
                     &mut redirects,
+                    &mut unevaluable,
                     &mut ended_on_separator,
                 );
                 separators += 1;
@@ -476,6 +594,7 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
         &mut segments,
         &mut argv,
         &mut redirects,
+        &mut unevaluable,
         &mut ended_on_separator,
     );
     Ok((segments, separators))
@@ -499,6 +618,19 @@ fn evaluate_segment(
     depth: usize,
     policy: &GuardPolicy,
 ) -> Result<(), CommandRefusal> {
+    // A word carrying a shell expansion is refused before any matching:
+    // the evaluator cannot know which path it resolves to, so matching
+    // it literally would let a denied path pass through an expansion.
+    if let Some(token) = &segment.unevaluable {
+        return Err(refusal(
+            segment,
+            segment_index,
+            segment.argv.first().cloned().unwrap_or_default(),
+            RefusalReason::UnevaluableExpansion {
+                token: token.clone(),
+            },
+        ));
+    }
     check_paths(segment, segment_index, policy)?;
     let Some(program) = segment.argv.first() else {
         return Err(refusal(
@@ -617,6 +749,9 @@ fn evaluate_segment(
             argv: inner_argv,
             redirects: Vec::new(),
             rendered,
+            // An expandable word would already have refused this segment
+            // above; the inner argv shares the same words.
+            unevaluable: None,
         };
         return evaluate_segment(&inner, segment_index, depth + 1, policy);
     }
@@ -670,7 +805,7 @@ fn allowlist_matches(segment: &Segment, name: &str, allowed: &[String]) -> bool 
             let pattern: Vec<String> = pattern
                 .into_iter()
                 .filter_map(|token| match token {
-                    Token::Word(word) => Some(word),
+                    Token::Word(word) => Some(word.text),
                     _ => None,
                 })
                 .collect();
@@ -697,12 +832,8 @@ fn check_paths(
     if policy.forbidden_paths.is_empty() {
         return Ok(());
     }
-    let mut candidates: Vec<&str> = segment.argv.iter().skip(1).map(String::as_str).collect();
-    candidates.extend(segment.redirects.iter().map(String::as_str));
-    for candidate in candidates {
-        if !path_candidate(candidate) {
-            continue;
-        }
+    let name = program_name(segment.argv.first().map(String::as_str).unwrap_or_default());
+    let deny = |candidate: &str| -> Result<(), CommandRefusal> {
         let candidate_path = Path::new(candidate);
         if let Ok(Some(rule)) =
             path_forbidden_rule(&policy.root, candidate_path, &policy.forbidden_paths)
@@ -720,8 +851,72 @@ fn check_paths(
                 },
             ));
         }
+        Ok(())
+    };
+    let mut operands = false;
+    for token in segment.argv.iter().skip(1).map(String::as_str) {
+        if token == "--" {
+            operands = true;
+            continue;
+        }
+        if operands {
+            // Past the end-of-options marker every token is an operand:
+            // a `-`-prefixed or `NAME=value` spelling is a literal path
+            // here, not an option.
+            if token != "-" {
+                deny(token)?;
+            }
+            continue;
+        }
+        // A path operand attached to a `-`-form wrapper option
+        // (`time --output=/path`, `doas -C/path`, `env --chdir=/path`)
+        // is checked on its value; the option's own spelling is not a
+        // path.
+        if let Some(value) = attached_path_operand(&name, token) {
+            deny(value)?;
+            continue;
+        }
+        if !path_candidate(token) {
+            continue;
+        }
+        deny(token)?;
+    }
+    for token in segment.redirects.iter().map(String::as_str) {
+        deny(token)?;
     }
     Ok(())
+}
+
+/// The path operand attached to a `-`-form wrapper option, when the
+/// option is known to take a path value: `env -CPATH`/`--chdir=PATH`,
+/// `sudo -DPATH`/`-RPATH`/`--chdir=PATH`/`--chroot=PATH`,
+/// `doas -CPATH` (config file), and `time -oPATH`/`--output=PATH`
+/// (output file). The value is matched against the forbidden rules even
+/// though unwrap refuses the resolution-root-shifting options outright —
+/// a forbidden value names the better refusal reason, and a path that
+/// stays (`doas -C`, `time -o`) is checked rather than silently skipped.
+fn attached_path_operand<'a>(name: &str, token: &'a str) -> Option<&'a str> {
+    let value = match name {
+        "env" => token
+            .strip_prefix("--chdir=")
+            .or_else(|| token.strip_prefix("-C")),
+        "sudo" => token
+            .strip_prefix("--chdir=")
+            .or_else(|| token.strip_prefix("--chroot="))
+            .or_else(|| token.strip_prefix("-D"))
+            .or_else(|| token.strip_prefix("-R")),
+        "doas" => token.strip_prefix("-C"),
+        "time" => token
+            .strip_prefix("--output=")
+            .or_else(|| token.strip_prefix("-o")),
+        _ => None,
+    }?;
+    // A bare option token (`-C`, `-o`) takes its value from the next
+    // token, which is already an ordinary candidate.
+    if value.is_empty() {
+        return None;
+    }
+    Some(value)
 }
 
 fn path_candidate(token: &str) -> bool {
@@ -808,14 +1003,8 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
 /// argv. `Ok(None)` means the wrapper had no inner command.
 fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
     let mut index = 1;
-    let mut skip_next = false;
     while index < argv.len() {
         let arg = &argv[index];
-        if skip_next {
-            skip_next = false;
-            index += 1;
-            continue;
-        }
         if arg == "--" {
             index += 1;
             break;
@@ -842,10 +1031,8 @@ fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
                 }
                 index += 2;
             }
-            OptionValue::Skip => index += 1,
             OptionValue::NoCommand => return Ok(None),
         }
-        skip_next = false;
     }
     if index >= argv.len() {
         return Ok(None);
@@ -856,10 +1043,22 @@ fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
 enum OptionValue {
     None,
     Next,
-    /// Consume exactly this token and keep scanning (e.g. `timeout`'s
-    /// duration), then the next non-option is the inner command.
-    Skip,
     NoCommand,
+}
+
+/// Options that change the resolution root the inner command's relative
+/// paths resolve against are refused in every spelling (split, attached,
+/// `=`-attached): the evaluator models exactly one root, so an option
+/// that silently shifts it would leave inner relative paths resolved
+/// under a root the deny matcher never sees.
+fn root_shifting(name: &str, arg: &str) -> Result<OptionValue, String> {
+    Err(format!(
+        "wrapper '{name}' option '{arg}' shifts the inner command's resolution root and is not statically evaluable"
+    ))
+}
+
+fn unknown_option(name: &str, arg: &str) -> Result<OptionValue, String> {
+    Err(format!("wrapper '{name}' has unknown option '{arg}'"))
 }
 
 fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionValue, String> {
@@ -878,35 +1077,36 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             ) {
                 return Ok(OptionValue::None);
             }
-            if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
+            if arg == "-u" || arg == "--unset" {
                 return takes_next(next_arg);
             }
-            if arg.starts_with("--unset=") || arg.starts_with("--chdir=") {
+            if arg.starts_with("-C") || arg == "--chdir" || arg.starts_with("--chdir=") {
+                return root_shifting(name, arg);
+            }
+            if arg.starts_with("--unset=") || arg.starts_with("-u") {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "nohup" => {
             if matches!(arg, "--help" | "--version") {
                 Ok(OptionValue::None)
             } else {
-                Err(format!("wrapper 'nohup' has unknown option '{arg}'"))
+                unknown_option(name, arg)
             }
         }
         "nice" => {
             if matches!(arg, "--adjustment" | "-n") {
                 return takes_next(next_arg);
             }
-            if arg.starts_with("--adjustment=") {
+            if arg.starts_with("--adjustment=")
+                || arg.starts_with("-n")
+                || (arg.starts_with('-') && arg[1..].chars().all(|c| c.is_ascii_digit()))
+                || matches!(arg, "--help" | "--version")
+            {
                 return Ok(OptionValue::None);
             }
-            if arg.starts_with('-') && arg[1..].chars().all(|c| c.is_ascii_digit()) {
-                return Ok(OptionValue::None);
-            }
-            if arg == "--help" || arg == "--version" {
-                return Ok(OptionValue::None);
-            }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "ionice" => {
             if matches!(arg, "-c" | "-n" | "--class" | "--classdata") {
@@ -919,10 +1119,15 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             if arg.starts_with("--class=")
                 || arg.starts_with("--classdata=")
                 || arg.starts_with("--pid=")
+                || arg.starts_with("-c")
+                || arg.starts_with("-n")
             {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            if arg.starts_with("-p") {
+                return Ok(OptionValue::NoCommand);
+            }
+            unknown_option(name, arg)
         }
         "stdbuf" => {
             if matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
@@ -937,7 +1142,7 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "timeout" => {
             if matches!(arg, "-s" | "--signal" | "-k" | "--kill-after") {
@@ -945,6 +1150,8 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             }
             if arg.starts_with("--signal=")
                 || arg.starts_with("--kill-after=")
+                || arg.starts_with("-s")
+                || arg.starts_with("-k")
                 || matches!(
                     arg,
                     "--foreground" | "--preserve-status" | "-v" | "--verbose"
@@ -952,20 +1159,7 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             {
                 return Ok(OptionValue::None);
             }
-            // The first non-option is the duration; skip it, and the next
-            // non-option is the command.
-            if index >= argv.len() {
-                return Ok(OptionValue::NoCommand);
-            }
-            if index + 1 >= argv.len() {
-                return Ok(OptionValue::NoCommand);
-            }
-            if arg.starts_with('-') {
-                return Ok(OptionValue::None);
-            }
-            // The first non-option is the duration; skip just it, then
-            // the next non-option is the inner command.
-            Ok(OptionValue::Skip)
+            unknown_option(name, arg)
         }
         "time" => {
             if matches!(arg, "-o" | "--output" | "-f" | "--format") {
@@ -973,6 +1167,8 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             }
             if arg.starts_with("--output=")
                 || arg.starts_with("--format=")
+                || arg.starts_with("-o")
+                || arg.starts_with("-f")
                 || matches!(
                     arg,
                     "-p" | "-v" | "-a" | "-q" | "--append" | "--verbose" | "--quiet"
@@ -980,7 +1176,7 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "setsid" => {
             if matches!(
@@ -989,7 +1185,7 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             ) {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "sudo" => {
             if matches!(
@@ -1001,8 +1197,6 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
                     | "-T"
                     | "-r"
                     | "-t"
-                    | "-D"
-                    | "-R"
                     | "-U"
                     | "--user"
                     | "--group"
@@ -1012,11 +1206,18 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
                     | "--command-timeout"
                     | "--role"
                     | "--type"
-                    | "--chdir"
-                    | "--chroot"
                     | "--other-user"
             ) {
                 return takes_next(next_arg);
+            }
+            if arg.starts_with("-D")
+                || arg.starts_with("-R")
+                || arg == "--chdir"
+                || arg == "--chroot"
+                || arg.starts_with("--chdir=")
+                || arg.starts_with("--chroot=")
+            {
+                return root_shifting(name, arg);
             }
             if arg.starts_with("--user=")
                 || arg.starts_with("--group=")
@@ -1026,13 +1227,14 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
                 || arg.starts_with("--command-timeout=")
                 || arg.starts_with("--role=")
                 || arg.starts_with("--type=")
-                || arg.starts_with("--chdir=")
-                || arg.starts_with("--chroot=")
                 || arg.starts_with("--other-user=")
+                || ["-u", "-g", "-h", "-p", "-C", "-T", "-r", "-t", "-U"]
+                    .iter()
+                    .any(|option| arg.starts_with(option) && arg.len() > option.len())
             {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "doas" => {
             if matches!(arg, "-u" | "-C" | "-a") {
@@ -1041,20 +1243,23 @@ fn wrapper_option(name: &str, argv: &[String], index: usize) -> Result<OptionVal
             if arg.starts_with("-u") || arg.starts_with("-C") || arg.starts_with("-a") {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
         "command" => {
             if matches!(arg, "-p" | "-v" | "-V") {
                 return Ok(OptionValue::None);
             }
-            Ok(OptionValue::None)
+            unknown_option(name, arg)
         }
-        "builtin" => Ok(OptionValue::None),
+        "builtin" => unknown_option(name, arg),
         "exec" => {
             if arg == "-a" {
                 return takes_next(next_arg);
             }
-            Ok(OptionValue::None)
+            if arg.starts_with("-a") {
+                return Ok(OptionValue::None);
+            }
+            unknown_option(name, arg)
         }
         _ => Err(format!("'{name}' is not in the closed wrapper inventory")),
     }
