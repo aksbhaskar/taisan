@@ -15,7 +15,7 @@
 //!
 //! | detector | durable records |
 //! |---|---|
-//! | `judgment_waits` | `review_rounds` sealed without `round_judgments` coverage of `set_digest`; `paused` Executions whose `paused_judgment` Attention has no `attention_acks` row for the current wait generation; undecodable store records |
+//! | `judgment_waits` | `review_rounds` sealed without `round_judgments` coverage of `set_digest` whose occurrence set is non-empty or unreadable — a sealed empty set awaits no judgment and is excluded from the items, counted in section context as `excluded_empty_rounds`; `paused` Executions whose `paused_judgment` Attention has no `attention_acks` row for the current wait generation; undecodable store records |
 //! | `released_wait_blocked` | nonterminal `paused`/`waiting` Executions with a pause/waiting reason, Attention acknowledged for the current wait generation, and no accepted `resume`/`retry` Command committed inside it |
 //! | `orphaned_findings` | `finding_occurrences` on uncovered rounds with no unresolved writer Invocation; ownership `proven`/`foreign`/`uncertain` |
 //! | `parked_selector_starvation` | `deferrals` aged past the event-sequence threshold plus `capacity_slots`/`resource_reservations` context |
@@ -113,7 +113,8 @@ fn section<T: Serialize>(
 pub struct AnomalyCensus {
     /// The store sequence the census read — the snapshot `as_of`.
     pub as_of: EventSequence,
-    /// Open judgment waits: uncovered sealed rounds, unacknowledged
+    /// Open judgment waits: uncovered sealed rounds carrying
+    /// occurrences (or whose occurrence read failed), unacknowledged
     /// paused-judgment Attention, and unreadable records.
     pub judgment_waits: DetectorSection<JudgmentWaitItem>,
     /// Released waits whose parent Execution never saw its
@@ -138,7 +139,12 @@ pub struct AnomalyCensus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JudgmentWaitItem {
-    /// A sealed review round no `round_judgments` row covers.
+    /// A sealed review round no `round_judgments` row covers, whose
+    /// occurrence set is non-empty or unreadable. A round whose
+    /// sealed occurrence set is empty awaits no judgment — the
+    /// runtime gates treat an empty set as satisfied — so it is
+    /// excluded from the items and counted in `context` as
+    /// `excluded_empty_rounds`.
     UnjudgedRound {
         work_id: WorkId,
         round_id: String,
@@ -589,12 +595,26 @@ pub fn anomaly_census(
     // Unreadable records lead the section: "we could not read this" is
     // the strongest anomaly signal and must survive the item cap.
     let mut judgment_items: Vec<JudgmentWaitItem> = unreadable;
+    // Sealed rounds excluded from the wait items because their
+    // occurrence set read empty — counted, never silently dropped.
+    let mut excluded_empty_rounds: usize = 0;
     for scan in &scans {
         let work_id = &scan.work.id;
-        // Sealed rounds without complete judgment coverage.
+        // Sealed rounds without complete judgment coverage. A round
+        // whose occurrence set read empty can never receive a judgment
+        // — the runtime gates agree: a Review observation pauses for
+        // judgment only when occurrences exist, and the completion
+        // lane treats an empty set as satisfied — so it is excluded
+        // from the items and accounted in the section context. An
+        // occurrence set that failed to read (`None`) cannot prove
+        // emptiness and stays reported, whatever its coverage.
         if let Some(rounds) = &scan.rounds {
             for rs in rounds {
                 if round_covered(rs) {
+                    continue;
+                }
+                if rs.occurrences.as_ref().is_some_and(|o| o.is_empty()) {
+                    excluded_empty_rounds += 1;
                     continue;
                 }
                 judgment_items.push(JudgmentWaitItem::UnjudgedRound {
@@ -639,6 +659,7 @@ pub fn anomaly_census(
         limit,
         Some(serde_json::json!({
             "note": "unreadable records lead the section; detector items follow in store order",
+            "excluded_empty_rounds": excluded_empty_rounds,
         })),
     );
 
