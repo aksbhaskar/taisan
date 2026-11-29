@@ -1070,8 +1070,30 @@ pub(crate) fn deadline_payload(
     })
 }
 
+/// The receipt-agnostic count of recorded ops of a kind — the fresh
+/// ordinal a mint derives. A mint site may use this only after
+/// `unreceipted_op` came back empty for the kind: minting while a
+/// pending attempt exists supersedes it into an orphan the endpoint
+/// never answers.
 pub(crate) fn count_kind(ops: &[ExecutorOperation], kind: OperationKind) -> usize {
     ops.iter().filter(|o| o.operation_kind == kind).count()
+}
+
+/// The recorded-but-unreceipted operation of a kind — the pending
+/// attempt a drive pass replays verbatim before any fresh mint.
+/// Deriving the next ordinal from `count_kind` alone counts this op
+/// toward a new id, so a mint site that skipped this lookup would
+/// supersede the pending attempt: the ledger accumulates orphan
+/// operations and the endpoint never sees the recorded bytes.
+/// Returns the first (oldest) match; a pass mints at most one op of a
+/// kind and only when none is pending, so at most one exists in
+/// practice — extras can only be debris recorded by an older build.
+pub(crate) fn unreceipted_op(
+    ops: &[ExecutorOperation],
+    kind: OperationKind,
+) -> Option<&ExecutorOperation> {
+    ops.iter()
+        .find(|o| o.operation_kind == kind && o.receipt_body.is_none())
 }
 
 /// Drive the durable stop intent: mint the `request_stop` command —

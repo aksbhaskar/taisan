@@ -58,7 +58,7 @@ use crate::remote_dispatch::{
 use crate::remote_reconcile::{
     Answer, ReconcileReport, RemoteTransport, TransportError, count_fault, count_kind,
     deadline_payload, emit_fence, issue_or_replay, mint_command, receipt_reason, reconcile_request,
-    record_and_issue, remote_identity, report_fact, terminal_receipt,
+    record_and_issue, remote_identity, report_fact, terminal_receipt, unreceipted_op,
 };
 use crate::supervisor::ExecError;
 
@@ -894,20 +894,29 @@ fn drive_collection(
         _ => {}
     }
 
-    // Mint the collect operation — deterministic ordinal, replayed
-    // verbatim when already recorded.
-    let ordinal = count_kind(&ops, OperationKind::Collect);
-    let mut payload = deadline_payload(fields, now_unix_seconds);
-    payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
-    let command = mint_command(fields, OperationKind::Collect, ordinal, payload)?;
-    let op = ExecutorOperation::new(&command)
-        .map_err(|e| ExecError::Fault(format!("collect command cannot seal: {e}")))?;
-    let receipt = match ops.iter().find(|o| o.operation_id == op.operation_id) {
+    // A recorded-but-unreceipted collect is the pending attempt:
+    // replay its recorded command verbatim. The generic reconcile
+    // replay stage never reaches here — bound-terminal adoption
+    // returns first — so minting from `count_kind` alone would count
+    // the pending op toward a fresh ordinal and supersede it, leaving
+    // an orphan the endpoint never answers.
+    let receipt = match unreceipted_op(&ops, OperationKind::Collect) {
         Some(recorded) => match issue_or_replay(store, transport, recorded)? {
             Answer::Receipt(r) => Some(*r),
             Answer::Fault => None,
         },
-        None => record_and_issue(store, transport, op)?,
+        // Mint the collect — deterministic ordinal over the recorded
+        // attempts; a fresh id only once every recorded collect is
+        // receipted.
+        None => {
+            let ordinal = count_kind(&ops, OperationKind::Collect);
+            let mut payload = deadline_payload(fields, now_unix_seconds);
+            payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
+            let command = mint_command(fields, OperationKind::Collect, ordinal, payload)?;
+            let op = ExecutorOperation::new(&command)
+                .map_err(|e| ExecError::Fault(format!("collect command cannot seal: {e}")))?;
+            record_and_issue(store, transport, op)?
+        }
     };
     let Some(receipt) = receipt else {
         count_fault(
@@ -946,21 +955,39 @@ fn drive_collection(
             &mut local_report,
         ),
         "incomplete" => {
+            // The endpoint's reason is part of the closed invalid
+            // vocabulary: a produced-but-undeliverable collection is
+            // `limit_exceeded` — the same token `collect_remote`
+            // persists for an over-limit declared set — while an
+            // absent member is `collection_incomplete`. Every other
+            // wire reason records the closed default; the
+            // classification matches what a repair pass re-derives
+            // from the sealed row.
+            let reason = match receipt_reason(Some(&receipt)).as_str() {
+                "limit_exceeded" => "limit_exceeded",
+                _ => "collection_incomplete",
+            };
             record_terminal_collection(
                 store,
                 fields,
                 request_id,
                 &invocation,
                 &terminal,
-                "collection_incomplete",
+                reason,
                 now_unix_seconds,
             )?;
+            let classification = match reason {
+                "collection_incomplete" => ReportClassification::Absent,
+                other => ReportClassification::Invalid {
+                    reasons: vec![other.to_string()],
+                },
+            };
             emit_remote_report(
                 store,
                 config,
                 &request,
                 &invocation,
-                ReportClassification::Absent,
+                classification,
                 None,
                 None,
                 now_unix_seconds,
@@ -1319,19 +1346,25 @@ fn drive_acknowledge(
         return Ok(true);
     }
     let prior = store.transact(|tx| tx.executor_reconcile(request_id))?;
-    let ordinal = count_kind(ops, OperationKind::Acknowledge);
-    let mut payload = deadline_payload(fields, now_unix_seconds);
-    payload["collection_id"] = json!(collection.collection_id);
-    payload["collection_digest"] = json!(collection.collection_digest);
-    let command = mint_command(fields, OperationKind::Acknowledge, ordinal, payload)?;
-    let op = ExecutorOperation::new(&command)
-        .map_err(|e| ExecError::Fault(format!("acknowledge command cannot seal: {e}")))?;
-    let receipt = match ops.iter().find(|o| o.operation_id == op.operation_id) {
+    // A recorded-but-unreceipted acknowledge is the pending attempt —
+    // replay its recorded command verbatim rather than minting a fresh
+    // ordinal that supersedes it (the reconcile replay stage never
+    // reaches this drive; see the collect arm above).
+    let receipt = match unreceipted_op(ops, OperationKind::Acknowledge) {
         Some(recorded) => match issue_or_replay(store, transport, recorded)? {
             Answer::Receipt(r) => Some(*r),
             Answer::Fault => None,
         },
-        None => record_and_issue(store, transport, op)?,
+        None => {
+            let ordinal = count_kind(ops, OperationKind::Acknowledge);
+            let mut payload = deadline_payload(fields, now_unix_seconds);
+            payload["collection_id"] = json!(collection.collection_id);
+            payload["collection_digest"] = json!(collection.collection_digest);
+            let command = mint_command(fields, OperationKind::Acknowledge, ordinal, payload)?;
+            let op = ExecutorOperation::new(&command)
+                .map_err(|e| ExecError::Fault(format!("acknowledge command cannot seal: {e}")))?;
+            record_and_issue(store, transport, op)?
+        }
     };
     let Some(receipt) = receipt else {
         count_fault(

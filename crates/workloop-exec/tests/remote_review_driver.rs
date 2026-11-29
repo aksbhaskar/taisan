@@ -2162,6 +2162,422 @@ fn an_unacknowledged_collection_is_driven_after_the_report_lands() {
     );
 }
 
+/// A `collect` issue that faults after its command committed leaves a
+/// recorded-but-unreceipted operation — the pending attempt. The next
+/// pass replays that recorded command verbatim — the same operation id
+/// and the same canonical bytes — never a fresh ordinal that supersedes
+/// it with a second operation row.
+#[test]
+fn a_faulted_collect_replays_the_recorded_operation_verbatim() {
+    let rig = rig("collect-replay");
+    let seeded = seed_remote_review(&rig, "remote-review-collect-replay");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    // The stop proof lands on the observe (pass 1); the newly-resolved
+    // invocation enters the report-pending set, so pass 2 mints the
+    // collect — into an exhausted script: recorded, never answered.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let collect_ops: Vec<ExecutorOperation> = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect();
+    assert_eq!(collect_ops.len(), 1, "the faulted collect is recorded once");
+    let recorded = &collect_ops[0];
+    assert!(
+        recorded.receipt_body.is_none(),
+        "the faulted collect is recorded unreceipted"
+    );
+    let recorded_id = recorded.operation_id.clone();
+    let recorded_body = recorded.command_body.clone();
+
+    // The next pass replays the recorded command verbatim: the wire sees
+    // the same operation id and bytes, and no second collect op is
+    // minted.
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "negative",
+        "findings_reported",
+        vec![json!({
+            "key": "find-1",
+            "summary": "unchecked error path",
+            "severity": "major",
+            "position": "src/lib.rs:41",
+        })],
+    );
+    factory.feed(vec![
+        collected("col-1", &[("report.json", &report_body, "worker")]),
+        acknowledged(),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let collect_ops: Vec<ExecutorOperation> = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect();
+    assert_eq!(
+        collect_ops.len(),
+        1,
+        "the pending attempt replayed — no second collect operation minted"
+    );
+    let sent = factory.sent();
+    let wire_collects: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .collect();
+    let last = wire_collects.last().expect("a collect reached the wire");
+    assert_eq!(
+        last.operation_id, recorded_id,
+        "the wire saw the recorded operation id, not a fresh ordinal"
+    );
+    assert_eq!(
+        last.to_canonical_bytes().unwrap(),
+        recorded_body,
+        "the wire saw the recorded command bytes verbatim"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+}
+
+/// A faulted `acknowledge` is likewise the pending attempt: recorded
+/// unreceipted, replayed verbatim on the next pass — the wire sees the
+/// recorded `acknowledge:1` bytes, not a superseding `acknowledge:2`,
+/// and the durable row still reaches `Acknowledged`.
+#[test]
+fn a_faulted_acknowledge_replays_the_recorded_operation_verbatim() {
+    let rig = rig("ack-replay");
+    let seeded = seed_remote_review(&rig, "remote-review-ack-replay");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "negative",
+        "findings_reported",
+        vec![json!({
+            "key": "find-1",
+            "summary": "unchecked error path",
+            "severity": "major",
+            "position": "src/lib.rs:41",
+        })],
+    );
+
+    // The collect lands and the report fact emits; the acknowledge
+    // issues into an exhausted script — recorded unreceipted.
+    factory.feed(vec![collected(
+        "col-1",
+        &[("report.json", &report_body, "worker")],
+    )]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let ack_ops: Vec<ExecutorOperation> = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Acknowledge)
+        .collect();
+    assert_eq!(ack_ops.len(), 1, "the faulted acknowledge is recorded once");
+    let recorded = &ack_ops[0];
+    assert!(
+        recorded.receipt_body.is_none(),
+        "the faulted acknowledge is recorded unreceipted"
+    );
+    let recorded_id = recorded.operation_id.clone();
+    let recorded_body = recorded.command_body.clone();
+
+    factory.feed(vec![acknowledged()]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let ack_ops: Vec<ExecutorOperation> = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Acknowledge)
+        .collect();
+    assert_eq!(
+        ack_ops.len(),
+        1,
+        "the pending attempt replayed — no second acknowledge operation minted"
+    );
+    let sent = factory.sent();
+    let wire_acks: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Acknowledge)
+        .collect();
+    let last = wire_acks.last().expect("an acknowledge reached the wire");
+    assert_eq!(
+        last.operation_id, recorded_id,
+        "the wire saw the recorded operation id, not a fresh ordinal"
+    );
+    assert_eq!(
+        last.to_canonical_bytes().unwrap(),
+        recorded_body,
+        "the wire saw the recorded command bytes verbatim"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+}
+
+/// An `unavailable` collect is a receipted answer, not a pending
+/// attempt: the next pass admits a fresh operation — `collect:2`
+/// minted over the receipted `collect:1`, no `conflicting_replay` —
+/// while verbatim replay stays reserved for recorded-but-unreceipted
+/// ops.
+#[test]
+fn an_unavailable_collect_receipt_mints_a_fresh_operation() {
+    let rig = rig("unavailable-remint");
+    let seeded = seed_remote_review(&rig, "remote-review-unavailable-remint");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        json!({"status": "unavailable", "reason": "unavailable"}),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let collect_ops: Vec<ExecutorOperation> = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect();
+    assert_eq!(
+        collect_ops.len(),
+        1,
+        "the unanswered collect is recorded once"
+    );
+    assert!(
+        collect_ops[0].receipt_body.is_some(),
+        "an unavailable answer is a receipt — the op is not a pending attempt"
+    );
+    let retried_id = collect_ops[0].operation_id.clone();
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "an unavailable collect seals no terminal row"
+    );
+
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "negative",
+        "findings_reported",
+        vec![json!({
+            "key": "find-1",
+            "summary": "unchecked error path",
+            "severity": "major",
+            "position": "src/lib.rs:41",
+        })],
+    );
+    factory.feed(vec![
+        collected("col-1", &[("report.json", &report_body, "worker")]),
+        acknowledged(),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let collect_ops: Vec<ExecutorOperation> = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect();
+    assert_eq!(
+        collect_ops.len(),
+        2,
+        "the receipted retry answer admits a fresh attempt"
+    );
+    let sent = factory.sent();
+    let wire_collects: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .collect();
+    let last = wire_collects
+        .last()
+        .expect("a fresh collect reached the wire");
+    assert_ne!(
+        last.operation_id, retried_id,
+        "the fresh attempt mints a new operation id"
+    );
+    assert!(
+        last.operation_id.ends_with(":collect:2"),
+        "the ordinal counts the receipted retry: {retried_id} then {}",
+        last.operation_id
+    );
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert!(
+        cursor.fenced_class.is_none(),
+        "a fresh mint never trips conflicting_replay"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+}
+
+/// An `incomplete` collect whose endpoint reason is `limit_exceeded` —
+/// produced bodies that fit the Invocation limits but not the inline
+/// delivery bound — records the closed `limit_exceeded` reason and the
+/// `Invalid` classification `collect_remote` would persist, never a
+/// hardcoded `collection_incomplete`/`Absent` that seals a produced
+/// report as absent.
+#[test]
+fn an_over_bound_collection_records_limit_exceeded() {
+    let rig = rig("over-bound");
+    let seeded = seed_remote_review(&rig, "remote-review-over-bound");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        json!({
+            "status": "incomplete",
+            "reason": "limit_exceeded",
+            "diagnostic": "collection bodies exceed the inline delivery bound",
+        }),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let collection = rig
+        .store
+        .transact(|tx| tx.executor_collection(&seeded.request_id))
+        .unwrap()
+        .expect("terminal collection row");
+    assert_eq!(collection.state, ExecutorCollectionState::Invalid);
+    assert_eq!(
+        collection.invalid_reason.as_deref(),
+        Some("limit_exceeded"),
+        "the endpoint's closed reason is preserved, not overwritten"
+    );
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"limit_exceeded\"] }".to_string()],
+        "a produced-but-undeliverable report is Invalid evidence, never Absent"
+    );
+
+    // The durable verdict replays: another pass collects nothing.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let collects = factory
+        .sent()
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .count();
+    assert_eq!(collects, 1, "the terminal row replays, never re-collects");
+}
+
 /// The durable request's recorded stop proof — the receipt digest
 /// every `collect` command's payload names.
 fn stop_proof_receipt(rig: &Rig, seeded: &Seeded) -> ExecutorReceiptV1 {
