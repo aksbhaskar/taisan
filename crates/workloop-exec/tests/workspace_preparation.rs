@@ -505,6 +505,137 @@ fn receipt_stamp_binds_only_durable_receipt_bytes() {
     );
 }
 
+/// A stamp that happens to carry the correct effect digest but does not
+/// verify under the lane authority — minted by a foreign key, or
+/// asserting a different subject — is not a binding marker. The reuse
+/// path's keep decision is cryptographic: only a stamp that verifies
+/// *and* binds the durable receipt bytes stays; anything else is
+/// re-stamped under the lane authority.
+#[test]
+fn receipt_stamp_convergence_rejects_a_stamp_that_does_not_verify() {
+    let root = tmp_root("receipt-stamp-forged");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-forged", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let source = source(&root, &src);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+    let verify = || {
+        self_effect::verify_effect(
+            &stamp_dir,
+            &authority,
+            &e,
+            &InvocationId(request.invocation_id.clone()),
+            &subject,
+            &digest,
+        )
+    };
+    verify().unwrap();
+
+    // Residue three: a parseable stamp naming the right digest but
+    // minted under a foreign key — matching fields alone must not keep
+    // it; convergence re-stamps under the lane authority.
+    let foreign = workloop_core::provenance::SelfEffectAuthority::from_secret(
+        "foreign-key",
+        b"not the lane key",
+    );
+    self_effect::stamp_effect(
+        &stamp_dir,
+        &foreign,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .unwrap();
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    verify().unwrap();
+
+    // A stamp already verifiably binding the receipt survives a
+    // re-prepare of the same request — convergence keeps what already
+    // binds, it does not churn the same attribution.
+    let prior = self_effect::read_stamp(&stamp_dir, &subject)
+        .unwrap()
+        .expect("converged stamp");
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    assert_eq!(
+        self_effect::read_stamp(&stamp_dir, &subject).unwrap(),
+        Some(prior),
+        "a stamp already verifiably binding the receipt is kept, not re-minted"
+    );
+}
+
+/// A stamp that verifies under the lane authority but names another
+/// subject — a valid stamp planted at this subject's path — does not
+/// bind this receipt: MAC alone is not the keep decision, the embedded
+/// subject must name the effect the path serves.
+#[test]
+fn receipt_stamp_convergence_rejects_a_subject_mismatched_stamp() {
+    let root = tmp_root("receipt-stamp-misplaced");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-misplaced", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let source = source(&root, &src);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+
+    // Plant a lane-keyed stamp whose embedded subject names a different
+    // effect at this subject's path — `write_stamp` always lands on its
+    // own subject's path, so reaching this state means the file was
+    // moved into place.
+    let misplaced = authority.stamp(
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        "workspace:ws-other/receipt",
+        &digest,
+    );
+    let planted = stamp_dir.join(format!(
+        "{}.json",
+        sha256_hex("self-effect-stamp-name-v1", subject.as_bytes())
+    ));
+    std::fs::write(&planted, serde_json::to_vec(&misplaced).unwrap()).unwrap();
+
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    let stamp = self_effect::read_stamp(&stamp_dir, &subject)
+        .unwrap()
+        .expect("the mismatched stamp is replaced");
+    assert_eq!(
+        stamp.subject, subject,
+        "convergence re-stamps the receipt's own subject"
+    );
+    self_effect::verify_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .unwrap();
+}
+
 /// A successor request that re-binds the receipt writes new durable
 /// bytes: any stamp asserting the earlier bytes is dropped before the
 /// new receipt lands, and the fresh stamp binds the receipt on disk —

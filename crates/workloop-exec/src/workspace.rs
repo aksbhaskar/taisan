@@ -333,11 +333,16 @@ fn write_receipt(
     Ok(())
 }
 
-/// Re-stamp a reused receipt whose self-effect marker never landed or
-/// binds different bytes — the convergence the commit-then-stamp order
-/// cannot reach on a no-write path. A stamp already binding the durable
-/// receipt bytes stays: it may have been minted by an earlier Execution
-/// of this request, and that attribution is the truth.
+/// Re-stamp a reused receipt whose self-effect marker never landed,
+/// does not verify, or binds different bytes — the convergence the
+/// commit-then-stamp order cannot reach on a no-write path. A stamp
+/// already *verifiably* binding the durable receipt bytes stays — the
+/// reuse path only serves this request's own pin, so re-minting what
+/// already binds would just churn the same attribution. A stamp that
+/// fails verification — wrong key, bad MAC, or an embedded
+/// subject/digest that does not name this receipt — is never kept on
+/// the strength of a coincidental field match; it is re-stamped under
+/// the lane authority.
 fn ensure_receipt_stamp(
     control: &Path,
     work_id: &str,
@@ -352,7 +357,13 @@ fn ensure_receipt_stamp(
         PreparationError::Io(std::io::Error::other(error.to_string()))
     };
     match self_effect::read_stamp(&stamp_dir, &subject).map_err(io)? {
-        Some(existing) if existing.effect_digest == digest => Ok(()),
+        Some(existing)
+            if existing.subject == subject
+                && existing.effect_digest == digest
+                && stamp.authority.verify_mac(&existing).is_ok() =>
+        {
+            Ok(())
+        }
         _ => self_effect::stamp_effect(
             &stamp_dir,
             stamp.authority,

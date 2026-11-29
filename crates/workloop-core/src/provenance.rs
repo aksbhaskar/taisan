@@ -15,9 +15,9 @@
 //!
 //! The four classes are closed:
 //!
-//! - [`EffectClass::Own`] — this Execution's effect;
-//! - [`EffectClass::Managed`] — a *different* Execution of this
-//!   installation, proven by its bound record;
+//! - [`EffectClass::Own`] — this Invocation's effect;
+//! - [`EffectClass::Managed`] — a verified lane effect attributed to a
+//!   different Execution, or a different Invocation of this Execution;
 //! - [`EffectClass::External`] — the authenticated writer matches no
 //!   lane-bound record;
 //! - [`EffectClass::Unverifiable`] — no unforgeable hook exists.
@@ -49,9 +49,10 @@ pub const OPERATOR_TRAILER_KEY: &str = "Taisan-Operator-Identity";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectClass {
-    /// Proven this Execution's effect.
+    /// Proven this Invocation's effect.
     Own,
-    /// Proven to belong to a different Execution of this installation.
+    /// Proven to belong to a different Execution — or a different
+    /// Invocation of this Execution — of this installation.
     Managed,
     /// The authenticated writer matches no lane-bound record.
     External,
@@ -203,30 +204,33 @@ pub fn classify_mutation(
                 if stamp.subject == mutation.subject
                     && stamp.effect_digest == mutation.effect_digest =>
             {
-                if &stamp.execution_id == context.execution_id {
-                    return EffectClassification {
-                        class: EffectClass::Own,
-                        execution_id: Some(stamp.execution_id.clone()),
-                        invocation_id: Some(stamp.invocation_id.clone()),
-                        writer: VerifiedWriter::SelfEffect {
-                            execution_id: stamp.execution_id.clone(),
-                            invocation_id: stamp.invocation_id.clone(),
-                        },
-                        reason: "verified self-effect stamp binds this Execution".into(),
-                    };
-                }
+                // `own` binds the stamp's full identity — Execution and
+                // Invocation — matching `verify_stamp`'s bound fields; a
+                // stamp minted for another Invocation of this Execution
+                // is a verified lane effect but not this Invocation's.
+                let own = &stamp.execution_id == context.execution_id
+                    && &stamp.invocation_id == context.invocation_id;
                 return EffectClassification {
-                    class: EffectClass::Managed,
+                    class: if own {
+                        EffectClass::Own
+                    } else {
+                        EffectClass::Managed
+                    },
                     execution_id: Some(stamp.execution_id.clone()),
                     invocation_id: Some(stamp.invocation_id.clone()),
                     writer: VerifiedWriter::SelfEffect {
                         execution_id: stamp.execution_id.clone(),
                         invocation_id: stamp.invocation_id.clone(),
                     },
-                    reason: format!(
-                        "verified self-effect stamp is bound to execution {}",
-                        stamp.execution_id.0
-                    ),
+                    reason: if own {
+                        "verified self-effect stamp binds this Invocation".into()
+                    } else {
+                        format!(
+                            "verified self-effect stamp is bound to execution {} \
+                             invocation {}",
+                            stamp.execution_id.0, stamp.invocation_id.0
+                        )
+                    },
                 };
             }
             Ok(()) => {

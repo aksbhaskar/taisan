@@ -280,6 +280,58 @@ fn self_effect_stamp_from_another_execution_is_managed() {
 }
 
 #[test]
+fn self_effect_stamp_from_another_invocation_of_this_execution_is_managed() {
+    let authority = authority();
+    let execution = execution("e-1");
+    let minting_invocation = invocation("inv-1");
+    let current_invocation = invocation("inv-2");
+    let subject = "workspace:ws-w-1/receipt";
+    let digest = "digest-1";
+    let stamp = authority.stamp(&execution, &minting_invocation, subject, digest);
+    let mut observed = mutation(subject, digest);
+    observed.self_effect = Some(stamp);
+
+    let context = ClassificationContext {
+        installation: &host(),
+        execution_id: &execution,
+        invocation_id: &current_invocation,
+        self_effects: &authority,
+        lane_runs: &[],
+    };
+    let classified = classify_mutation(&context, &observed);
+    // The stamp is authentic and binds the observed subject/digest, but
+    // the lane minted it under another Invocation of this Execution —
+    // `verify_stamp` refuses it as a binding mismatch, so the classifier
+    // must never call it this Invocation's own.
+    assert_eq!(classified.class, EffectClass::Managed);
+    assert_ne!(classified.class, EffectClass::Own);
+    assert_eq!(classified.execution_id, Some(execution.clone()));
+    assert_eq!(classified.invocation_id, Some(minting_invocation));
+
+    // The downstream decisions follow the Managed class: adoption is
+    // attributed to the other lane run, and this Invocation's claim on
+    // the record is refused and surfaced — the cross-invocation effect
+    // may be read as lane work but never claimed as own.
+    assert!(matches!(
+        provenance_decision(&classified),
+        ProvenanceDecision::AttributeOtherLane { .. }
+    ));
+    assert!(matches!(
+        quarantine_decision(&classified),
+        QuarantineDecision::AttributeOtherLane { .. }
+    ));
+    let claim = decide_record_claim(&execution, &classified);
+    assert!(!claim.allowed());
+    assert!(matches!(
+        claim,
+        ClaimDecision::RefuseAttention {
+            class: EffectClass::Managed,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn self_effect_stamp_is_bound_to_its_subject_and_digest() {
     let authority = authority();
     let execution = execution("e-1");
