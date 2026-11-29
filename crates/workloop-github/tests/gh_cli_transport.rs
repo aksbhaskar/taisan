@@ -925,10 +925,14 @@ exit 0
         issue: IssueId::trusted("7"),
         display_number: Some(7),
     };
+    // The window anchors after the first call so its answer time
+    // cannot eat the budget the later calls share — the third call's
+    // no-spawn refusal stays deterministic while the second call's
+    // stub always gets the full window to log before sleeping.
+    assert!(api.read_issue(&issue).is_ok(), "the first call answers");
     api.set_read_deadline(Some(
         std::time::Instant::now() + std::time::Duration::from_secs(3),
     ));
-    assert!(api.read_issue(&issue).is_ok(), "the first call answers");
     assert!(
         matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
         "the second call dies at the shared deadline, not a fresh budget"
@@ -1506,10 +1510,13 @@ esac
 /// succeeds mid-call; the stub then sleeps 30s. If `wait_bounded`
 /// still added a fresh `effective` at spawn success, the call would
 /// return at HOLD_MS + TIMEOUT_MS; sharing one deadline returns it at
-/// TIMEOUT_MS.
+/// TIMEOUT_MS. HOLD_MS stays inside the retry budget (10 × 25 ms)
+/// with ~100 ms of scheduling slack — the sibling tests' 150 ms — so
+/// the release does not race the final spawn attempt within that
+/// window.
 #[test]
 fn spawn_retry_spends_the_wait_budget_under_the_same_deadline() {
-    const HOLD_MS: u64 = 250;
+    const HOLD_MS: u64 = 150;
     const TIMEOUT_MS: u64 = 700;
     let dir = tempdir("etxtbsy-shared-deadline");
     let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
