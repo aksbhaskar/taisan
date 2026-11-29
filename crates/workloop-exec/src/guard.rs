@@ -637,6 +637,13 @@ fn build_segments(tokens: Vec<Token>) -> Result<(Vec<Segment>, usize), String> {
     if expect_redirect {
         return Err("redirection has no target".into());
     }
+    if argv.is_empty() && !redirects.is_empty() {
+        // The same refusal the Separator arm applies mid-command: a
+        // redirect-only trailing segment is legal shell (the null
+        // command still performs the redirection), so it cannot be
+        // dropped — its target must never escape the path deny.
+        return Err("redirection has no command".into());
+    }
     finish(
         &mut segments,
         &mut argv,
@@ -972,10 +979,28 @@ fn check_paths(
             }
             continue;
         }
+        // An `=`-attached option value (`--opt=value`, `-o=value`)
+        // carries an operand for every command, not only the wrapper
+        // inventory — the evaluator cannot attribute it to a known
+        // option, so the value is checked more aggressively than a
+        // bare operand (it cannot benefit from the env-assignment
+        // carve-out). It denies only when it lands on a forbidden
+        // rule; an empty value contributes nothing.
+        if token.starts_with('-')
+            && let Some((head, value)) = token.split_once('=')
+            && !value.is_empty()
+        {
+            deny(value)?;
+            // A short-option optarg keeps the `=` (`-o=path` hands the
+            // tool `=path` literally), so the un-stripped remainder is
+            // a candidate too — a rule may name a leading-`=` path.
+            deny(&token[head.len()..])?;
+            continue;
+        }
         // A path operand attached to a `-`-form wrapper option
-        // (`time --output=/path`, `doas -C/path`, `env --chdir=/path`)
-        // is checked on its value; the option's own spelling is not a
-        // path.
+        // (`doas -C/path`, `time -o/path`, `env -C/path`) is checked on
+        // its value; the option's own spelling is not a path. The
+        // `=`-spellings are already handled above.
         if let Some(value) = attached_path_operand(&name, token) {
             deny(value)?;
             continue;
@@ -992,27 +1017,23 @@ fn check_paths(
 }
 
 /// The path operand attached to a `-`-form wrapper option, when the
-/// option is known to take a path value: `env -CPATH`/`--chdir=PATH`,
-/// `sudo -DPATH`/`-RPATH`/`--chdir=PATH`/`--chroot=PATH`,
-/// `doas -CPATH` (config file), and `time -oPATH`/`--output=PATH`
-/// (output file). The value is matched against the forbidden rules even
-/// though unwrap refuses the resolution-root-shifting options outright —
-/// a forbidden value names the better refusal reason, and a path that
-/// stays (`doas -C`, `time -o`) is checked rather than silently skipped.
+/// option is known to take a path value: `env -CPATH`,
+/// `sudo -DPATH`/`-RPATH`, `doas -CPATH` (config file), and
+/// `time -oPATH` (output file). The value is matched against the
+/// forbidden rules even though unwrap refuses the resolution-root-
+/// shifting options outright — a forbidden value names the better
+/// refusal reason, and a path that stays (`doas -C`, `time -o`) is
+/// checked rather than silently skipped. `=`-spellings with a non-empty
+/// value are handled by the generic `=`-check above; an empty one
+/// (`-C=`, `-o=`) still reaches here and yields `"="` as the candidate.
 fn attached_path_operand<'a>(name: &str, token: &'a str) -> Option<&'a str> {
     let value = match name {
-        "env" => token
-            .strip_prefix("--chdir=")
-            .or_else(|| token.strip_prefix("-C")),
+        "env" => token.strip_prefix("-C"),
         "sudo" => token
-            .strip_prefix("--chdir=")
-            .or_else(|| token.strip_prefix("--chroot="))
-            .or_else(|| token.strip_prefix("-D"))
+            .strip_prefix("-D")
             .or_else(|| token.strip_prefix("-R")),
         "doas" => token.strip_prefix("-C"),
-        "time" => token
-            .strip_prefix("--output=")
-            .or_else(|| token.strip_prefix("-o")),
+        "time" => token.strip_prefix("-o"),
         _ => None,
     }?;
     // A bare option token (`-C`, `-o`) takes its value from the next

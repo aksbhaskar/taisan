@@ -772,6 +772,150 @@ fn an_unevaluable_path_token_or_entry_list_refuses_rather_than_passing_the_deny(
 }
 
 #[test]
+fn a_redirect_only_segment_refuses_including_after_a_separator() {
+    let root = Root::new("redirect-only");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    // A redirect-only command is legal shell — the null command still
+    // performs the redirection — so the evaluator cannot drop it: every
+    // position refuses as unparseable rather than letting the target
+    // escape the path deny.
+    for command in [
+        "> public/out",
+        "cat public/file && > public/out",
+        "cat public/file ; > public/out",
+        "cat public/file | > public/out",
+        "cat public/file\n> public/out",
+        "cat public/file && &> public/out",
+        "cat public/file && > secret/file",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} dropped a redirect-only segment"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::Unparseable { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // A redirect missing its target refuses the same way at end of
+    // input, `&>` included.
+    for command in ["cat public/file && >", "cat public/file && &>"] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} allowed a targetless redirect"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::Unparseable { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // An attached redirect on a real command is still checked, not refused.
+    assert!(evaluate_command("cat public/file > public/out", &policy).is_ok());
+    let refusal = evaluate_command(
+        "cat public/file > secret/file",
+        &guard_policy(root.path(), &["cat"], &["secret"]),
+    )
+    .expect_err("a redirect into a denied path still refuses");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn option_attached_values_are_deny_checked() {
+    let root = Root::new("option-value");
+    let policy = guard_policy(root.path(), &["git", "cat"], &["secret"]);
+    // `=`-attached option values carry an operand the evaluator cannot
+    // attribute to a known option, so the value is a deny candidate for
+    // every command — `git --git-dir=secret` style spellings must not
+    // bypass the forbidden rules.
+    for command in [
+        "git --git-dir=secret status",
+        "cat --file=secret/file",
+        // Short forms intentionally split at `=`: the tool's real
+        // optarg is `=value`, so this check is over-deny on purpose —
+        // both spellings are candidates, pinned below.
+        "cat -f=secret/file",
+        "cat --file=./secret/file",
+        "cat --file=sub/../secret/file",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The exec vector takes the same path.
+    let refusal = evaluate_argv(
+        &[
+            "git".to_string(),
+            "--git-dir=secret".to_string(),
+            "status".to_string(),
+        ],
+        &policy,
+    )
+    .expect_err("the argv form must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The split spelling was already denied on the bare value token.
+    let refusal = evaluate_command("cat --file secret/file", &policy)
+        .expect_err("the split form still denies on the operand");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A value that lands nowhere forbidden stays allowed, and an empty
+    // value contributes no candidate.
+    assert!(evaluate_command("cat --file=public/file", &policy).is_ok());
+    assert!(evaluate_command("cat --format=plain", &policy).is_ok());
+    assert!(evaluate_command("cat --file=", &policy).is_ok());
+    // The `=` rule normalizes the wrapper attached-value spellings too:
+    // `time -o=secret/log` denies on `secret`, same as `-osecret/log` —
+    // one extraction rule for every `=` form, wrappers included.
+    let refusal = evaluate_command(
+        "time -o=secret/log cat public/file",
+        &guard_policy(root.path(), &["cat"], &["secret"]),
+    )
+    .expect_err("the `=`-attached wrapper value must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // Post `--`, an `=`-carrying token is a literal operand filename,
+    // not an option: `--file=secret` names `root/--file=secret` and is
+    // checked whole, so it does not deny under the `secret` rule.
+    assert!(evaluate_command("cat -- --file=secret", &policy).is_ok());
+    let refusal = evaluate_command("cat -- secret", &policy)
+        .expect_err("a literal denied operand after -- still refuses");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The un-stripped remainder is a candidate too: a short-option
+    // optarg keeps the `=` (`-o=path` hands the tool `=path`), so a
+    // rule naming a leading-`=` path still denies.
+    let policy = guard_policy(root.path(), &["cat", "time"], &["=secret"]);
+    let refusal = evaluate_command("time -o=secret cat public/file", &policy)
+        .expect_err("a leading-= rule must match the un-stripped optarg");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // An option value the matcher cannot evaluate fails closed like any
+    // other candidate.
+    let long = format!("--file=secret/{}", "x".repeat(MAX_PATH_BYTES));
+    let refusal = evaluate_command(&format!("cat {long}"), &policy)
+        .expect_err("an over-bound option value must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+}
+
+#[test]
 fn a_long_operand_refuses_under_a_configured_forbidden_list() {
     let root = Root::new("long-operand");
     // The evaluator cannot tell a data argument from a path spelling —
