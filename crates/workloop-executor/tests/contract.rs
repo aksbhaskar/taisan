@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 use workloop_core::domain::sha256_hex;
 use workloop_core::executor::{
-    EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCommandV1, ExecutorIdentity, ExecutorReceiptV1,
-    OperationKind, endpoint_identity_digest, executor_canonical_json, launch_config_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCommandV1, ExecutorIdentity,
+    ExecutorReceiptV1, OperationKind, collection_digest, endpoint_identity_digest,
+    executor_canonical_json, item_content_digest, launch_config_digest,
 };
 use workloop_core::identity::AdapterId;
 use workloop_core::ports::ProbeOutcome;
@@ -21,7 +22,6 @@ use workloop_exec::adapter::WorkerDeclaration;
 use workloop_exec::scripted::{ScriptedProcessControl, SpawnPlan};
 use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
-use workloop_executor::runner::item_digest;
 use workloop_executor::service::ExecutorService;
 use workloop_executor::state::EndpointState;
 
@@ -227,7 +227,7 @@ fn prepare_payload(launch_config: &serde_json::Value) -> serde_json::Value {
                 "item_id": "request",
                 "dest": "request",
                 "path": "",
-                "digest": item_digest(&body),
+                "digest": item_content_digest(&body),
                 "bytes": body.len(),
                 "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
             },
@@ -235,7 +235,7 @@ fn prepare_payload(launch_config: &serde_json::Value) -> serde_json::Value {
                 "item_id": "input-1",
                 "dest": "input",
                 "path": "inputs/seed.txt",
-                "digest": item_digest(b"seed"),
+                "digest": item_content_digest(b"seed"),
                 "bytes": 4,
                 "data_b64": workloop_executor::auth::base64_nopad_encode(b"seed"),
             }
@@ -298,6 +298,17 @@ fn start(service: &ExecutorService, op: &str, deadline: i64) -> ExecutorReceiptV
 // ---------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------
+
+/// The wire item digest is pinned to the contract §6 tag: fixtures that
+/// build digests through the same function on both sides stay green even
+/// if the tag drifts, so the `\0`-terminated convention is pinned here.
+#[test]
+fn wire_item_digest_matches_the_contract_tag() {
+    assert_eq!(
+        item_content_digest(b"seed"),
+        "91ae14cf9e9a6874edd62e56b6717907035547ce1e62781ff47d077e73c48775"
+    );
+}
 
 #[test]
 fn full_lifecycle_over_one_session() {
@@ -369,7 +380,7 @@ fn full_lifecycle_over_one_session() {
         .as_str()
         .unwrap()
         .to_string();
-    let collection_digest = receipt.result["collection_digest"]
+    let declared_collection_digest = receipt.result["collection_digest"]
         .as_str()
         .unwrap()
         .to_string();
@@ -382,11 +393,34 @@ fn full_lifecycle_over_one_session() {
     assert!(item_ids.contains(&"report.json"));
     assert!(item_ids.contains(&"runtime.log"));
 
+    // The collection digests re-derive from the wire items exactly as
+    // the coordinator's materialize step re-verifies them — a divergent
+    // tag convention must fail here, not at a real endpoint.
+    let mut entries: Vec<CollectionEntry> = Vec::new();
+    for item in receipt.result["items"].as_array().unwrap() {
+        let body = workloop_executor::auth::base64_nopad_decode(item["data_b64"].as_str().unwrap())
+            .expect("item body decodes");
+        let digest = item_content_digest(&body);
+        assert_eq!(item["bytes"].as_u64().unwrap(), body.len() as u64);
+        assert_eq!(item["content_digest"].as_str().unwrap(), digest);
+        entries.push(CollectionEntry {
+            item_id: item["item_id"].as_str().unwrap().to_string(),
+            bytes: body.len() as u64,
+            content_digest: digest,
+            source: item["source"].as_str().unwrap_or("worker").to_string(),
+        });
+    }
+    entries.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+    assert_eq!(
+        collection_digest(&entries).expect("collection digest"),
+        declared_collection_digest
+    );
+
     let receipt = issue(
         &fx.service,
         "op-ack",
         OperationKind::Acknowledge,
-        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+        json!({"collection_id": collection_id, "collection_digest": declared_collection_digest}),
     )
     .expect("acknowledge");
     assert_eq!(receipt.result["status"], "acknowledged");
