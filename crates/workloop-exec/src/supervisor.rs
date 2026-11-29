@@ -1275,6 +1275,11 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// `request.placement_unavailable`, the bound verdict, rather than
     /// ever taking the local launch path.
     pub remote_dispatch: Option<std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>>,
+    /// The finite per-Invocation bounds remote bindings seal
+    /// (contract §8): input/output bytes, item count, operation
+    /// timeout. Defaults to the documented remote limits; a fixture
+    /// tightens them to exercise the bound paths.
+    pub remote_limits: workloop_core::executor::ExecutorLimits,
     /// Installation-owned roots a contained launch masks with a fresh
     /// tmpfs when a fixed system bind would otherwise expose them —
     /// the state root holding the store and the workspace root
@@ -1310,6 +1315,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
             runtime_boundary: None,
             body_store: None,
             remote_dispatch: None,
+            remote_limits: workloop_core::executor::ExecutorLimits {
+                max_input_bytes: 64 * 1024 * 1024,
+                max_output_bytes: 16 * 1024 * 1024,
+                max_item_count: 4096,
+                operation_timeout_ms: 120_000,
+            },
             sandbox_mask_roots,
             locks: Mutex::new(HashMap::new()),
             incomplete_scans: Mutex::new(HashMap::new()),
@@ -1386,6 +1397,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
         port: std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>,
     ) -> Self {
         self.remote_dispatch = Some(port);
+        self
+    }
+
+    /// The finite per-Invocation bounds remote executor bindings
+    /// seal (contract §8) — a fixture tightens them to exercise the
+    /// bound paths.
+    pub fn with_remote_limits(mut self, limits: workloop_core::executor::ExecutorLimits) -> Self {
+        self.remote_limits = limits;
         self
     }
 
@@ -1750,6 +1769,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             return Ok(true);
         }
         self.drive_stops_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+        if deadline_reached(clock, deadline) {
+            return Ok(true);
+        }
+        self.drive_remote_scoped(store, now_unix_seconds, scope, clock, deadline)?;
         if deadline_reached(clock, deadline) {
             return Ok(true);
         }
@@ -2999,10 +3022,30 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
+        // The binding's absolute deadline anchors at the Execution's
+        // recorded start — written once at first dispatch — plus the
+        // authorized runtime budget: the same anchor the durable
+        // request body's `budget.deadline_unix_seconds` carries, so a
+        // replayed dispatch re-derives the identical binding and a
+        // restart can never refund runtime (contract §8).
+        let deadline_unix_ms = store
+            .transact(|tx| tx.execution(&request.execution_id))?
+            .map(|e| {
+                e.started_unix_seconds
+                    .unwrap_or(now_unix_seconds)
+                    .saturating_add(
+                        i64::try_from(e.budget.runtime_limit_seconds).unwrap_or(i64::MAX),
+                    )
+                    .saturating_mul(1000)
+            })
+            .unwrap_or(now_unix_seconds.saturating_mul(1000));
         let launch = crate::remote_dispatch::RemoteLaunch {
             dispatch,
             handoff_repo: self.handoff.as_ref().map(|h| h.repository.as_path()),
             scratch_root: &crate::request_v2::invocation_io_root(&self.workspace_root),
+            profile_id: self.isolation_profile.id,
+            deadline_unix_ms,
+            limits: &self.remote_limits,
             now_unix_seconds,
         };
         match port.dispatch(store, request, &invocation_id, &body, &launch) {
@@ -3961,6 +4004,79 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The remote-lifecycle step of one run-loop pass (#380): one
+    /// session per bound endpoint drives reconcile for every durable
+    /// executor binding, then `collect`/`acknowledge` for writers
+    /// whose bound-incarnation stop proof is on record and whose
+    /// report is still uncollected. `None` on the dispatch port means
+    /// no remote machinery is wired — remote-bound requests refuse at
+    /// `dispatch_remote` and any pre-existing bindings wait for a
+    /// driver rather than taking a guessed verdict. The production
+    /// composition root wires `ProtocolDriver` over `SshSessionFactory`
+    /// into `taisan run` (#380); `None` remains for compositions that
+    /// carry no remote machinery, such as tests and fixture rigs
+    /// (`docs/remote-executor.md` §7.1).
+    fn drive_remote_scoped(
+        &self,
+        store: &impl Store,
+        now_unix_seconds: i64,
+        scope: Option<&WorkId>,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+    ) -> Result<(), ExecError> {
+        let Some(port) = self.remote_dispatch.as_ref() else {
+            return Ok(());
+        };
+        if deadline_reached(clock, deadline) {
+            return Ok(());
+        }
+        // Report/log retention needs the CAS root; `None` counts a
+        // bounded fault on each pending remote collection rather
+        // than aborting the pass.
+        let bodies = self
+            .body_store
+            .as_ref()
+            .or(self.v2.as_ref().map(|d| &d.bodies));
+        // The quarantine repository producing roles import their
+        // output closure through — report-only roles never touch it.
+        let repository = self
+            .handoff
+            .as_ref()
+            .map(|h| h.repository.clone())
+            .unwrap_or_else(|| self.workspace_root.clone());
+        // The verification placement is pinned on the handoff row a
+        // collection creates — read from the validated placement
+        // policy, never a reload-mutable ad-hoc flag.
+        let (verification_placement, remote_verification_executor) = match &self.config.placement {
+            Ok(policy) => (
+                policy.verification,
+                policy
+                    .endpoint
+                    .as_ref()
+                    .filter(|_| policy.verification == PlacementTarget::Remote)
+                    .map(|e| e.endpoint_id.clone()),
+            ),
+            Err(_) => (PlacementTarget::Local, None),
+        };
+        let scratch = crate::request_v2::invocation_io_root(&self.workspace_root);
+        let env = crate::remote_driver::RemoteSweepEnv {
+            bodies,
+            repository: &repository,
+            scratch_root: &scratch,
+            verification_placement,
+            remote_verification_executor,
+        };
+        crate::remote_driver::drive_remote(
+            store,
+            &self.config,
+            port.as_ref(),
+            &env,
+            scope,
+            now_unix_seconds,
+        )?;
         Ok(())
     }
 
@@ -5658,7 +5774,7 @@ fn persist_intent_row(
     Ok(intent)
 }
 
-fn required_artifacts(request: &InvocationRequest) -> Vec<RequiredArtifact> {
+pub(crate) fn required_artifacts(request: &InvocationRequest) -> Vec<RequiredArtifact> {
     match request.payload.get("required_artifacts") {
         // An explicitly declared set is authoritative — including the
         // empty set a read-only role records. Only an absent or

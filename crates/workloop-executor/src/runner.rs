@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use workloop_core::domain::{ProcessIdentity, sha256_hex};
 use workloop_core::executor::{
-    CollectionEntry, MAX_RECEIPT_BYTES, RemoteHandoffV1, collection_digest,
+    CollectionEntry, MAX_RECEIPT_BYTES, RemoteHandoffV1, collection_digest, item_content_digest,
 };
 use workloop_core::ports::{ProcessControlPort, ProcessEvidence, SpawnError};
 use workloop_core::worker::IsolationProfile;
@@ -110,11 +110,6 @@ impl From<StateError> for Refusal {
 /// grammar the handoff manifest pins.
 fn path_is_safe(path: &str) -> bool {
     RemoteHandoffV1::path_is_valid(path)
-}
-
-/// sha256 over item bytes under the executor's item tag.
-pub fn item_digest(bytes: &[u8]) -> String {
-    sha256_hex("taisan.executor.item.v1", bytes)
 }
 
 pub enum LaunchOutcome {
@@ -380,7 +375,7 @@ impl Runner {
                     "one item exceeds max_input_bytes",
                 ));
             }
-            if item_digest(&item.bytes) != item.digest {
+            if item_content_digest(&item.bytes) != item.digest {
                 return Err(Refusal::new(
                     "input_invalid",
                     format!(
@@ -1380,7 +1375,7 @@ impl Runner {
                         CollectionItemRecord {
                             item_id: name.to_string(),
                             bytes: bytes.len() as u64,
-                            content_digest: item_digest(&bytes),
+                            content_digest: item_content_digest(&bytes),
                             source: source.to_string(),
                         },
                         bytes,
@@ -1474,7 +1469,7 @@ impl Runner {
                         CollectionItemRecord {
                             item_id: OBJECTS_ITEM.into(),
                             bytes: bundle.len() as u64,
-                            content_digest: item_digest(&bundle),
+                            content_digest: item_content_digest(&bundle),
                             source: format!(
                                 "git:{}..{}",
                                 manifest.base_commit, manifest.produced_commit

@@ -389,6 +389,8 @@ the milestone splits contract, mechanism, and environment:
 
 #416 is not an open item in this table because it is already decided: the remote handoff manifest is a fresh per-Invocation out-directory record (`handoff.json`) beside `report.json`. The [executor transport contract](executor-transport-contract.md) defines its schema, size and path bounds, collection digest, whitelist, and acknowledgement rules. This spec consumes the decision; it does not treat the workspace-root `artifact.json` as a remote authority.
 
+Coordinator composition wiring is likewise no longer an open item: by owner decision #380 wires the CLI's `RemoteDispatch` port — `ProtocolDriver` over `SshSessionFactory` — into the `taisan run` composition root, so a remote-bound request dispatches across the authenticated executor session and a refused or unreachable session surfaces the typed `Unavailable` bound verdict, never a silent local run (§3.3). What remains with #384 is the interchange suite's exercise of actual network transport through the normal driver, and the `live` claim class still rides on #386's owner-run acceptance (§6).
+
 ### 7.2 Intentionally open design points
 
 Recorded so downstream issues can depend on the answer existing, not

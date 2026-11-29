@@ -26,6 +26,7 @@ use workloop_exec::bodies::BodyStore;
 use workloop_exec::remote_dispatch::{
     RemoteDispatch, RemoteDispatchError, RemoteDispatchOutcome, RemoteLaunch,
 };
+use workloop_exec::remote_reconcile::RemoteTransport;
 use workloop_exec::request_v2::{InvariantSetConfig, V2BudgetBounds, V2Dispatch};
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_exec::workspace::RepositorySource;
@@ -385,6 +386,16 @@ impl RemoteDispatch for ScriptedRemoteDispatch {
             }),
             Scripted::Fault(detail) => Err(RemoteDispatchError::Fault(detail.to_string())),
         }
+    }
+
+    fn session(
+        &self,
+        _endpoint: &BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError> {
+        Err(RemoteDispatchError::Unavailable {
+            detail: "the scripted dispatch driver opens no sessions".into(),
+        })
     }
 }
 

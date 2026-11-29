@@ -23,8 +23,7 @@ use workloop_core::domain::{
 };
 use workloop_core::executor::{
     CollectionEntry, ExecutorCollection, ExecutorCollectionRecord, ExecutorCollectionState,
-    ExecutorLimits, ExecutorTransferV1, RemoteHandoffV1, TransferItemV1, collection_digest,
-    item_content_digest,
+    ExecutorLimits, ExecutorTransferV1, RemoteHandoffV1, TransferItemV1, item_content_digest,
 };
 use workloop_core::observation::ArtifactFact;
 use workloop_core::placement::PlacementTarget;
@@ -324,8 +323,12 @@ fn blob_at(repo: &Path, produced: &str, path: &str) -> Result<Option<Vec<u8>>, C
 /// `manifest` the declared collection manifest; `limits` the run's
 /// immutable transfer bounds (the same set `prepare` enforced on
 /// input); `collection_id` the durable identity the `acknowledge`
-/// will match; `stop_proof` the receipt digest authorizing output
-/// collection.
+/// will match; `collection_digest` the wire-declared digest the
+/// `acknowledge` names; `declared_entries` the verbatim entry set the
+/// declared digest was verified against — `None` when the manifest's
+/// own item set *is* the declared set (the in-process endpoint that
+/// digests the canonical vocabulary); `stop_proof` the receipt digest
+/// authorizing output collection.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_remote(
     store: &impl Store,
@@ -335,6 +338,8 @@ pub fn collect_remote(
     limits: &ExecutorLimits,
     request_id: &str,
     collection_id: &str,
+    collection_digest: &str,
+    declared_entries: Option<&[CollectionEntry]>,
     stop_proof: &str,
     now_unix_seconds: i64,
 ) -> Result<CollectedRemote, CollectError> {
@@ -374,33 +379,38 @@ pub fn collect_remote(
         InvocationRole::Coding | InvocationRole::Fix
     );
 
-    // The collection identity: one digest entry per declared item —
-    // the same `item_id`/bytes/content-digest/source form the
-    // executor's `AssembledCollection` digests over the full bodies,
-    // so both sides agree on one collection digest an `acknowledge`
-    // can match. Entries derive from the verified manifest itself:
-    // finalize already proved each staged body equals its declared
-    // digest, and bounded report/log retention below truncates only
-    // the retained copy — the record's flags carry that honestly.
-    let mut entries = Vec::with_capacity(manifest.items.len());
-    for item in &manifest.items {
-        entries.push(CollectionEntry {
-            item_id: item.item_id.clone(),
-            bytes: item.bytes,
-            content_digest: item.digest.clone(),
-            source: if item.item_id == "export-bundle" {
-                "quarantine"
-            } else {
-                "worker"
-            }
-            .into(),
-        });
-    }
-    let digest =
-        collection_digest(&entries).map_err(|e| fault(format!("collection digest: {e}")))?;
+    // The collection identity the durable row carries is the
+    // *wire-declared* pair — and the row's `entries` are the verbatim
+    // set that digest was verified against upstream, because the
+    // sealed record re-derives `collection_digest(&entries)` on read.
+    // Endpoint vocabulary (`report.json`, `out/…` sources) differs
+    // from the canonical manifest's, so the verbatim set is the only
+    // self-consistent row; when the caller's manifest *is* the
+    // declared set (the canonical-vocabulary endpoint), the entries
+    // derive from it instead. Bounded report/log retention below
+    // truncates only the retained copy — the record's flags carry
+    // that honestly.
+    let entries: Vec<CollectionEntry> = match declared_entries {
+        Some(declared) => declared.to_vec(),
+        None => manifest
+            .items
+            .iter()
+            .map(|item| CollectionEntry {
+                item_id: item.item_id.clone(),
+                bytes: item.bytes,
+                content_digest: item.digest.clone(),
+                source: if item.item_id == "export-bundle" {
+                    "quarantine"
+                } else {
+                    "worker"
+                }
+                .into(),
+            })
+            .collect(),
+    };
 
     // A replay binds the incoming collection to the durable row:
-    // identical `collection_id` *and* recomputed digest replay the
+    // identical `collection_id` *and* declared digest replay the
     // record byte-for-byte — anything else under one request is the
     // contract's `conflicting_replay`, refused without effect, never
     // a silent replay of a different collection.
@@ -410,7 +420,9 @@ pub fn collect_remote(
         existing
             .record()
             .map_err(|e| fault(format!("durable collection is corrupt: {e}")))?;
-        if existing.collection_id == collection_id && existing.collection_digest == digest {
+        if existing.collection_id == collection_id
+            && existing.collection_digest == collection_digest
+        {
             return Ok(CollectedRemote {
                 collection: existing,
                 artifacts: Vec::new(),
@@ -422,7 +434,7 @@ pub fn collect_remote(
         return Err(StoreError::ConstraintConflict {
             detail: format!(
                 "request {request_id} holds collection {:?} (digest {}); \
-                 incoming {:?} (digest {digest}) conflicts",
+                 incoming {:?} (digest {collection_digest}) conflicts",
                 existing.collection_id, existing.collection_digest, collection_id
             ),
         }
@@ -585,7 +597,7 @@ pub fn collect_remote(
         request_id: request_id.into(),
         invocation_id: request.invocation_id.clone(),
         collection_id: collection_id.into(),
-        collection_digest: digest,
+        collection_digest: collection_digest.into(),
         stop_proof: stop_proof.into(),
         entries,
         artifact_ids,

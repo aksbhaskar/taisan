@@ -110,7 +110,7 @@ fn out_dir_safe(out_dir: &Path) -> Result<bool, ExecError> {
 /// Retain `bytes` in the CAS and return the evidence reference the
 /// fact carries. The catalogue horizon matches the phase-1 snapshot
 /// retention rule: the `cas` category's documented max-age from now.
-fn retain_evidence(
+pub(crate) fn retain_evidence(
     bodies: &BodyStore,
     catalog: &dyn BodyCatalog,
     bytes: &[u8],

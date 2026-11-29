@@ -369,6 +369,14 @@ impl RemoteTransport for FakeTransport {
         &self.responder_incarnation
     }
 
+    fn protocol_version(&self) -> &str {
+        EXECUTOR_PROTOCOL_V1
+    }
+
+    fn capabilities(&self) -> &[String] {
+        &[]
+    }
+
     fn issue_recorded(
         &mut self,
         command: &ExecutorCommandV1,

@@ -748,6 +748,7 @@ dependencies = [
  "workloop-core",
  "workloop-evidence-protocol",
  "workloop-exec",
+ "workloop-executor",
  "workloop-github",
  "workloop-intake",
  "workloop-selector",
