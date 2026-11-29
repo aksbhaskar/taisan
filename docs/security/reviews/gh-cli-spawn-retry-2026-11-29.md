@@ -7,7 +7,7 @@
 - **Required tier**: `gh_cli.rs` is a trust-boundary surface listed in
   `../review-policy.md:54-55` (credential-adjacent transport;
   `ResolvedCredential` flows through `token_override`,
-  `gh_cli.rs:291`, `gh_cli.rs:310-313`).
+  `gh_cli.rs:293`, `gh_cli.rs:312-314`).
 - **Verdict**: no unresolved security findings. The change only tightens
   bounds — it adds no credential surface, no output/log path, and no new
   process behavior beyond retrying a transient exec refusal.
@@ -51,8 +51,8 @@
 - **Credential path**: untouched. `token_override` handling
   (`gh_cli.rs:293`, `gh_cli.rs:312`) and the `GH_TOKEN` env handoff
   (`gh_cli.rs:314`), the push `Authorization` header construction
-  (`push_authorization`, `gh_cli.rs:1128`, env-scoped via `extraHeader`
-  at `gh_cli.rs:805`), and the redacted-`Debug`/`Display` contract
+  (`push_authorization`, `gh_cli.rs:1135`, env-scoped via `extraHeader`
+  at `gh_cli.rs:812`), and the redacted-`Debug`/`Display` contract
   on `ResolvedCredential` (`credential.rs:122-132`) are not modified;
   the retry carries no new error text that could echo material. The
   new `Unknown` reasons carry no stream content — only the invocation
@@ -97,6 +97,7 @@
 | docs: this record misdescribed the retry-seam tests as a counter-based stub and cited evidence without `file:line` | Resolved — record corrected above | actual mechanism `crates/workloop-github/tests/gh_cli_transport.rs:1374-1390` (`hold_stub_busy`); citation rule `docs/security/review-policy.md:126-131` |
 | bug: deadline-capped flush could return a truncated `GhOutput` — an exit observed at/after the deadline took the success path with zero drain grace, so `buffer_string` could read a prefix the drain had not finished | Resolved in-change — a status counts only when observed inside the deadline, and a returned output requires each drain at EOF with no bytes past the cap else `ApiError::Unknown` | acceptance-time deadline guard `crates/workloop-github/src/gh_cli.rs:459` before the `Ok(Some)` arm `:471`, capped poll slice `:473-474`; completeness gate `:489-500` fed by `spawn_drain`'s eof/overflow flags `:993-1034`; regression tests `wait_bounded_reports_a_past_deadline_exit_as_unknown` (`gh_cli.rs:2015-2031`), `wait_bounded_refuses_output_whose_stream_never_reached_eof` (`gh_cli.rs:2041-2062`), `spawn_drain_flags_bytes_drained_past_the_cap` (`gh_cli.rs:2069-2087`), and `wait_bounded_refuses_output_drained_past_the_cap` (`gh_cli.rs:2095-2115`); matching convention `workloop-exec/src/bounded.rs:377-448` |
 | bug: the post-kill `child.wait()` on the timeout and wait-error arms was unbounded — a child in uninterruptible sleep could hold the call past its anchor | Resolved in-change — the reap is detached on a spawned thread (a failed spawn drops the child unreaped rather than panicking); the call returns at the anchor and the zombie is reaped whenever the kernel allows | `crates/workloop-github/src/gh_cli.rs:464-466` (timeout arm), `:479-481` (wait-error arm); `wait_bounded` now owns the `Child` so the reaper can take it (`gh_cli.rs:414-431`); matching convention `workloop-exec/src/bounded.rs:306-345` (spawned wait thread) |
+| docs: credential-path evidence cited a doc-comment line for `push_authorization` (fn at `:1135`) and the push refspec line for the `extraHeader` entry (entry at `:812`) after the wait-path rework shifted line numbers | Resolved — record corrected above; all other `gh_cli.rs` citations re-verified against the current head | citation rule `docs/security/review-policy.md:126-131`; corrected anchors `gh_cli.rs:1135` (`fn push_authorization`), `gh_cli.rs:812` (`http.{url}.extraHeader` config entry) |
 
 ## Residual risk
 
