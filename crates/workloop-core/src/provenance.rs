@@ -251,7 +251,8 @@ pub fn classify_mutation(
                 .iter()
                 .find(|run| &run.writer == authenticated)
         {
-            let own = &run.execution_id == context.execution_id;
+            let own = &run.execution_id == context.execution_id
+                && &run.invocation_id == context.invocation_id;
             return EffectClassification {
                 class: if own {
                     EffectClass::Own
@@ -265,11 +266,12 @@ pub fn classify_mutation(
                     invocation_id: run.invocation_id.clone(),
                 },
                 reason: if own {
-                    "authenticated writer matches this Execution's bound run record".into()
+                    "authenticated writer matches this Invocation's bound run record".into()
                 } else {
                     format!(
-                        "authenticated writer is bound to execution {} in this installation",
-                        run.execution_id.0
+                        "authenticated writer is bound to execution {} \
+                         invocation {} in this installation",
+                        run.execution_id.0, run.invocation_id.0
                     )
                 },
             };

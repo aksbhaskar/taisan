@@ -1721,6 +1721,11 @@ fn lost_acknowledgement_replays_the_tombstone() {
     );
     let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
     worker_produce(&rig, &prepared, "dist/result.json", b"RESULT");
+    std::fs::write(
+        prepared.out_dir.join("checkpoint.json"),
+        br#"{"stage":"settle"}"#,
+    )
+    .unwrap();
     let collection_id = format!("col-{}", seeded.request_id);
     let assembled = remote_custody::assemble_collection(
         &rig.custody,
@@ -1775,12 +1780,24 @@ fn lost_acknowledgement_replays_the_tombstone() {
         })
         .unwrap();
 
+    // The checkpoint stamp minted at assembly survives until the
+    // collection's custody is reclaimed — it is the verifiable
+    // binding for the flush while bodies live.
+    let checkpoint_subject = format!("checkpoint:{}", seeded.invocation_id);
+    assert!(
+        self_effect::read_stamp(&rig.custody.self_effects, &checkpoint_subject)
+            .unwrap()
+            .is_some(),
+        "assembly stamped the checkpoint flush"
+    );
+
     let ws = prepared.workspace.clone();
     let io = prepared.io_dir.clone();
     let staging = rig.exec_transfers.staging_dir("tr-out-1");
     let outcome = remote_custody::cleanup_after_ack(
         &rig.custody,
         &seeded.request_id,
+        &seeded.invocation_id,
         &collection_id,
         &[ws.clone(), io.clone(), staging],
     )
@@ -1789,6 +1806,12 @@ fn lost_acknowledgement_replays_the_tombstone() {
     assert!(
         !ws.exists() && !io.exists(),
         "remote WIP is reclaimed after ack"
+    );
+    assert!(
+        self_effect::read_stamp(&rig.custody.self_effects, &checkpoint_subject)
+            .unwrap()
+            .is_none(),
+        "cleanup releases the checkpoint stamp with the bodies it binds"
     );
 
     // The lost-ack case: the acknowledge replays — the tombstone
@@ -2276,6 +2299,7 @@ fn traversal_identifiers_are_refused_before_any_filesystem_effect() {
             remote_custody::cleanup_after_ack(
                 &rig.custody,
                 &seeded.request_id,
+                &seeded.invocation_id,
                 "../escaped",
                 std::slice::from_ref(&escaped),
             ),
@@ -3772,9 +3796,14 @@ fn cleanup_refuses_paths_escaping_the_managed_roots() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    let err =
-        remote_custody::cleanup_after_ack(&rig.custody, &seeded.request_id, collection_id, &[])
-            .unwrap_err();
+    let err = remote_custody::cleanup_after_ack(
+        &rig.custody,
+        &seeded.request_id,
+        &seeded.invocation_id,
+        collection_id,
+        &[],
+    )
+    .unwrap_err();
     assert!(
         matches!(err, remote_custody::CustodyError::Conflict { .. }),
         "an escaping journaled path refuses, got {err:?}"
@@ -3797,9 +3826,14 @@ fn cleanup_refuses_paths_escaping_the_managed_roots() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    let err =
-        remote_custody::cleanup_after_ack(&rig.custody, &seeded.request_id, collection_id, &[])
-            .unwrap_err();
+    let err = remote_custody::cleanup_after_ack(
+        &rig.custody,
+        &seeded.request_id,
+        &seeded.invocation_id,
+        collection_id,
+        &[],
+    )
+    .unwrap_err();
     assert!(matches!(err, remote_custody::CustodyError::Conflict { .. }));
     assert!(managed.exists());
 
@@ -3808,6 +3842,7 @@ fn cleanup_refuses_paths_escaping_the_managed_roots() {
     let outcome = remote_custody::cleanup_after_ack(
         &rig.custody,
         &seeded.request_id,
+        &seeded.invocation_id,
         "col-fine",
         std::slice::from_ref(&managed),
     )

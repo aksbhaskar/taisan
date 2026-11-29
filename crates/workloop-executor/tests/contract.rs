@@ -27,7 +27,6 @@ use workloop_exec::scripted::{ScriptedProcessControl, SpawnPlan};
 use workloop_exec::self_effect;
 use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
-use workloop_executor::runner::item_digest;
 use workloop_executor::service::ExecutorService;
 use workloop_executor::state::EndpointState;
 
@@ -1709,6 +1708,12 @@ fn checkpoint_request_body() -> Vec<u8> {
         },
     };
     serde_json::to_vec(&request).expect("request serializes")
+}
+
+/// The item digest a staged request declares — the shared
+/// `item_content_digest` convention the runner verifies.
+fn item_digest(bytes: &[u8]) -> String {
+    workloop_core::executor::item_content_digest(bytes)
 }
 
 fn prepare_checkpoint(service: &ExecutorService, op: &str, deadline: i64) -> ExecutorReceiptV1 {

@@ -132,6 +132,56 @@ fn effect_bound_to_another_execution_run_record_is_managed_not_external() {
 }
 
 #[test]
+fn run_record_from_another_invocation_of_this_execution_is_managed() {
+    let authority = authority();
+    let current = execution("e-1");
+    let current_invocation = invocation("inv-1");
+    let other_invocation = invocation("inv-2");
+    let lane_actor = actor("publication-a");
+    let runs = vec![RunRecordBinding {
+        execution_id: current.clone(),
+        invocation_id: other_invocation.clone(),
+        writer: lane_actor.clone(),
+    }];
+    let mut observed = mutation("record:card-7", "digest-7");
+    observed.authenticated_writer = Some(lane_actor);
+
+    let context = ClassificationContext {
+        installation: &host(),
+        execution_id: &current,
+        invocation_id: &current_invocation,
+        self_effects: &authority,
+        lane_runs: &runs,
+    };
+    let classified = classify_mutation(&context, &observed);
+    // The writer's run record is authentic and bound to this Execution,
+    // but it belongs to another Invocation — `Own` means this
+    // Invocation's effect, so the classifier must never call it own.
+    assert_eq!(classified.class, EffectClass::Managed);
+    assert_ne!(classified.class, EffectClass::Own);
+    assert_eq!(classified.execution_id, Some(current.clone()));
+    assert_eq!(classified.invocation_id, Some(other_invocation));
+
+    assert!(matches!(
+        provenance_decision(&classified),
+        ProvenanceDecision::AttributeOtherLane { .. }
+    ));
+    assert!(matches!(
+        quarantine_decision(&classified),
+        QuarantineDecision::AttributeOtherLane { .. }
+    ));
+    let claim = decide_record_claim(&current, &classified);
+    assert!(!claim.allowed());
+    assert!(matches!(
+        claim,
+        ClaimDecision::RefuseAttention {
+            class: EffectClass::Managed,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn effect_authenticated_as_no_lane_record_is_external() {
     let authority = authority();
     let execution = execution("e-1");

@@ -472,10 +472,15 @@ pub const MAX_CLEANUP_ATTEMPTS: u32 = 5;
 /// collection's custody pinned — the workspace, the io tree, staged
 /// transfer bodies, scratch — and only those paths are ever removed.
 /// Each pass attempts every pending path; a crash resumes the
-/// journal; `MAX_CLEANUP_ATTEMPTS` bounds total passes.
+/// journal; `MAX_CLEANUP_ATTEMPTS` bounds total passes. On
+/// completion the checkpoint self-effect stamp binding
+/// `invocation_id` is released — the remote counterpart of
+/// `release_receipt`'s stamp removal on the local path — so a
+/// stamp never outlives the checkpoint body it binds.
 pub fn cleanup_after_ack(
     layout: &CustodyLayout,
     request_id: &str,
+    invocation_id: &str,
     collection_id: &str,
     paths: &[PathBuf],
 ) -> Result<CleanupOutcome, CustodyError> {
@@ -552,6 +557,14 @@ pub fn cleanup_after_ack(
     }
     journal.pending = still_pending;
     if journal.pending.is_empty() {
+        // Release the stamp before the journal: a crash here leaves a
+        // recorded cleanup that a replay still completes, while a
+        // stamp removed after the journal could linger orphaned.
+        // `remove_stamp` is idempotent — a replayed pass is a no-op.
+        crate::self_effect::remove_stamp(
+            &layout.self_effects,
+            &format!("checkpoint:{invocation_id}"),
+        );
         let _ = std::fs::remove_file(&journal_file);
         // A first-pass completion never wrote the journal — the
         // cleanup dir may not exist to fsync; the fsync matters only
