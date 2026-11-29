@@ -2238,17 +2238,21 @@ fn build_supervisor(
     // (#379): `workloop_config` carries the section's validation outcome
     // so a malformed block fails only the paths that consume it. `run`
     // is that path — the bounded error surfaces here, never inside a
-    // store-backed command that never dispatches. The supervisor's
-    // remote dispatch port stays `None` in this slice: constructing
-    // `ProtocolDriver` over `SshSessionFactory` in this function is
-    // the live-transport composition #384 owns (live claim: #386;
-    // `docs/remote-executor.md` §7.1) — until then a remote-bound
-    // request refuses `placement_unavailable`, never a silent local
-    // run.
+    // store-backed command that never dispatches. The remote dispatch
+    // port is the production driver (#380): `ProtocolDriver` over
+    // `SshSessionFactory`, so a remote-bound request dispatches across
+    // the authenticated executor session — a session the endpoint
+    // refuses is the typed `Unavailable` verdict, never a silent
+    // local run (`docs/remote-executor.md` §7.1).
     let placement = config.placement.as_ref().map_err(Clone::clone)?;
     Ok(Some(
         supervisor
             .with_sandbox_mask_roots(vec![state_root.to_path_buf(), workspace_root.clone()])
+            .with_remote_dispatch(std::sync::Arc::new(
+                workloop_exec::remote_driver::ProtocolDriver::new(std::sync::Arc::new(
+                    workloop_executor::adapter::SshSessionFactory,
+                )),
+            ))
             .with_handoff(workloop_exec::handoff::HandoffLayout {
                 repository,
                 workspace_root,

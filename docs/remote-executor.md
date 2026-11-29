@@ -384,11 +384,12 @@ the milestone splits contract, mechanism, and environment:
 | Fault reconciliation test surface | #378 | Implementation of §4.3 |
 | Existing-PR admission entry path | #382 | A separate minimal entry-path gap; this spec requires only that admission bind provenance before remote dispatch |
 | Remote verification environment (toolchain/cache staging, placement binding) | #383 | Extends §5's verification relocation; local verification remains a supported configuration |
-| Coordinator composition wiring — the CLI's `RemoteDispatch` port (`ProtocolDriver` over `SshSessionFactory`) | #384 (wiring); #386 (live claim) | #380 lands the driver fixture-verified only ("fixtures prove contracts only", no runtime deployment authorization); #384's interchange suite exercises actual network transport through the normal driver — the slice that constructs the production session factory — while the `live` claim class rides on #386's owner-run acceptance (§6). Until then the unwired port fails closed: a remote-bound request refuses `placement_unavailable` at dispatch, never a silent local run (§3.3) |
 | Interchange suite rows and packaging/quickstart | #384/#385 | Compose the proven slices |
 | Automatic event-driven review arming (#309–#311, #322) | parallel milestone items | Remote review must not depend on webhook ingress; polling and the bounded reconciler supply arming facts. The milestone's automatic-review acceptance rides on those issues, not on this boundary |
 
 #416 is not an open item in this table because it is already decided: the remote handoff manifest is a fresh per-Invocation out-directory record (`handoff.json`) beside `report.json`. The [executor transport contract](executor-transport-contract.md) defines its schema, size and path bounds, collection digest, whitelist, and acknowledgement rules. This spec consumes the decision; it does not treat the workspace-root `artifact.json` as a remote authority.
+
+Coordinator composition wiring is likewise no longer an open item: by owner decision #380 wires the CLI's `RemoteDispatch` port — `ProtocolDriver` over `SshSessionFactory` — into the `taisan run` composition root, so a remote-bound request dispatches across the authenticated executor session and a refused or unreachable session surfaces the typed `Unavailable` bound verdict, never a silent local run (§3.3). What remains with #384 is the interchange suite's exercise of actual network transport through the normal driver, and the `live` claim class still rides on #386's owner-run acceptance (§6).
 
 ### 7.2 Intentionally open design points
 

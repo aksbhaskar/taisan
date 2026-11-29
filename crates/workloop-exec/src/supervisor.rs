@@ -4015,10 +4015,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// no remote machinery is wired — remote-bound requests refuse at
     /// `dispatch_remote` and any pre-existing bindings wait for a
     /// driver rather than taking a guessed verdict. The production
-    /// composition root leaves the port `None` in this slice: wiring
-    /// `ProtocolDriver` over `SshSessionFactory` into `taisan run` is
-    /// the live-transport composition #384 exercises (live claim:
-    /// #386; `docs/remote-executor.md` §7.1).
+    /// composition root wires `ProtocolDriver` over `SshSessionFactory`
+    /// into `taisan run` (#380); `None` remains for compositions that
+    /// carry no remote machinery, such as tests and fixture rigs
+    /// (`docs/remote-executor.md` §7.1).
     fn drive_remote_scoped(
         &self,
         store: &impl Store,

@@ -40,6 +40,7 @@ workloop-config = { path = "../workloop-config" }
 workloop-core = { path = "../workloop-core" }
 workloop-store = { path = "../workloop-store" }
 workloop-exec = { path = "../workloop-exec" }
+workloop-executor = { path = "../workloop-executor" }
 workloop-github = { path = "../workloop-github" }
 workloop-intake = { path = "../workloop-intake" }
 workloop-selector = { path = "../workloop-selector" }
