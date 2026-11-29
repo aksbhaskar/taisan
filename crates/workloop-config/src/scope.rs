@@ -166,7 +166,7 @@ pub fn path_forbidden_rule(
     let path = path.as_ref();
     check_entries(forbidden, "forbidden")?;
     check_candidate(path)?;
-    Ok(first_match(root, path, forbidden))
+    Ok(first_match(root, path, forbidden, true))
 }
 
 /// Whether `path` matches any allow entry. An empty allow-list returns
@@ -182,6 +182,9 @@ pub fn path_allowed(root: impl AsRef<Path>, path: impl AsRef<Path>, allowed: &[S
 }
 
 /// Return the first allow entry matching `path`, in declaration order.
+/// Matching is canonical only: a candidate whose lexical spelling sits
+/// under an allow entry but whose resolved path escapes it (a symlink
+/// inside the allowed tree pointing out) is not granted.
 pub fn path_allowed_rule(
     root: impl AsRef<Path>,
     path: impl AsRef<Path>,
@@ -191,7 +194,7 @@ pub fn path_allowed_rule(
     let path = path.as_ref();
     check_entries(allowed, "allowed")?;
     check_candidate(path)?;
-    Ok(first_match(root, path, allowed))
+    Ok(first_match(root, path, allowed, false))
 }
 
 /// Forbidden wins over allowed; a conflict is denied. Callers that need
@@ -250,13 +253,25 @@ pub fn normalize_path(root: impl AsRef<Path>, path: impl AsRef<Path>) -> PathBuf
     }
 }
 
-/// Canonicalize `path` against `root`: lexical normalization first, then
-/// resolve the longest existing prefix with `fs::canonicalize` and append
-/// the remaining (not-yet-existing) components. A symlinked prefix that
-/// exists is therefore always resolved; a path that does not exist yet is
-/// still normalized consistently with its existing ancestors.
+/// Canonicalize `path` against `root`: join onto `root` (making it
+/// absolute) and resolve the longest existing prefix with
+/// `fs::canonicalize`, appending the remaining components verbatim.
+///
+/// The join deliberately does not fold `..`: the kernel resolves `..`
+/// against the *resolved* parent, so a symlink followed by `..` climbs
+/// from the link's target rather than its lexical parent — folding
+/// first would hide that physical escape from the matcher. Components
+/// past a nonexistent intermediate keep their `..` verbatim, naming
+/// exactly the access the filesystem could still perform.
 pub fn canonicalize_path(root: impl AsRef<Path>, path: impl AsRef<Path>) -> PathBuf {
-    resolve_existing_prefix(&normalize_path(root, path))
+    let root = absolute_root(root.as_ref());
+    let path = path.as_ref();
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    resolve_existing_prefix(&joined)
 }
 
 /// The display form used in diagnostics and escalation records: the
@@ -340,6 +355,9 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
     }
+    // Components are popped verbatim — `Path::iter`, unlike
+    // `components()`, does not fold `.`/`..` — so resolution sees the
+    // path exactly as spelled.
     let mut suffix: Vec<OsString> = Vec::new();
     let mut cursor = path.to_path_buf();
     loop {
@@ -350,46 +368,67 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
             }
             return result;
         }
-        let Some(name) = cursor.file_name().map(|name| name.to_os_string()) else {
+        let mut parts = cursor.iter();
+        let Some(name) = parts.next_back().map(|name| name.to_os_string()) else {
             return path.to_path_buf();
         };
         suffix.push(name);
-        if !cursor.pop() {
-            return path.to_path_buf();
-        }
+        cursor = parts.as_path().to_path_buf();
     }
 }
 
-fn first_match(root: &Path, path: &Path, entries: &[String]) -> Option<String> {
-    let canonical = canonicalize_path(root, path);
-    let lexical = normalize_path(root, path);
+/// The lexical arm is deny-side hardening: it folds `..` naively, so a
+/// spelling like `sub/../denied` still denies when `sub` does not exist
+/// yet at evaluation time — the path could resolve there once created,
+/// while physical resolution reports it only as an unresolved suffix.
+/// The allow direction must not use it (`match_lexical: false`): a
+/// lexical-only match proves nothing about the physical path — the
+/// canonical form is what the filesystem actually resolves — and would
+/// let a symlink inside an allowed tree grant paths outside it.
+fn first_match(
+    root: &Path,
+    path: &Path,
+    entries: &[String],
+    match_lexical: bool,
+) -> Option<String> {
+    // Rules and candidates share one namespace: the canonical root. A
+    // root reached through a symlink (like `/var` on macOS) would
+    // otherwise leave the lexical fold and every canonical rule in two
+    // different spellings of the same directory, and no comparison
+    // across them could ever match.
+    let canonical_root = canonicalize_path(root, Path::new("."));
+    let canonical = canonicalize_path(&canonical_root, path);
+    let lexical = match_lexical.then(|| normalize_path(&canonical_root, path));
     entries
         .iter()
         .filter(|entry| !entry.is_empty())
-        .find(|entry| entry_matches(root, &canonical, &lexical, entry))
+        .find(|entry| entry_matches(&canonical_root, &canonical, lexical.as_deref(), entry))
         .cloned()
 }
 
-fn entry_matches(root: &Path, canonical: &Path, lexical: &Path, entry: &str) -> bool {
+fn entry_matches(root: &Path, canonical: &Path, lexical: Option<&Path>, entry: &str) -> bool {
     if has_glob(entry) {
         let pattern = canonicalize_pattern(root, entry);
         let pattern_text = pattern.to_string_lossy();
         return glob_match(&pattern_text, &canonical.to_string_lossy())
-            || glob_match(&pattern_text, &lexical.to_string_lossy());
+            || lexical
+                .is_some_and(|lexical| glob_match(&pattern_text, &lexical.to_string_lossy()));
     }
     let rule = canonicalize_path(root, Path::new(entry));
-    is_same_or_under(canonical, &rule) || is_same_or_under(lexical, &rule)
+    is_same_or_under(canonical, &rule)
+        || lexical.is_some_and(|lexical| is_same_or_under(lexical, &rule))
 }
 
 fn canonical_entries(root: &Path, entries: &[String]) -> Vec<PathBuf> {
+    let canonical_root = canonicalize_path(root, Path::new("."));
     entries
         .iter()
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             if has_glob(entry) {
-                canonicalize_pattern(root, entry)
+                canonicalize_pattern(&canonical_root, entry)
             } else {
-                canonicalize_path(root, Path::new(entry))
+                canonicalize_path(&canonical_root, Path::new(entry))
             }
         })
         .collect()

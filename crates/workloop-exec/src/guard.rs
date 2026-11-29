@@ -95,6 +95,12 @@ pub enum RefusalReason {
     /// A non-unwrappable executor was used without an allowlist entry for
     /// its own identity.
     ExecutorNotAllowed { executor: String },
+    /// The program word is a `NAME=value` environment-assignment prefix:
+    /// the shell would run the following word while the assignment's
+    /// basename names a different command. Ambient env prefixes are not
+    /// modeled — the `env` wrapper is the sanctioned spelling — so the
+    /// segment refuses rather than match on the wrong identity.
+    EnvAssignmentPrefix { token: String },
 }
 
 impl fmt::Display for RefusalReason {
@@ -136,6 +142,10 @@ impl fmt::Display for RefusalReason {
             Self::ExecutorNotAllowed { executor } => write!(
                 f,
                 "non-unwrappable executor '{executor}' is not in the allowlist (default deny)"
+            ),
+            Self::EnvAssignmentPrefix { token } => write!(
+                f,
+                "environment-assignment prefix '{token}' is not statically evaluable; use the env wrapper"
             ),
         }
     }
@@ -420,7 +430,18 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                     let Some(next) = chars.next() else {
                         return Err("unterminated escape in double quotes".into());
                     };
-                    word.push(next);
+                    match next {
+                        // Backslash-newline is a line continuation even
+                        // inside quotes: the pair is removed.
+                        '\n' => {}
+                        '$' | '`' | '"' | '\\' => word.push(next),
+                        // Before any other character the backslash is
+                        // literal — the word keeps both characters.
+                        other => {
+                            word.push('\\');
+                            word.push(other);
+                        }
+                    }
                 }
                 // Command substitution and parameter expansion still
                 // expand inside double quotes; they cannot be evaluated.
@@ -443,7 +464,12 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 let Some(next) = chars.next() else {
                     return Err("unterminated escape".into());
                 };
-                word.push(next);
+                // A shell removes backslash-newline as a line
+                // continuation; every other escaped character is a
+                // literal part of the word.
+                if next != '\n' {
+                    word.push(next);
+                }
             }
             '(' | ')' => {
                 return Err("shell grouping/substitution is not statically evaluable".into());
@@ -511,6 +537,18 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                     chars.next();
                 }
                 tokens.push(Token::Redirect);
+            }
+            '\n' => {
+                // An unquoted newline separates commands like `;`. A
+                // run of newlines — or one adjacent to an explicit
+                // operator — is one boundary, not an empty segment:
+                // `a |\nb` is a shell line continuation, `a\n;b` stays
+                // a refusal at segment build.
+                let had_word = !word.is_empty();
+                flush(&mut tokens, &mut word, &mut expandable)?;
+                if had_word || !matches!(tokens.last(), Some(Token::Separator)) {
+                    tokens.push(Token::Separator);
+                }
             }
             c if c.is_whitespace() => {
                 flush(&mut tokens, &mut word, &mut expandable)?;
@@ -649,9 +687,29 @@ fn evaluate_segment(
             RefusalReason::EmptyCommand,
         ));
     };
+    // A leading `NAME=value` word is an environment-assignment prefix,
+    // not the program: the shell would run the following word while the
+    // assignment's basename names a different command. The evaluator
+    // does not model ambient env prefixes — refuse rather than match on
+    // the wrong identity.
+    if is_env_assignment(program) {
+        return Err(refusal(
+            segment,
+            segment_index,
+            program.clone(),
+            RefusalReason::EnvAssignmentPrefix {
+                token: program.clone(),
+            },
+        ));
+    }
     let name = program_name(program);
+    // A path-qualified program word (`./tool`, `/abs/tool`) resolves
+    // the file directly — it never goes through PATH — so it is neither
+    // unwrapped nor allowlisted on its basename: only a literal
+    // allowlist entry admits it.
+    let path_qualified = program.contains('/');
 
-    if SHELL_COMMAND_SHELLS.contains(&name.as_str()) {
+    if !path_qualified && SHELL_COMMAND_SHELLS.contains(&name.as_str()) {
         match shell_inline_command(&segment.argv[1..]) {
             ShellCommand::NotRequested => {
                 return evaluate_allowlist(segment, segment_index, &name, policy);
@@ -723,7 +781,7 @@ fn evaluate_segment(
         }
     }
 
-    if UNWRAPPABLE_WRAPPERS.contains(&name.as_str()) {
+    if !path_qualified && UNWRAPPABLE_WRAPPERS.contains(&name.as_str()) {
         if depth >= policy.wrapper_depth() {
             return Err(refusal(
                 segment,
@@ -802,6 +860,11 @@ fn evaluate_allowlist(
 }
 
 fn allowlist_matches(segment: &Segment, name: &str, allowed: &[String]) -> bool {
+    let program = segment.argv[0].as_str();
+    // A path-qualified program word is admitted only by a literal
+    // entry: basename matching models PATH resolution, which a
+    // `/`-carrying spelling never goes through.
+    let path_qualified = program.contains('/');
     allowed.iter().any(|entry| {
         let entry = entry.trim();
         if entry.is_empty() {
@@ -826,10 +889,18 @@ fn allowlist_matches(segment: &Segment, name: &str, allowed: &[String]) -> bool 
                     .all(|(want, have)| want == have);
         }
         if let Some(prefix) = entry.strip_suffix('*') {
+            if path_qualified {
+                // A name-only prefix describes PATH entries; only a
+                // path-bearing prefix may admit a `/`-spelled program.
+                return prefix.contains('/') && program.starts_with(prefix);
+            }
             return name.starts_with(prefix) || segment.rendered.starts_with(prefix);
         }
+        if path_qualified {
+            return entry == program;
+        }
         let entry_name = program_name(entry);
-        entry_name == name || entry == segment.argv[0]
+        entry_name == name || entry == program
     })
 }
 
@@ -877,6 +948,15 @@ fn check_paths(
             )),
         }
     };
+    // The program word itself is a path when it carries a separator:
+    // `./secret/tool` resolves the file directly, never via PATH, so it
+    // must clear the same deny as any operand. A bare name is a PATH
+    // lookup, not a root-relative path, and is not checked here.
+    if let Some(program) = segment.argv.first()
+        && program.contains('/')
+    {
+        deny(program)?;
+    }
     let mut operands = false;
     for token in segment.argv.iter().skip(1).map(String::as_str) {
         if token == "--" {

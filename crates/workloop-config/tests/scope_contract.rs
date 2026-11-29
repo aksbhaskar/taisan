@@ -71,6 +71,10 @@ fn every_bypass_spelling_matches_the_denied_path() {
 #[test]
 fn canonicalization_is_idempotent_and_prefix_safe() {
     let root = Root::new("canonical");
+    // `sub` must exist for `sub/../secret` to reach `secret`: `..`
+    // resolves against the physical parent, so an uncreated
+    // intermediate keeps the path unresolved.
+    std::fs::create_dir_all(root.path().join("sub")).unwrap();
     let absolute = canonicalize_path(root.path(), Path::new("secret/file"));
     assert_eq!(
         absolute,
@@ -113,6 +117,66 @@ fn allow_list_matches_canonical_spellings_and_forbidden_still_wins() {
         &allowed,
         &forbidden
     ));
+}
+
+#[test]
+fn allow_list_requires_physical_containment_not_a_lexical_spelling() {
+    let root = Root::new("allow-escape");
+    // A symlink inside the allowed tree pointing outside it: the
+    // candidate's lexical spelling is under `public` while its
+    // canonical path resolves into `outside`.
+    std::fs::create_dir_all(root.path().join("outside")).unwrap();
+    std::fs::write(root.path().join("outside/file"), "x").unwrap();
+    std::os::unix::fs::symlink(
+        root.path().join("outside"),
+        root.path().join("public/escape"),
+    )
+    .unwrap();
+    let allowed = vec!["public".to_string()];
+    // A lexical-only match must not grant: the canonical path is what
+    // the filesystem would actually resolve.
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("public/escape/file"),
+        &allowed
+    ));
+    let decision =
+        evaluate_path(root.path(), Path::new("public/escape/file"), &allowed, &[]).unwrap();
+    assert_eq!(decision, PathDecision::NotAllowed);
+    // Glob allow entries are canonical-only too.
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("public/escape/file"),
+        &["public/**".to_string()]
+    ));
+    // The denied direction still resolves through a symlink: a path
+    // spelled into `escape` reaches `outside` physically and matches a
+    // forbidden entry on the target.
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("public/escape/file"),
+        &["outside".to_string()]
+    ));
+    // A `..` after the symlink climbs the *resolved* parent: the kernel
+    // reads `escape/../secret` as `outside/../secret` — `root/secret` —
+    // so the forbidden tree is reached and must deny. Folding `..`
+    // before resolution would hide this escape.
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("public/escape/../secret/file"),
+        &["secret".to_string()]
+    ));
+    // The same physical climb is honest in the granting direction too:
+    // `escape/../public` resolves back into the allowed tree, so it is
+    // Allowed on its physical location, not its spelling.
+    let decision = evaluate_path(
+        root.path(),
+        Path::new("public/escape/../public/file"),
+        &allowed,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(decision, PathDecision::Allowed);
 }
 
 #[test]
@@ -212,6 +276,9 @@ fn overlap_helpers_compare_canonical_entries_not_string_prefixes() {
 fn path_scope_evaluates_the_same_matrix_and_reports_conflicts() {
     let root = Root::new("path-scope");
     std::os::unix::fs::symlink(root.path().join("secret"), root.path().join("link")).unwrap();
+    // `sub` exists so `sub/../secret/file` physically resolves onto the
+    // forbidden path; without it the spelling is an unresolved suffix.
+    std::fs::create_dir_all(root.path().join("sub")).unwrap();
     let scope = PathScope::new(
         root.path(),
         vec!["secret".to_string()],

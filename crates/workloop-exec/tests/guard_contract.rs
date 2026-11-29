@@ -511,6 +511,199 @@ fn dash_prefixed_operands_after_end_of_options_are_checked() {
 }
 
 #[test]
+fn backslash_newline_is_a_line_continuation_not_a_literal() {
+    let root = Root::new("line-continuation");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // A shell removes `\<newline>`: `sec\<NL>ret/file` is `secret/file`
+    // to the shell and must deny, not analyze a literal newline word.
+    let refusal = evaluate_command("cat sec\\\nret/file", &policy)
+        .expect_err("a line continuation must not bypass the deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The same continuation applies inside double quotes.
+    let refusal = evaluate_command("cat \"sec\\\nret/file\"", &policy)
+        .expect_err("a quoted line continuation must not bypass the deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A benign continuation still joins the word and stays allowed.
+    assert!(evaluate_command("cat public/fi\\\nle", &policy).is_ok());
+    // Inside double quotes a backslash before a non-escapable char is
+    // literal: `"se\cret/file"` is the path `se\cret/file`, not
+    // `secret/file` — the shell never produces the stripped spelling.
+    assert!(evaluate_command("cat \"se\\cret/file\"", &policy).is_ok());
+}
+
+#[test]
+fn unquoted_newline_splits_segments() {
+    let root = Root::new("newline-segments");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    // A newline runs a second command: `cat ok\nevil args` must not
+    // pass on cat's allowlist entry alone.
+    let refusal = evaluate_command("cat public/file\nevil args", &policy)
+        .expect_err("a newline must not smuggle a second command");
+    assert_eq!(refusal.segment_index, 2);
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    // The second segment's operands are path-checked too.
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let refusal = evaluate_command("cat public/file\ncat secret/file", &policy)
+        .expect_err("the second line must still deny");
+    assert_eq!(refusal.segment_index, 2);
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // Blank lines and a newline after `|` produce no phantom segment.
+    let policy = guard_policy(root.path(), &["cat", "head"], &[]);
+    assert!(evaluate_command("cat public/file\n\ncat public/file", &policy).is_ok());
+    assert!(evaluate_command("cat public/file |\nhead", &policy).is_ok());
+    // `cmd\n;cmd` remains a refusal, as the shell itself rejects it.
+    assert!(evaluate_command("cat public/file\n;cat public/file", &policy).is_err());
+}
+
+#[test]
+fn a_dotdot_after_a_symlink_cannot_reach_forbidden_paths() {
+    let root = Root::new("dotdot-symlink");
+    std::fs::create_dir_all(root.path().join("outside")).unwrap();
+    // `public/link` escapes the workspace subtree; `link/..` climbs the
+    // *resolved* parent, so the kernel reads `link/../secret` as
+    // `outside/../secret` — `root/secret`, a forbidden path.
+    std::os::unix::fs::symlink(root.path().join("outside"), root.path().join("public/link"))
+        .unwrap();
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let refusal = evaluate_command("cat public/link/../secret/file", &policy)
+        .expect_err("a `..` climb through a symlink must not escape the deny");
+    assert!(
+        matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+        "expected ForbiddenPath, got {:?}",
+        refusal
+    );
+    assert_eq!(refusal.command, "cat".to_string());
+    assert!(matches!(
+        &refusal.reason,
+        RefusalReason::ForbiddenPath { path, rule }
+            if path.contains("secret/file") && rule == "secret"
+    ));
+    let refusal = evaluate_argv(
+        &["cat".into(), "public/link/../secret/file".into()],
+        &policy,
+    )
+    .expect_err("the same climb must be denied on the exec vector too");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn a_wildcard_entry_does_not_admit_a_path_qualified_program() {
+    let root = Root::new("wildcard-path");
+    let policy = guard_policy(root.path(), &["cat*"], &[]);
+    // `cat*` names PATH-resolved programs starting with `cat`; it must
+    // not stretch to a path-qualified program that merely shares the
+    // prefix — only the literal spelling or a `/`-bearing entry may.
+    let refusal = evaluate_command("cat/evil public/file", &policy)
+        .expect_err("a name prefix must not admit a path-qualified program");
+    assert!(
+        matches!(refusal.reason, RefusalReason::CommandNotAllowed { .. }),
+        "expected CommandNotAllowed, got {:?}",
+        refusal
+    );
+    // A path-bearing prefix still covers its subtree literally.
+    let policy = guard_policy(root.path(), &["tools/*"], &[]);
+    evaluate_command("tools/cat public/file", &policy)
+        .expect("a `/`-bearing wildcard admits a program under its prefix");
+}
+
+#[test]
+fn a_many_line_command_refuses_at_the_segment_bound() {
+    let root = Root::new("newline-bound");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    // Newlines are segment separators now, so a many-line command hits
+    // the same bound as `;`-chained commands.
+    let many = vec!["cat public/file"; MAX_PIPELINE_SEGMENTS + 1].join("\n");
+    let refusal = evaluate_command(&many, &policy)
+        .expect_err("a many-line command must hit the segment bound");
+    assert!(matches!(refusal.reason, RefusalReason::TooManySegments));
+    // `;` and `\n` count together: separators are interchangeable.
+    let mixed = vec!["cat public/file"; MAX_PIPELINE_SEGMENTS + 1]
+        .chunks(2)
+        .map(|pair| pair.join(";"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let refusal = evaluate_command(&mixed, &policy)
+        .expect_err("mixed separators count toward the same bound");
+    assert!(matches!(refusal.reason, RefusalReason::TooManySegments));
+}
+
+#[test]
+fn a_path_qualified_program_needs_a_literal_allowlist_entry() {
+    let root = Root::new("qualified-program");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // The program word itself is deny-checked: `./secret/tool`
+    // executes inside the forbidden tree.
+    let refusal = evaluate_command("./secret/tool public/file", &policy)
+        .expect_err("a path-qualified program must clear the path deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // An absolute spelling denies identically.
+    let absolute = format!("{} public/file", root.path().join("secret/tool").display());
+    let refusal = evaluate_command(&absolute, &policy)
+        .expect_err("an absolute program path must clear the path deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A path-qualified program does not satisfy a basename entry:
+    // `tools/cat` is not the allowlisted `cat`.
+    let refusal = evaluate_command("tools/cat public/file", &policy)
+        .expect_err("a basename must not satisfy the allowlist");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    // A literal entry admits the same spelling.
+    let policy = guard_policy(root.path(), &["tools/cat"], &[]);
+    assert!(evaluate_command("tools/cat public/file", &policy).is_ok());
+    // A path-qualified shell is not unwrapped on its basename.
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    let refusal = evaluate_command("tools/sh -c 'cat public/file'", &policy)
+        .expect_err("a path-qualified shell name is not the shell inventory");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+}
+
+#[test]
+fn an_env_assignment_prefix_is_not_a_program_identity() {
+    let root = Root::new("env-prefix");
+    let policy = guard_policy(root.path(), &["cat"], &[]);
+    // `X=cat evil` reads `cat` from the assignment's basename while the
+    // shell runs `evil` — the prefix is not a program identity and the
+    // segment refuses rather than match on the wrong name.
+    for command in ["X=cat evil", "X=./cat evil", "FOO=1 cat public/file"] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} matched on the wrong identity"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::EnvAssignmentPrefix { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The env wrapper remains the sanctioned spelling.
+    assert!(evaluate_command("env X=cat cat public/file", &policy).is_ok());
+}
+
+#[test]
 fn evaluate_argv_enforces_the_same_bounds_as_evaluate_command() {
     let root = Root::new("argv-bounds");
     let policy = guard_policy(root.path(), &["cat"], &[]);
