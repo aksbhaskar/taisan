@@ -303,9 +303,18 @@ fn v02_public_docs_do_not_name_private_integrations() {
 }
 
 #[test]
-fn readme_links_the_v02_guide() {
+fn documentation_index_links_the_v02_guide() {
     let readme = read("README.md");
+    assert!(
+        readme.contains("docs/README.md"),
+        "README omits documentation index"
+    );
+    let index = read("docs/README.md");
     for link in [GUIDE_PATH, CHECKLIST_PATH, TEMPLATE_PATH] {
-        assert!(readme.contains(link), "README omits link {link}");
+        let relative_link = link.strip_prefix("docs/").unwrap_or(link);
+        assert!(
+            index.contains(relative_link),
+            "documentation index omits link {relative_link}"
+        );
     }
 }
