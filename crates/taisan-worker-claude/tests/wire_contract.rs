@@ -14,7 +14,8 @@ use std::{
 
 use serde_json::{Value, json};
 use workloop_core::{
-    domain::{InvocationRole, canonical_json},
+    domain::{InvocationRole, canonical_json, sha256_hex},
+    executor::{REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
     worker_v2::{
         ReportBinding, ReportClassification, WorkerDeclarationV1, WorkerRequestV2, classify_report,
         request_v2_digest,
@@ -2522,4 +2523,152 @@ fn reader_role_grants_no_git_bash_tool() {
         "reader must get no Bash tool: {argv}"
     );
     assert!(!argv.contains("--allowedTools"), "{argv}");
+}
+
+#[test]
+fn a_remote_invocation_produces_the_handoff_manifest() {
+    let dir = tmp("remote-handoff");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let init_head = git(&ws, &["rev-parse", "HEAD"]);
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-handoff", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit carries the manifest itself — the runtime's
+    // own commit is its parent, the launch's init head the grandparent.
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD~2"]),
+        init_head,
+        "produced = runtime commit + manifest sweep"
+    );
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "artifact.json"]),
+        "artifact.json",
+        "the produced commit carries the declared output"
+    );
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "produced.txt"]),
+        "produced.txt"
+    );
+
+    // The report's head claim names the commit collection promotes —
+    // like-for-like with the claim check, not the runtime's own head.
+    let r = report(&out_dir);
+    assert_eq!(r["claimed_head"].as_str().unwrap(), produced);
+    assert_eq!(
+        r["continuation"]["workspace_commit"].as_str().unwrap(),
+        produced
+    );
+    assert!(matches!(
+        classified(&out_dir, &req),
+        ReportClassification::Success
+    ));
+
+    // `out/handoff.json` names the produced commit and the descriptor
+    // set the produced tree carries.
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    assert_eq!(handoff.format_version, REMOTE_HANDOFF_V1_FORMAT);
+    assert_eq!(handoff.request_id, req["request_id"]);
+    assert_eq!(handoff.invocation_id, req["invocation_id"]);
+    assert_eq!(handoff.base_commit, req["base"]["object"]);
+    assert_eq!(handoff.produced_commit, produced);
+    let artifact = handoff
+        .artifacts
+        .iter()
+        .find(|a| a.path == "artifact.json")
+        .expect("the manifest descriptor is declared");
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        artifact.claimed_sha256,
+        sha256_hex("artifact-v1", &manifest_bytes)
+    );
+    assert_eq!(artifact.bytes, manifest_bytes.len() as u64);
+}
+
+#[test]
+fn a_remote_read_only_invocation_writes_no_handoff() {
+    let dir = tmp("remote-readonly");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let head = git(&ws, &["rev-parse", "HEAD"]);
+    let events = events_file(
+        &dir,
+        "checked\n\n```taisan-result\n{\"invariant_items\":[]}\n```",
+        json!({}),
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": [],
+    }));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let (request_path, _, out_dir) = dispatch(
+        "remote-readonly",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD"]),
+        head,
+        "a read-only run never sweeps a commit"
+    );
+    assert!(
+        !out_dir.join("handoff.json").exists(),
+        "a read-only run declares no produced custody"
+    );
+    assert!(report(&out_dir)["claimed_head"].is_null());
 }

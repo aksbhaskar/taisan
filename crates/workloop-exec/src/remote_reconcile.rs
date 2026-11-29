@@ -389,6 +389,7 @@ pub fn ensure_started(
                     invocation.id.clone(),
                     &remote_identity(&fields),
                     ProcessStateFact::Running,
+                    None,
                     &format!(
                         "rec:{request_id}:running:{}",
                         receipt
@@ -1264,6 +1265,7 @@ fn drive_observe(
                             invocation.id.clone(),
                             &remote_identity(fields),
                             ProcessStateFact::Running,
+                            None,
                             &format!("rec:{request_id}:running:{}", receipt.receipt_digest),
                             now_unix_seconds,
                         )?;
@@ -1370,6 +1372,7 @@ pub(crate) fn report_process(
     invocation_id: InvocationId,
     process_identity: &str,
     state: ProcessStateFact,
+    exit_code: Option<i32>,
     event_id: &str,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
@@ -1381,7 +1384,7 @@ pub(crate) fn report_process(
             invocation_id,
             process_identity: process_identity.to_string(),
             state,
-            exit_code: None,
+            exit_code,
         },
         event_id.to_string(),
         now_unix_seconds,
@@ -1432,6 +1435,17 @@ pub(crate) fn adopt_terminal(
     if let (Some(request), Some(invocation)) = (request, invocation)
         && invocation.state.is_unresolved_writer()
     {
+        // The endpoint's stopped proof carries the leader's proven
+        // exit status — the only positive completion evidence a
+        // status-zero gate may count. A proof without one (signal,
+        // reparented, or an endpoint that never recorded it) reports
+        // `None`, never a pass.
+        let exit_code = receipt
+            .result
+            .get("proof")
+            .and_then(|p| p.get("leader_exit_code"))
+            .and_then(|c| c.as_i64())
+            .and_then(|c| i32::try_from(c).ok());
         report_process(
             store,
             config,
@@ -1439,6 +1453,7 @@ pub(crate) fn adopt_terminal(
             invocation.id.clone(),
             &remote_identity(fields),
             ProcessStateFact::Exited,
+            exit_code,
             &format!(
                 "rec:{}:exited:{}",
                 fields.request_id, receipt.receipt_digest

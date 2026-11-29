@@ -211,6 +211,21 @@ manifest is separate transfer metadata in a per-Invocation out
 directory. See [handoff manifest custody](handoff-manifest-custody.md)
 for its identity, collection, and acknowledgement rules.
 
+The remote endpoint marks every Worker it launches with
+`TAISAN_REMOTE_INVOCATION=1` in the scrubbed launch environment; only
+under that marker does the remote custody contract apply. The shim
+then sweeps the workspace `artifact.json` manifest and whatever the
+runtime left behind into one produced commit, and rewrites the
+report's `claimed_head` and `continuation.workspace_commit` to that
+commit — the report's head claim names the commit collection
+promotes, so the claim check compares like-for-like, while the
+manifest's embedded `claimed_head` stays the runtime's own head.
+Beside `report.json` the shim writes `out/handoff.json`, the
+`taisan.remote.handoff/1` manifest naming the produced commit and the
+descriptor set the produced tree carries. A local launch never sees
+the marker and keeps the workspace-manifest evidence path; a
+read-only grant sweeps no commit and writes no handoff manifest.
+
 ### Ownership
 
 | Step | Producer | Consumer | Durable record |

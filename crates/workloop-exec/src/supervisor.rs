@@ -1883,13 +1883,22 @@ impl<P: ProcessControlPort> Supervisor<P> {
             {
                 continue;
             }
-            if !self.workspace_of(&execution.work_id).join(".git").exists() {
-                continue;
-            }
+            let workspace_git = self.workspace_of(&execution.work_id).join(".git").exists();
             for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
                 if invocation.state != InvocationState::Done
                     || invocation.required_artifacts.is_empty()
                 {
+                    continue;
+                }
+                // A remote-bound invocation's workspace lives on the
+                // endpoint — there is no local `.git` to mint an
+                // export from. Its handoff rows arrive with the
+                // remote collection already `Acknowledged`; seeding
+                // only those recorded rows runs the verifications and
+                // claim check the drive owes them, while an
+                // uncollected remote artifact mints nothing.
+                let remote = self.remote_bound(store, &invocation.request_id)?;
+                if !remote && !workspace_git {
                     continue;
                 }
                 // `Done` is a record, not stop proof — an unverified
@@ -1897,7 +1906,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 // resolves the Invocation the same way. Export opens
                 // only after every recorded identity inspects stopped;
                 // a live or uninspectable writer blocks export, and a
-                // live straggler is re-signaled, never bundled.
+                // live straggler is re-signaled, never bundled. A
+                // remote invocation holds no local identities, so the
+                // proof is the bound terminal receipt its collection
+                // already required — `Proven` falls out.
                 let intent = store.transact(|tx| tx.stop_intent(&invocation.id))?;
                 match self.prove_tree_stopped(store, &invocation, intent.as_ref())? {
                     TreeProof::Proven => {}
@@ -1909,6 +1921,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 for required in &invocation.required_artifacts {
                     let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
                     if seeds.iter().any(|(id, ..)| id == &artifact_id) {
+                        continue;
+                    }
+                    if remote
+                        && store
+                            .transact(|tx| tx.artifact_handoff(&artifact_id))?
+                            .is_none()
+                    {
                         continue;
                     }
                     seeds.push((artifact_id, seed.clone(), bound));

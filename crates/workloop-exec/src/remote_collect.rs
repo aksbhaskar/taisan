@@ -409,6 +409,21 @@ pub fn collect_remote(
             .collect(),
     };
 
+    let branch = format!("work/{}", request.work_id);
+    let item_body = |id: &str| -> Result<Option<Vec<u8>>, CollectError> {
+        match manifest.item(id) {
+            Some(item) => Ok(Some(verified_item(transfer_dir, item)?)),
+            None => Ok(None),
+        }
+    };
+    // The quarantine ref names the collection — wire identifiers admit
+    // `:` (request-derived ids carry it) but ref names do not, so the
+    // transient ref uses the sanitized form.
+    let quarantine = format!(
+        "refs/taisan/quarantine/{}",
+        crate::isolation::sanitize_key(collection_id)
+    );
+
     // A replay binds the incoming collection to the durable row:
     // identical `collection_id` *and* declared digest replay the
     // record byte-for-byte — anything else under one request is the
@@ -423,9 +438,46 @@ pub fn collect_remote(
         if existing.collection_id == collection_id
             && existing.collection_digest == collection_digest
         {
+            // The row survives a crash between its own commit and the
+            // artifact-fact emission — the replay re-derives the same
+            // verdicts so the lost emission is repaired, never
+            // skipped. Every step is idempotent: the quarantine ref
+            // is re-imported, an artifact ref resolving to `produced`
+            // is already claimed, and an existing handoff row for the
+            // same produced replays clean.
+            let mut artifacts: Vec<(RequiredArtifact, ArtifactFact)> = Vec::new();
+            if producing
+                && matches!(
+                    existing.state,
+                    ExecutorCollectionState::Collected | ExecutorCollectionState::Acknowledged
+                )
+                && let (Some(handoff_raw), Some(bundle_raw)) =
+                    (item_body("handoff")?, item_body("export-bundle")?)
+            {
+                match validate_produced(
+                    store,
+                    layout,
+                    &request,
+                    &invocation,
+                    limits,
+                    request_id,
+                    &quarantine,
+                    &handoff_raw,
+                    &bundle_raw,
+                    &transfer_dir.join("scratch"),
+                    &branch,
+                ) {
+                    Ok(verdicts) => artifacts = verdicts,
+                    // A semantic refusal on the identical bytes cannot
+                    // contradict the recorded `Collected` row — the
+                    // verdicts were already decided; a fault retries.
+                    Err(ProducedRefusal::Invalid(_)) => {}
+                    Err(ProducedRefusal::Fault(e)) => return Err(e),
+                }
+            }
             return Ok(CollectedRemote {
                 collection: existing,
-                artifacts: Vec::new(),
+                artifacts,
                 report: None,
                 log: None,
                 replayed: true,
@@ -440,14 +492,6 @@ pub fn collect_remote(
         }
         .into());
     }
-
-    let branch = format!("work/{}", request.work_id);
-    let item_body = |id: &str| -> Result<Option<Vec<u8>>, CollectError> {
-        match manifest.item(id) {
-            Some(item) => Ok(Some(verified_item(transfer_dir, item)?)),
-            None => Ok(None),
-        }
-    };
 
     // The run's immutable limits gate the declared output set before
     // any item body is read (contract §6/§8 — the same bound
@@ -484,13 +528,6 @@ pub fn collect_remote(
     // incomplete never becomes Present evidence.
     let mut artifacts: Vec<(RequiredArtifact, ArtifactFact)> = Vec::new();
     let mut artifact_ids: Vec<String> = Vec::new();
-    // The quarantine ref names the collection — wire identifiers admit
-    // `:` (request-derived ids carry it) but ref names do not, so the
-    // transient ref uses the sanitized form.
-    let quarantine = format!(
-        "refs/taisan/quarantine/{}",
-        crate::isolation::sanitize_key(collection_id)
-    );
     if producing && invalid_reason.is_none() {
         match (handoff_bytes, bundle_bytes) {
             (Some(handoff_raw), Some(bundle_raw)) => {

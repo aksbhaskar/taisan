@@ -1251,6 +1251,27 @@ fn collect_items(
         return Ok(true);
     }
 
+    // The per-required-artifact verdicts the produced-object
+    // validation derived — the same `Artifact` evidence a local
+    // finish records. Emitted before the report so the lane reads
+    // them in the local order; a repair pass re-derives the identical
+    // verdicts from the identical collection, so the deterministic
+    // delivery id dedupes instead of double-recording.
+    for (required, fact) in &collected.artifacts {
+        report_fact(
+            store,
+            config,
+            request,
+            ObservationFact::Artifact {
+                invocation_id: invocation.id.clone(),
+                required_artifact: required.kind.clone(),
+                state: fact.clone(),
+            },
+            format!("rec:{request_id}:artifact:{}", required.kind),
+            now_unix_seconds,
+        )?;
+    }
+
     // The report evidence: classify the receipt's report bytes
     // against the recorded request binding and retain them — a
     // replayed durable row still carries the receipt bytes for the

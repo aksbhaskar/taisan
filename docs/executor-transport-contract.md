@@ -260,10 +260,14 @@ process identity. A closed transport connection, elapsed heartbeat, expired
 lease, or quiet log does not prove exit. `request_stop` may return `stopped`
 only with a receipt bound to the stop operation, process identity, descendant
 snapshot digest, and bound incarnation, after inspection proves those
-processes are gone. If inspection fails or the endpoint incarnation changed,
-the result is `unknown`. A later responder incarnation may replay a durable
-stop proof or completed collection receipt from the bound incarnation. It may
-not create a new start or infer process exit from reboot.
+processes are gone. The proof member also carries `leader_exit_code` — the
+leader's proven exit status for a normal exit, absent when the leader ended
+by signal or its status cannot be proven — so status-gated consumers read
+recorded evidence, never a guess. If inspection fails or the endpoint
+incarnation changed, the result is `unknown`. A later responder incarnation
+may replay a durable stop proof or completed collection receipt from the
+bound incarnation. It may not create a new start or infer process exit from
+reboot.
 
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the

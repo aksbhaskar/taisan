@@ -585,7 +585,7 @@ impl Runner {
                 detail: format!("scratch dir: {e}"),
             };
         }
-        let env = match isolation::prepare(&self.profile, &scratch) {
+        let mut env = match isolation::prepare(&self.profile, &scratch) {
             Ok(env) => env,
             Err(why) => {
                 return LaunchOutcome::KnownNotStarted {
@@ -594,6 +594,12 @@ impl Runner {
                 };
             }
         };
+        // Every request this endpoint serves arrived over the executor
+        // transport — the run is remote by definition. The marker is a
+        // non-credential constant the Worker shim reads to write the
+        // remote handoff manifest the collection contract requires.
+        env.vars
+            .push(("TAISAN_REMOTE_INVOCATION".into(), "1".into()));
 
         // --- containment gate: the negative preflight -----------------
         let now = Self::now_seconds();
@@ -863,10 +869,14 @@ impl Runner {
         }
     }
 
-    /// Build the managed workspace: materialized `workspace/` items
-    /// plus `git init` on `work/<work_id>` when the launch declares a
-    /// git workspace. Rebuilt workspaces are refused — the workspace
-    /// is retained state, never silently reset under a bound request.
+    /// Build the managed workspace: when the launch declares a git
+    /// workspace, the staged `source.bundle` object's pinned refs are
+    /// imported and `work/<work_id>` checks out the request-pinned
+    /// head — the same rebuild the canonical `remote_prepare` runs,
+    /// verified against the request body, never the staged claim
+    /// alone. A surviving tree from a torn earlier start is reused
+    /// when it re-verifies against the same pin and rebuilt
+    /// otherwise — managed state, never preserved.
     fn build_workspace(
         &self,
         record: &RequestRecord,
@@ -874,20 +884,175 @@ impl Runner {
         workspace: &Path,
         git_wanted: bool,
     ) -> Result<(), String> {
+        let items = prepared.join("workspace-items");
+        if !git_wanted {
+            if workspace.exists() {
+                return Err("workspace already exists".into());
+            }
+            std::fs::create_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
+            if items.is_dir() {
+                copy_tree(&items, workspace).map_err(|e| format!("workspace items: {e}"))?;
+            }
+            return Ok(());
+        }
+
+        // The head the managed tree checks out is the request's own
+        // pin, derived from the staged, digest-bound body — never
+        // from a staged claim.
+        let request_bytes = std::fs::read(prepared.join("request.json"))
+            .map_err(|e| format!("request body: {e}"))?;
+        let request = workloop_core::worker_v2::WorkerRequestV2::parse(&request_bytes)
+            .map_err(|e| format!("request body does not parse: {e}"))?;
+        let head = workloop_exec::remote_prepare::expected_head(&request);
+        let head_ref = workloop_exec::remote_prepare::expected_head_ref(&request);
+        let bundle = items.join("source.bundle");
+        if !bundle.is_file() {
+            return Err("workspace rebuild requires a source bundle item".into());
+        }
+
+        // Only a torn earlier start can leave a tree here — the
+        // one-start slot keeps worker-modified trees out of this
+        // path. A tree that verifies against the same pin is reused;
+        // anything else is rebuilt: the workspace is managed, never
+        // preserved.
         if workspace.exists() {
-            return Err("workspace already exists".into());
+            if Self::workspace_is_pinned(workspace, &head) {
+                return Ok(());
+            }
+            std::fs::remove_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
         }
         std::fs::create_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
-        let items = prepared.join("workspace-items");
-        if items.is_dir() {
-            copy_tree(&items, workspace).map_err(|e| format!("workspace items: {e}"))?;
+
+        let branch = format!("work/{}", sanitize_branch_component(&record.work_id));
+        run_git(&["init"], workspace).map_err(|e| format!("git init: {e}"))?;
+        workloop_exec::workspace::seed_residue_excludes(&workspace.join(".git"))
+            .map_err(|e| format!("seed residue excludes: {e}"))?;
+
+        // The bundle must verify and its recorded tips must name the
+        // exact commits the request pins — a closure for different
+        // commits is refused, never imported. `git bundle` needs a
+        // repository context; the fresh init supplies it.
+        run_git(&["bundle", "verify", &bundle.to_string_lossy()], workspace)
+            .map_err(|e| format!("source bundle fails verification: {e}"))?;
+        let heads = run_git_out(
+            &["bundle", "list-heads", &bundle.to_string_lossy()],
+            workspace,
+        )
+        .map_err(|e| format!("source bundle: {e}"))?;
+        let expect_base = format!(
+            "{} {}base",
+            request.base.object,
+            workloop_exec::remote_export::EXPORT_REF_PREFIX
+        );
+        if !heads.lines().any(|l| l.trim() == expect_base) {
+            return Err("source bundle does not pin the request base".into());
         }
-        if git_wanted {
-            let branch = format!("work/{}", sanitize_branch_component(&record.work_id));
-            run_git(&["init", "--initial-branch", &branch], workspace)
-                .map_err(|e| format!("git init: {e}"))?;
+        if head != request.base.object {
+            let expect_head = format!(
+                "{head} {}{head_ref}",
+                workloop_exec::remote_export::EXPORT_REF_PREFIX
+            );
+            if !heads.lines().any(|l| l.trim() == expect_head) {
+                return Err("source bundle does not pin the request head".into());
+            }
+        }
+
+        let src = bundle.to_string_lossy().into_owned();
+        run_git(
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                &src,
+                &format!(
+                    "+{}base:refs/heads/taisan-base",
+                    workloop_exec::remote_export::EXPORT_REF_PREFIX
+                ),
+            ],
+            workspace,
+        )
+        .map_err(|_| "base objects could not be imported from the bundle".to_string())?;
+        if head != request.base.object {
+            run_git(
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    &src,
+                    &format!(
+                        "+{}{head_ref}:refs/heads/taisan-head",
+                        workloop_exec::remote_export::EXPORT_REF_PREFIX
+                    ),
+                ],
+                workspace,
+            )
+            .map_err(|_| "head objects could not be imported from the bundle".to_string())?;
+        }
+        run_git(&["checkout", "-b", &branch, &head], workspace)
+            .map_err(|e| format!("checkout: {e}"))?;
+        if run_git_out(&["rev-parse", "--verify", "HEAD"], workspace)? != head {
+            return Err("checkout did not land on the pinned head".into());
+        }
+        if !run_git_out(&["status", "--porcelain"], workspace)?.is_empty() {
+            return Err("workspace is not clean after checkout".into());
+        }
+        if workspace.join(".git/objects/info/alternates").exists() {
+            return Err("workspace carries object alternates".into());
+        }
+        if !run_git_out(&["remote"], workspace)?.is_empty() {
+            return Err("workspace carries remotes".into());
+        }
+
+        // Overlay any remaining workspace items after the checkout —
+        // the source bundle itself is the object source, never
+        // workspace content: a runtime `git add -A` would commit it
+        // into produced.
+        if items.is_dir() {
+            for entry in walk(&items) {
+                let rel = entry
+                    .strip_prefix(&items)
+                    .map_err(|_| "path outside staging".to_string())?;
+                if rel == std::path::Path::new("source.bundle") {
+                    continue;
+                }
+                let rel_str = rel.to_string_lossy();
+                if !path_is_safe(&rel_str) {
+                    return Err(format!("unsafe workspace path {rel_str:?}"));
+                }
+                let meta = entry.symlink_metadata().map_err(|e| e.to_string())?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("workspace item {rel_str:?} is a symlink"));
+                }
+                if meta.is_dir() {
+                    std::fs::create_dir_all(workspace.join(rel)).map_err(|e| e.to_string())?;
+                } else {
+                    std::fs::copy(&entry, workspace.join(rel)).map_err(|e| e.to_string())?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// `true` only when an existing managed tree still verifies
+    /// against the request's pinned head: a `.git` carrying the exact
+    /// checkout and a clean status. Reuse is replay evidence, not a
+    /// trust in the tree's existence — anything that does not
+    /// re-verify is rebuilt.
+    fn workspace_is_pinned(workspace: &Path, head: &str) -> bool {
+        if !workspace.join(".git").is_dir() {
+            return false;
+        }
+        let Ok(current) = run_git_out(&["rev-parse", "--verify", "HEAD"], workspace) else {
+            return false;
+        };
+        if current != head {
+            return false;
+        }
+        run_git_out(&["status", "--porcelain"], workspace)
+            .map(|s| s.is_empty())
+            .unwrap_or(false)
     }
 
     /// Tagged digest over the recorded process identity set — the
@@ -1334,7 +1499,7 @@ impl Runner {
 
     /// Gather the bounded output set: the whitelisted out-dir members,
     /// a validated `handoff.json` for producing roles, and the
-    /// `base..produced` object bundle it names. Everything is read,
+    /// produced object bundle it names. Everything is read,
     /// validated, and digested before the durable collection record
     /// commits.
     pub fn collect(&self, record: &RequestRecord) -> CollectOutcome {
@@ -1598,10 +1763,11 @@ impl Runner {
         }
     }
 
-    /// `git bundle create` of `base..produced` — the produced object
-    /// closure as real git transport. The bundle body is Worker-
-    /// influenced, so its read honors `bound` like every other output
-    /// member.
+    /// `git bundle create` of the managed work branch — the produced
+    /// object closure as real git transport, with the full history
+    /// `remote_custody`'s canonical assembly ships. The bundle body
+    /// is Worker-influenced, so its read honors `bound` like every
+    /// other output member.
     fn bundle_objects(
         &self,
         record: &RequestRecord,
@@ -1611,7 +1777,26 @@ impl Runner {
         let dir = self.request_dir(record);
         let workspace = dir.join("workspace");
         let bundle = dir.join("objects.bundle.tmp");
-        let spec = format!("{}..{}", manifest.base_commit, manifest.produced_commit);
+        // The managed work branch bundles with its full history — the
+        // same shape `remote_custody::assemble_collection` produces.
+        // A thin `base..produced` bundle would pin `base` as a
+        // prerequisite the coordinator's quarantine repo may not
+        // hold: `bundle verify` and the ancestry check would both
+        // refuse a complete collection. The branch ref's name is what
+        // `list-heads` records for the produced tip.
+        let spec = format!("work/{}", sanitize_branch_component(&record.work_id));
+        // The bundle tip must be the commit the manifest declared —
+        // a Worker claiming a produced commit it did not leave on
+        // the managed branch is refused here, not at quarantine.
+        match run_git_out(&["rev-parse", "--verify", &spec], &workspace) {
+            Ok(tip) if tip == manifest.produced_commit => {}
+            Ok(_) => {
+                return Err(BundleFailure::Failed(
+                    "managed branch tip is not the declared produced commit".into(),
+                ));
+            }
+            Err(e) => return Err(BundleFailure::Failed(e)),
+        }
         let argv = vec![
             "git".to_string(),
             "-C".to_string(),
@@ -1667,6 +1852,10 @@ fn git_env() -> workloop_core::ports::WorkerEnv {
 }
 
 fn run_git(args: &[&str], cwd: &Path) -> Result<(), String> {
+    run_git_out(args, cwd).map(|_| ())
+}
+
+fn run_git_out(args: &[&str], cwd: &Path) -> Result<String, String> {
     let argv: Vec<String> = std::iter::once("git".to_string())
         .chain(args.iter().map(|s| s.to_string()))
         .collect();
@@ -1676,7 +1865,9 @@ fn run_git(args: &[&str], cwd: &Path) -> Result<(), String> {
         max_stderr: 8192,
     };
     match bounded::exchange(&argv, cwd, &git_env(), &[], &bounds, GIT_TIMEOUT) {
-        Ok(out) if out.exit_code == Some(0) => Ok(()),
+        Ok(out) if out.exit_code == Some(0) => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
         Ok(out) => Err(format!("git {:?} exited {:?}", args, out.exit_code)),
         Err(e) => Err(format!("git {:?}: {e:?}", args)),
     }

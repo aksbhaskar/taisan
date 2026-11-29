@@ -1,0 +1,1954 @@
+//! Remote producing-driver scenarios (#381, `docs/remote-executor.md`
+//! §2.2): Coding, Fix, and InvariantCheck running on a bound remote
+//! endpoint, proven end-to-end against a scripted
+//! `RemoteSessionFactory` — the writable git launch shape
+//! (`workspace_grant`, `workspace_git`, `runtime_auth_mount`), the
+//! collected `handoff.json` + object bundle feeding the coordinator's
+//! quarantine import, the `Artifact` / `ProcessState::Exited` /
+//! `WorkerReport` facts a local finish records, the acknowledged
+//! handoff the coordinator's verification drive then owns, and the
+//! crash-safety cases: replayed collections re-deriving lost verdicts,
+//! a `nothing_produced` claim, and an incomplete produced set.
+//!
+//! Fixtures prove contracts only: every endpoint is a scripted
+//! `RemoteTransport` over durable rows — no live deploy, no
+//! credentials, no GitHub, no spawned worker. The produced commits the
+//! collection carries are real git objects built in a scratch
+//! endpoint-side repo, because the coordinator's quarantine import
+//! verifies the bundle, not a claim.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
+use workloop_core::domain::*;
+use workloop_core::executor::{
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1,
+    ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, HandoffArtifact,
+    HandoffRepository, OperationKind, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1, collection_digest,
+    item_content_digest,
+};
+use workloop_core::identity::*;
+use workloop_core::observation::{
+    ArtifactFact, BranchState, HostActionStatus, NormalizedEffectFact, Observation,
+    ObservationFact, ProcessStateFact,
+};
+use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
+use workloop_core::store::{Effect, HostAction, HostActionIntent, Store};
+use workloop_core::work::{
+    HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
+};
+use workloop_core::worker_v2::{WorkerRequestV2, report_canonical_body, report_v2_digest};
+use workloop_exec::bodies::BodyStore;
+use workloop_exec::handoff::{self, HandoffLayout};
+use workloop_exec::remote_dispatch::RemoteDispatchError;
+use workloop_exec::remote_driver::{
+    ProtocolDriver, RemoteSessionFactory, RemoteSweepEnv, drive_remote,
+};
+use workloop_exec::remote_reconcile::{RemoteTransport, TransportError};
+use workloop_exec::request_v2::{InvariantSetConfig, V2BudgetBounds, V2Dispatch};
+use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
+use workloop_exec::workspace::RepositorySource;
+use workloop_store::sqlite::SqliteStore;
+
+const NOW: i64 = 1_700_000_000;
+const INCARNATION: &str = "boot-1";
+
+// ---------------------------------------------------------------------
+// Rig: coordinator-side roots plus a git source mirror and an artifact
+// store
+// ---------------------------------------------------------------------
+
+fn tmp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "workloop-remote-produce-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A source mirror with two commits: `base` (the fork point a
+/// predecessor handoff records) and `head` (the source's current
+/// revision — a Coding request's pinned base).
+fn source_repo(root: &Path) -> (PathBuf, String, String) {
+    let dir = root.join("source");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-b", "main"]);
+    git(&dir, &["config", "user.email", "fixture@example"]);
+    git(&dir, &["config", "user.name", "fixture"]);
+    std::fs::write(dir.join("seed.txt"), "base").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("seed.txt"), "head").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "head"]);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    (dir, base, head)
+}
+
+fn repo() -> RepositoryRef {
+    RepositoryRef {
+        host: HostInstanceId::trusted("fixture"),
+        repository: RepositoryId::trusted("repo"),
+    }
+}
+
+fn config() -> WorkloopConfig {
+    WorkloopConfig {
+        placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        host: HostTemplate {
+            adapter: AdapterId::trusted("fixture"),
+            repository: repo(),
+            contract_version: 1,
+            actors: vec![RoleBinding {
+                role: ActorRole::Publication,
+                actor: HostActorRef {
+                    host: HostInstanceId::trusted("fixture"),
+                    actor: HostActorId::trusted("pub"),
+                },
+                credential_ref: CredentialRef::trusted("cred"),
+            }],
+        },
+        declared_capabilities: BTreeSet::from([
+            HostCapability::RepositoryRead,
+            HostCapability::PushRef,
+            HostCapability::ChangeRequestCreate,
+            HostCapability::ChangeRequestRead,
+            HostCapability::ChecksRead,
+            HostCapability::ReviewFindingsRead,
+        ]),
+        lanes: LanePolicy::default(),
+        required_checks: vec![],
+        allowed_effects: AllowedEffects {
+            workspace_write: true,
+            host_write: false,
+            network: false,
+        },
+        budget: ExecutionBudget::default(),
+        policy: WorkPolicy {
+            transport_max_retries: 3,
+            transport_backoff_seconds: vec![0],
+            ..WorkPolicy::default()
+        },
+    }
+}
+
+fn limits() -> ExecutorLimits {
+    ExecutorLimits {
+        max_input_bytes: 64 * 1024 * 1024,
+        max_output_bytes: 64 * 1024 * 1024,
+        max_item_count: 32,
+        operation_timeout_ms: 3_600_000,
+    }
+}
+
+/// The one static endpoint every seeded remote binding names.
+fn bound_endpoint() -> BoundEndpoint {
+    BoundEndpoint {
+        installation_id: "install-a".into(),
+        endpoint_id: "executor-a".into(),
+        kind: "ssh".into(),
+        host: "executor.internal".into(),
+        port: 22,
+        expected_identity_digest: "e".repeat(64),
+        endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
+        coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
+        allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+    }
+}
+
+fn remote_placement() -> PlacementBinding {
+    PlacementBinding {
+        executor: "executor-a".into(),
+        target: PlacementTarget::Remote,
+        endpoint: Some(bound_endpoint()),
+        schema_version: 1,
+        config_digest: "p".repeat(64),
+    }
+}
+
+struct Rig {
+    root: PathBuf,
+    store: SqliteStore,
+    bodies: BodyStore,
+    source: PathBuf,
+    handoff_repo: PathBuf,
+    scratch: PathBuf,
+    base: String,
+    head: String,
+}
+
+fn rig(tag: &str) -> Rig {
+    let root = tmp_root(tag);
+    let (source, base, head) = source_repo(&root);
+    let store = SqliteStore::open(&root.join("store.db"), 1).unwrap();
+    let bodies = BodyStore::new(root.join("state"));
+    let handoff_repo = root.join("artifacts.git");
+    git(&root, &["init", "--bare", "artifacts.git"]);
+    Rig {
+        scratch: root.join("io"),
+        store,
+        bodies,
+        source,
+        handoff_repo,
+        root,
+        base,
+        head,
+    }
+}
+
+fn sweep_env(rig: &Rig) -> RemoteSweepEnv<'_> {
+    RemoteSweepEnv {
+        bodies: Some(&rig.bodies),
+        repository: &rig.handoff_repo,
+        scratch_root: &rig.scratch,
+        verification_placement: PlacementTarget::Local,
+        remote_verification_executor: None,
+    }
+}
+
+/// A supervisor carrying the remote dispatch port (`ProtocolDriver`
+/// over the scripted session factory) plus the v2 dispatch profile
+/// `dispatch_remote` builds the request body under — the normal
+/// driver path, never a shortcut around it.
+fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<PosixProcessControl> {
+    std::fs::create_dir_all(rig.root.join("ws")).unwrap();
+    Supervisor::new(
+        PosixProcessControl,
+        rig.root.join("ws"),
+        vec!["unused".to_string()],
+        config(),
+    )
+    .with_isolation_profile(
+        workloop_core::worker::isolation_profile(
+            workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID,
+        )
+        .unwrap(),
+    )
+    .with_handoff(HandoffLayout {
+        repository: rig.handoff_repo.clone(),
+        workspace_root: rig.root.join("ws"),
+        out_root: rig.root.join("out"),
+        state_root: None,
+        verification: None,
+        verification_placement: PlacementTarget::Local,
+        remote_verification_executor: None,
+    })
+    .with_v2_dispatch(V2Dispatch {
+        bodies: rig.bodies.clone(),
+        sources: vec![RepositorySource {
+            repository: repo(),
+            path: rig.source.clone(),
+        }],
+        invariant_set: Some(InvariantSetConfig {
+            id: "invariants-1".into(),
+            revision: 1,
+            items: vec!["no-todo".into()],
+        }),
+        budget: V2BudgetBounds {
+            max_turns: 8,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 4,
+            max_continuation_refs: 4,
+        },
+        capabilities: vec!["artifact_json".into(), "process_control".into()],
+        verification_egress_hosts: vec![],
+    })
+    .with_remote_dispatch(driver)
+    .with_remote_limits(limits())
+}
+
+// ---------------------------------------------------------------------
+// The scripted transport: one endpoint incarnation answering a fixed
+// result script; every command that reached the wire is recorded.
+// ---------------------------------------------------------------------
+
+struct Shared {
+    script: VecDeque<Value>,
+    sent: Vec<ExecutorCommandV1>,
+}
+
+#[derive(Clone)]
+struct ScriptedFactory {
+    incarnation: String,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl ScriptedFactory {
+    fn up(script: Vec<Value>) -> (Arc<ProtocolDriver>, Self) {
+        let factory = Self {
+            incarnation: INCARNATION.into(),
+            shared: Arc::new(Mutex::new(Shared {
+                script: script.into(),
+                sent: Vec::new(),
+            })),
+        };
+        let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
+        (driver, factory)
+    }
+
+    /// Feed the next sweep pass's answers — a shared script lets one
+    /// endpoint answer across the passes the driver runs.
+    fn feed(&self, answers: Vec<Value>) {
+        self.shared.lock().unwrap().script.extend(answers);
+    }
+
+    /// Every command the wire saw, in order.
+    fn sent(&self) -> Vec<ExecutorCommandV1> {
+        self.shared.lock().unwrap().sent.clone()
+    }
+}
+
+impl RemoteSessionFactory for ScriptedFactory {
+    fn open(
+        &self,
+        _endpoint: &BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError> {
+        Ok(Box::new(ScriptedTransport {
+            incarnation: self.incarnation.clone(),
+            capabilities: vec!["workspace_read_only".to_string()],
+            shared: self.shared.clone(),
+        }))
+    }
+}
+
+struct ScriptedTransport {
+    incarnation: String,
+    capabilities: Vec<String>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+fn command_identity(command: &ExecutorCommandV1) -> ExecutorIdentity {
+    ExecutorIdentity {
+        installation_id: command.installation_id.clone(),
+        endpoint_id: command.endpoint_id.clone(),
+        endpoint_identity_digest: command.endpoint_identity_digest.clone(),
+        bound_incarnation_id: command.bound_incarnation_id.clone(),
+        request_id: command.request_id.clone(),
+        invocation_id: command.invocation_id.clone(),
+        request_digest: command.request_digest.clone(),
+    }
+}
+
+impl RemoteTransport for ScriptedTransport {
+    fn session_incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    fn protocol_version(&self) -> &str {
+        EXECUTOR_PROTOCOL_V1
+    }
+
+    fn capabilities(&self) -> &[String] {
+        &self.capabilities
+    }
+
+    fn issue_recorded(
+        &mut self,
+        command: &ExecutorCommandV1,
+    ) -> Result<ExecutorReceiptV1, TransportError> {
+        let mut shared = self.shared.lock().unwrap();
+        shared.sent.push(command.clone());
+        match shared.script.pop_front() {
+            Some(result) => ExecutorReceiptV1::new(
+                command_identity(command),
+                self.incarnation.clone(),
+                command.operation_id.clone(),
+                command.operation_kind,
+                command.payload_digest.clone(),
+                command.command_digest.clone(),
+                result,
+            )
+            .map_err(|e| TransportError {
+                detail: format!("scripted receipt cannot seal: {e}"),
+            }),
+            None => Err(TransportError {
+                detail: "scripted transport fault".into(),
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Wire result builders (the endpoint's answers)
+// ---------------------------------------------------------------------
+
+fn prepared() -> Value {
+    json!({"status": "prepared", "prepared_id": "prep-1"})
+}
+
+fn started() -> Value {
+    json!({
+        "status": "started",
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+    })
+}
+
+/// The stop proof carrying the leader's proven exit status — the
+/// `leader_exit_code` member the coordinator's `Exited` fact reads.
+fn stopped_exited(incarnation: &str, exit_code: i64) -> Value {
+    json!({
+        "status": "stopped",
+        "sequence": 1,
+        "proof": {
+            "incarnation_id": incarnation,
+            "manner": "signal",
+            "leader_exit_code": exit_code,
+            "proof_digest": "p".repeat(64),
+            "snapshot_digest": "s".repeat(64),
+            "proven_at_unix_seconds": NOW,
+        },
+    })
+}
+
+/// A stop proof whose manner is not a normal exit — no recorded
+/// leader status, so the `Exited` fact carries `None`, never a pass.
+fn stopped(incarnation: &str) -> Value {
+    json!({
+        "status": "stopped",
+        "sequence": 1,
+        "proof": {
+            "incarnation_id": incarnation,
+            "manner": "signal",
+            "proof_digest": "p".repeat(64),
+            "snapshot_digest": "s".repeat(64),
+            "proven_at_unix_seconds": NOW,
+        },
+    })
+}
+
+fn acknowledged() -> Value {
+    json!({"status": "acknowledged"})
+}
+
+/// The URL-safe no-pad base64 the receipt's inline item bodies carry
+/// (the same alphabet `remote_driver`'s encoder produces).
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// One `collected` receipt result: `items` are `(endpoint_item_id,
+/// body, source)` triples in the deployed endpoint's own vocabulary —
+/// `report.json`, `runtime.log`, `handoff.json`, `objects.bundle` —
+/// exactly what `workloop-executor`'s `collect` emits; the driver
+/// canonicalizes them onto the transfer manifest's ids.
+fn collected(collection_id: &str, items: &[(&str, &[u8], &str)]) -> Value {
+    let mut entries = Vec::new();
+    let mut wire_items = Vec::new();
+    for (item_id, body, source) in items {
+        let digest = item_content_digest(body);
+        entries.push(CollectionEntry {
+            item_id: item_id.to_string(),
+            bytes: body.len() as u64,
+            content_digest: digest.clone(),
+            source: source.to_string(),
+        });
+        wire_items.push(json!({
+            "item_id": item_id,
+            "path": item_id,
+            "bytes": body.len(),
+            "content_digest": digest,
+            "data_b64": b64(body),
+            "source": source,
+        }));
+    }
+    json!({
+        "status": "collected",
+        "collection_id": collection_id,
+        "collection_digest": collection_digest(&entries).unwrap(),
+        "items": wire_items,
+    })
+}
+
+/// A `taisan.worker.report/2` report bound to the exact durable
+/// request: digest computed over the canonical body minus the
+/// `report_digest` member, exactly as `classify_report` verifies.
+fn worker_report(
+    request_id: &str,
+    invocation_id: &str,
+    request_digest: &str,
+    role: &str,
+    status: &str,
+    reason: &str,
+    claimed_head: Option<&str>,
+) -> Vec<u8> {
+    let mut value = json!({
+        "format_version": "taisan.worker.report/2",
+        "request_id": request_id,
+        "invocation_id": invocation_id,
+        "request_digest": request_digest,
+        "role": role,
+        "status": status,
+        "reason": {"code": reason},
+        "claimed_head": claimed_head,
+        "claimed_checks": [],
+        "findings": [],
+        "invariant_items": [],
+        "continuation": {"report_refs": [], "workspace_commit": claimed_head},
+    });
+    let digest = report_v2_digest(&report_canonical_body(&value));
+    value["report_digest"] = json!(digest);
+    serde_json::to_vec(&value).unwrap()
+}
+
+// ---------------------------------------------------------------------
+// The endpoint-side production: a real produced commit, its full-branch
+// bundle, and the handoff manifest — the exact objects the
+// coordinator's quarantine import verifies.
+// ---------------------------------------------------------------------
+
+struct EndpointProduct {
+    produced: String,
+    bundle: Vec<u8>,
+    handoff: Vec<u8>,
+}
+
+/// Build what a real remote run leaves behind: a workspace rebuilt at
+/// the request's pinned head (objects fetched from the source mirror
+/// and the artifact store, exactly as the endpoint's rebuild fetches
+/// them from `source.bundle`), the produced commit carrying every
+/// declared output on the managed `work/<work_id>` branch, the
+/// full-branch object bundle, and the `RemoteHandoffV1` manifest the
+/// shim writes.
+fn endpoint_produce(
+    rig: &Rig,
+    tag: &str,
+    wire: &WorkerRequestV2,
+    outputs: &[(&str, &[u8])],
+) -> EndpointProduct {
+    let ws = rig.root.join(format!("endpoint-ws-{tag}"));
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init"]);
+    git(&ws, &["config", "user.email", "worker@example"]);
+    git(&ws, &["config", "user.name", "worker"]);
+    // The rebuild's object source: the source mirror carries
+    // base/review-head objects; predecessor produced commits live in
+    // the artifact store under `refs/taisan/artifacts/*`.
+    git(
+        &ws,
+        &[
+            "fetch",
+            "--no-tags",
+            rig.source.to_str().unwrap(),
+            "+refs/heads/*:refs/imported/source/*",
+        ],
+    );
+    git(
+        &ws,
+        &[
+            "fetch",
+            "--no-tags",
+            rig.handoff_repo.to_str().unwrap(),
+            "+refs/taisan/artifacts/*:refs/imported/artifacts/*",
+        ],
+    );
+    let head = workloop_exec::remote_prepare::expected_head(wire);
+    let branch = format!("work/{}", wire.work_id);
+    git(&ws, &["checkout", "-b", &branch, &head]);
+    let mut descriptors = Vec::with_capacity(outputs.len());
+    for (path, bytes) in outputs {
+        let target = ws.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&target, bytes).unwrap();
+        descriptors.push(HandoffArtifact {
+            path: (*path).into(),
+            bytes: bytes.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", bytes),
+        });
+    }
+    descriptors.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "produced artifact manifest"]);
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+
+    // The full branch — never a thin `base..produced` bundle the
+    // quarantine repo could not verify.
+    let bundle_path = rig.root.join(format!("export-{tag}.bundle"));
+    git(
+        &ws,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            &format!("refs/heads/{branch}"),
+        ],
+    );
+    let bundle = std::fs::read(&bundle_path).unwrap();
+
+    let handoff = RemoteHandoffV1 {
+        format_version: REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: wire.request_id.clone(),
+        invocation_id: wire.invocation_id.clone(),
+        repository: HandoffRepository {
+            host: wire.repository.host.clone(),
+            repository: wire.repository.repository.clone(),
+        },
+        base_commit: wire.base.object.clone(),
+        produced_commit: produced.clone(),
+        artifacts: descriptors,
+    };
+    EndpointProduct {
+        produced,
+        bundle,
+        handoff: serde_json::to_vec(&handoff).unwrap(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Durable-row seeding
+// ---------------------------------------------------------------------
+
+fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
+    let d = handle_command(
+        store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Submit {
+                intent: format!("intent-{key}"),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let (work_id, eid) = match d {
+        CommandDecision::Accepted {
+            work_id, effect, ..
+        } => {
+            let eid = match effect {
+                CommandEffect::WorkCreated { execution_id } => execution_id,
+                other => panic!("unexpected effect {other:?}"),
+            };
+            (work_id.unwrap(), eid)
+        }
+        other => panic!("submit rejected: {other:?}"),
+    };
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW))
+        .unwrap();
+    assert!(admitted.is_some(), "execution admitted");
+    let request_id = format!("{}:inv:0", eid.0);
+    (work_id, eid, request_id)
+}
+
+/// Record the first request's Coding writer finished and its artifact
+/// handoff acknowledged — the durable predecessor a Fix or
+/// InvariantCheck request binds. `produced` must name a real commit
+/// the artifact store can resolve when the successor's export needs
+/// its object closure.
+fn done_writer_with_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-prev".into()),
+                    request_id: request_id.into(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "inv-prev/artifact.json".into(),
+                    invocation_id: InvocationId("inv-prev".into()),
+                    request_id: request_id.into(),
+                    work_id: work_id.clone(),
+                    execution_id: execution_id.clone(),
+                    base: base.into(),
+                    produced: Some(produced.into()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Produce the predecessor's commit in the source mirror and claim
+/// its artifact ref in the coordinator's store — the objects a Fix or
+/// InvariantCheck request's `source.bundle` carries as the
+/// `predecessor`/`artifact` head.
+fn predecessor_produced(rig: &Rig, artifact_id: &str) -> String {
+    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
+    std::fs::write(rig.source.join("artifact.json"), b"predecessor artifact\n").unwrap();
+    git(&rig.source, &["add", "."]);
+    git(&rig.source, &["commit", "-qm", "predecessor produced"]);
+    let produced = git(&rig.source, &["rev-parse", "HEAD"]);
+    git(
+        &rig.source,
+        &[
+            "push",
+            rig.handoff_repo.to_str().unwrap(),
+            &format!("{produced}:{}", handoff::artifact_ref(artifact_id)),
+        ],
+    );
+    git(&rig.source, &["checkout", "-q", "main"]);
+    produced
+}
+
+/// The durable identities of one seeded remote request.
+struct Seeded {
+    request_id: String,
+    work_id: WorkId,
+    execution_id: ExecutionId,
+}
+
+/// Insert the pending remote-bound request the normal driver's
+/// `dispatch_remote` picks up — the test seeds exactly what a
+/// production admission records, and the request body is built by the
+/// real dispatch path.
+fn insert_remote_request(
+    rig: &Rig,
+    seeded: &Seeded,
+    role: InvocationRole,
+    payload: Value,
+) -> String {
+    // `rem:` stays off the admission counter's `inv:<n>` sequence so
+    // a later work-level admission can never mint a colliding id.
+    let request_id = format!("{}:rem:1", seeded.execution_id.0);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    placement: Some(remote_placement()),
+                    request_id: request_id.clone(),
+                    work_id: seeded.work_id.clone(),
+                    execution_id: seeded.execution_id.clone(),
+                    role,
+                    spec_revision: 1,
+                    payload,
+                    adapter_binding: None,
+                },
+            })
+        })
+        .unwrap();
+    request_id
+}
+
+/// Work + a consumed first request + a pending remote-bound Coding
+/// request.
+fn seed_remote_coding(rig: &Rig, tag: &str) -> Seeded {
+    let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: coding_request_id,
+            })
+        })
+        .unwrap();
+    let seeded = Seeded {
+        request_id: String::new(),
+        work_id,
+        execution_id,
+    };
+    let request_id = insert_remote_request(rig, &seeded, InvocationRole::Coding, json!({}));
+    Seeded {
+        request_id,
+        ..seeded
+    }
+}
+
+/// Work + an acknowledged predecessor handoff (real produced commit in
+/// the artifact store) + a pending remote-bound Fix request repairing
+/// a merge conflict against that produced head.
+fn seed_remote_fix(rig: &Rig, tag: &str) -> (Seeded, String) {
+    let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
+    let produced = predecessor_produced(rig, "inv-prev/artifact.json");
+    done_writer_with_handoff(
+        &rig.store,
+        &work_id,
+        &execution_id,
+        &coding_request_id,
+        &rig.head,
+        &produced,
+    );
+    let seeded = Seeded {
+        request_id: String::new(),
+        work_id,
+        execution_id,
+    };
+    let payload = json!({
+        "kind": "conflict_repair",
+        "change_request": "cr-1",
+        "head": serde_json::to_value(CommitRevision::new(repo(), produced.clone()).unwrap())
+            .unwrap(),
+        "base": serde_json::to_value(CommitRevision::new(repo(), rig.base.clone()).unwrap())
+            .unwrap(),
+        "conflicting_paths": ["seed.txt"],
+    });
+    let request_id = insert_remote_request(rig, &seeded, InvocationRole::Fix, payload);
+    (
+        Seeded {
+            request_id,
+            ..seeded
+        },
+        produced,
+    )
+}
+
+/// Work + an acknowledged predecessor handoff + a pending remote-bound
+/// InvariantCheck request — read-only, declaring no required artifact.
+fn seed_remote_invariant_check(rig: &Rig, tag: &str) -> Seeded {
+    let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
+    let produced = predecessor_produced(rig, "inv-prev/artifact.json");
+    done_writer_with_handoff(
+        &rig.store,
+        &work_id,
+        &execution_id,
+        &coding_request_id,
+        &rig.head,
+        &produced,
+    );
+    let seeded = Seeded {
+        request_id: String::new(),
+        work_id,
+        execution_id,
+    };
+    let request_id = insert_remote_request(
+        rig,
+        &seeded,
+        InvocationRole::InvariantCheck,
+        json!({"required_artifacts": []}),
+    );
+    Seeded {
+        request_id,
+        ..seeded
+    }
+}
+
+/// Open the change and pin the accepted diff target — publication-side
+/// context the publishing gates read downstream of the producing run.
+fn open_change_target(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    target_branch: &str,
+    target_revision: &CommitRevision,
+) {
+    let cfg = config();
+    let action_id = store
+        .transact(|tx| {
+            let action_id = tx.alloc_id("act")?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: work_id.clone(),
+                    host: cfg.host.repository.host.clone(),
+                    repository: cfg.host.repository.clone(),
+                    role: ActorRole::Publication,
+                    actor: cfg.host.actors[0].actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: "work/w".into(),
+                        target_branch: target_branch.into(),
+                        title: "t".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            Ok(action_id)
+        })
+        .unwrap();
+    let obs = |fact| Observation {
+        delivery: None,
+        subject_work_id: Some(work_id.clone()),
+        subject_execution_id: None,
+        fact,
+        observed_unix_seconds: NOW,
+    };
+    handle_observation(
+        store,
+        &cfg,
+        &obs(ObservationFact::HostActionResult {
+            action_id,
+            authenticated_actor: None,
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: change.clone(),
+                head: head.clone(),
+                source_branch: "work/w".into(),
+                target_branch: target_branch.into(),
+            }],
+        }),
+        NOW,
+    )
+    .unwrap();
+    handle_observation(
+        store,
+        &cfg,
+        &obs(ObservationFact::BranchState {
+            repository: repo(),
+            branch: target_branch.into(),
+            state: BranchState::At {
+                revision: target_revision.clone(),
+            },
+        }),
+        NOW,
+    )
+    .unwrap();
+}
+
+// ---------------------------------------------------------------------
+// Store readers
+// ---------------------------------------------------------------------
+
+fn ops(store: &SqliteStore, request_id: &str) -> Vec<ExecutorOperation> {
+    store
+        .transact(|tx| tx.executor_operations_for_request(request_id))
+        .unwrap()
+}
+
+fn op_kinds(store: &SqliteStore, request_id: &str) -> Vec<OperationKind> {
+    ops(store, request_id)
+        .iter()
+        .map(|o| o.operation_kind)
+        .collect()
+}
+
+fn invocation_for(store: &SqliteStore, request_id: &str) -> Option<Invocation> {
+    store
+        .transact(|tx| tx.invocation_for_request(request_id))
+        .unwrap()
+}
+
+fn invocation_state(store: &SqliteStore, request_id: &str) -> Option<InvocationState> {
+    invocation_for(store, request_id).map(|i| i.state)
+}
+
+fn wire_request(store: &SqliteStore, request_id: &str) -> WorkerRequestV2 {
+    let body = store
+        .transact(|tx| tx.worker_request_body(request_id))
+        .unwrap()
+        .expect("durable v2 request body");
+    WorkerRequestV2::parse(&body.canonical_body).unwrap()
+}
+
+fn collection_state(store: &SqliteStore, request_id: &str) -> Option<ExecutorCollectionState> {
+    store
+        .transact(|tx| tx.executor_collection(request_id))
+        .unwrap()
+        .map(|c| c.state)
+}
+
+fn collection_row(
+    store: &SqliteStore,
+    request_id: &str,
+) -> workloop_core::executor::ExecutorCollection {
+    store
+        .transact(|tx| tx.executor_collection(request_id))
+        .unwrap()
+        .expect("collection row")
+}
+
+fn collection_record(
+    store: &SqliteStore,
+    request_id: &str,
+) -> workloop_core::executor::ExecutorCollectionRecord {
+    store
+        .transact(|tx| tx.executor_collection(request_id))
+        .unwrap()
+        .expect("collection row")
+        .record()
+        .unwrap()
+}
+
+fn execution_facts(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<ObservationFact> {
+    store
+        .transact(|tx| tx.observations_for_execution(execution_id))
+        .unwrap()
+        .iter()
+        .map(|o| o.fact.clone())
+        .collect()
+}
+
+fn artifact_facts(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<ArtifactFact> {
+    execution_facts(store, execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::Artifact { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn exit_facts(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<Option<i32>> {
+    execution_facts(store, execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::ProcessState {
+                state: ProcessStateFact::Exited,
+                exit_code,
+                ..
+            } => Some(*exit_code),
+            _ => None,
+        })
+        .collect()
+}
+
+fn report_classifications(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<String> {
+    execution_facts(store, execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::WorkerReport { classification, .. } => {
+                Some(format!("{classification:?}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn claim_checks(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<bool> {
+    execution_facts(store, execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::ClaimedHeadCheck { agrees, .. } => Some(*agrees),
+            _ => None,
+        })
+        .collect()
+}
+
+// =====================================================================
+// Dispatch: the remote producing launch shape
+// =====================================================================
+
+/// The normal driver materializes the exact snapshot and launches the
+/// remote Coding writer with a writable git workspace: one inline
+/// `prepare` carries the durable request, the goal input, and the
+/// object closure; `start` proves the writer.
+#[test]
+fn remote_coding_dispatch_prepares_the_writable_git_workspace() {
+    let rig = rig("coding-dispatch");
+    let seeded = seed_remote_coding(&rig, "remote-coding-dispatch");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    let invocation = invocation_for(&rig.store, &seeded.request_id).expect("invocation");
+    assert_eq!(invocation.state, InvocationState::Prepared);
+    assert_eq!(invocation.role, InvocationRole::Coding);
+    assert_eq!(
+        invocation.required_artifacts,
+        vec![RequiredArtifact {
+            kind: "artifact.json".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        "a producing request defaults to the artifact.json output"
+    );
+    assert_eq!(
+        op_kinds(&rig.store, &seeded.request_id),
+        vec![OperationKind::Prepare, OperationKind::Start]
+    );
+
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 2);
+    let prepare = &sent[0];
+    let items = prepare.payload["items"].as_array().expect("inline items");
+    let by_id: std::collections::BTreeMap<_, _> = items
+        .iter()
+        .map(|i| {
+            (
+                i["item_id"].as_str().unwrap().to_string(),
+                (
+                    i["dest"].as_str().unwrap().to_string(),
+                    i["path"].as_str().unwrap().to_string(),
+                ),
+            )
+        })
+        .collect();
+    // The request body, the goal input, and the object closure the
+    // endpoint's rebuild verifies — nothing else leaves the
+    // coordinator.
+    assert_eq!(
+        by_id["request"],
+        ("request".to_string(), "request.json".to_string())
+    );
+    assert_eq!(
+        by_id["input-goal.md"],
+        ("input".to_string(), "goal.md".to_string())
+    );
+    assert_eq!(
+        by_id["source-bundle"],
+        ("workspace".to_string(), "source.bundle".to_string())
+    );
+    assert_eq!(items.len(), 3, "prepare items: {by_id:?}");
+
+    // The writable launch shape the producing roles require: the
+    // workspace grant is writable and git-managed, the endpoint
+    // rebuilds from the bundle, no runtime credential mounts.
+    let config = &prepare.payload["launch_config"];
+    assert_eq!(config["workspace_grant"], json!("writable"));
+    assert_eq!(config["workspace_git"], json!(true));
+    assert_eq!(config["runtime_auth_mount"], json!(false));
+
+    // A Coding request pins the source head as its base — the
+    // workspace rebuilds exactly there, never at a stale revision.
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    assert_eq!(wire.base.object, rig.head);
+    assert!(!wire.workspace.read_only, "a writer needs a writable mount");
+}
+
+// =====================================================================
+// The sweep: collect + acknowledge emitting the producing facts
+// =====================================================================
+
+/// One real remote Coding run: the collected handoff manifest and
+/// object bundle pass quarantine, the coordinator records the same
+/// `Artifact`/`Exited`/`WorkerReport` evidence a local finish would,
+/// and the acknowledged handoff then stands exactly like a local one.
+#[test]
+fn a_remote_coding_run_collects_artifacts_and_emits_the_local_facts() {
+    let rig = rig("coding-collect");
+    let seeded = seed_remote_coding(&rig, "remote-coding-collect");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The endpoint-side run: artifact.json committed inside the
+    // produced commit, the full-branch bundle, and the shim's
+    // handoff manifest.
+    let product = endpoint_produce(
+        &rig,
+        "c1",
+        &wire,
+        &[("artifact.json", b"{\"result\": 42}\n")],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+                ("runtime.log", b"log tail\n", "out/runtime.log"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    // Pass 1 proves the writer gone; pass 2 collects + acknowledges.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Done),
+    );
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert_eq!(
+        factory
+            .sent()
+            .iter()
+            .map(|c| c.operation_kind)
+            .collect::<Vec<_>>(),
+        vec![
+            OperationKind::Prepare,
+            OperationKind::Start,
+            OperationKind::Observe,
+            OperationKind::Collect,
+            OperationKind::Acknowledge,
+        ],
+    );
+
+    // The produced commit is claimed in the coordinator's artifact
+    // store — under the same ref a local handoff claims — and the
+    // durable row records it Acknowledged.
+    let artifact_id = format!("{}/artifact.json", invocation.id.0);
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["rev-parse", &handoff::artifact_ref(&artifact_id)]
+        ),
+        product.produced,
+        "the artifact ref resolves to the produced commit"
+    );
+    let row = rig
+        .store
+        .transact(|tx| tx.artifact_handoff(&artifact_id))
+        .unwrap()
+        .expect("acknowledged handoff row");
+    assert_eq!(row.state, HandoffState::Acknowledged);
+    assert_eq!(row.produced.as_deref(), Some(product.produced.as_str()));
+    assert_eq!(row.base, wire.base.object);
+
+    // The local-finish fact set: the artifact verdict, the
+    // exit-status-bearing terminal fact, and the classified report.
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Present {
+            digest: sha256_hex("artifact-v1", b"{\"result\": 42}\n"),
+        }],
+    );
+    assert_eq!(
+        exit_facts(&rig.store, &seeded.execution_id),
+        vec![Some(0)],
+        "the stopped proof's leader_exit_code lands on the Exited fact"
+    );
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Success".to_string()]
+    );
+    let record = collection_record(&rig.store, &seeded.request_id);
+    assert_eq!(record.artifact_ids, vec![artifact_id.clone()]);
+
+    // The acknowledged remote row then drives exactly like a local
+    // one: `drive_handoffs` seeds it (no `.git` gate applies to
+    // remote rows) and the claim check compares the retained
+    // report's claim to the promoted commit.
+    sup.drive_handoffs(&rig.store).unwrap();
+    assert_eq!(
+        claim_checks(&rig.store, &seeded.execution_id),
+        vec![true],
+        "the report's claimed_head agrees with the promoted produced"
+    );
+}
+
+/// A remote Fix run: the workspace rebuilds at the predecessor's
+/// produced commit, the repaired output collects the same way, and
+/// the new artifact claims its own ref.
+#[test]
+fn a_remote_fix_run_collects_the_repaired_artifact() {
+    let rig = rig("fix-collect");
+    let (seeded, _predecessor) = seed_remote_fix(&rig, "remote-fix-collect");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let workloop_core::worker_v2::TaskBody::Fix { predecessor, .. } = &wire.task else {
+        panic!("expected fix task")
+    };
+
+    // The endpoint rebuild pins at the predecessor's produced commit —
+    // the repair basis, never the bare fork point.
+    assert_eq!(
+        workloop_exec::remote_prepare::expected_head(&wire),
+        predecessor.produced,
+    );
+
+    let product = endpoint_produce(
+        &rig,
+        "f1",
+        &wire,
+        &[("artifact.json", b"{\"result\": \"repaired\"}\n")],
+    );
+    assert_ne!(product.produced, predecessor.produced);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+                ("runtime.log", b"log tail\n", "out/runtime.log"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    let artifact_id = format!("{}/artifact.json", invocation.id.0);
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["rev-parse", &handoff::artifact_ref(&artifact_id)]
+        ),
+        product.produced,
+    );
+    // The fix's handoff rows on the predecessor's fork base but
+    // promotes the repair commit.
+    let row = rig
+        .store
+        .transact(|tx| tx.artifact_handoff(&artifact_id))
+        .unwrap()
+        .expect("acknowledged fix handoff");
+    assert_eq!(row.produced.as_deref(), Some(product.produced.as_str()));
+    assert_eq!(row.base, rig.head);
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Present {
+            digest: sha256_hex("artifact-v1", b"{\"result\": \"repaired\"}\n"),
+        }],
+    );
+}
+
+/// A remote InvariantCheck: read-only, declaring no required artifact
+/// — the collection carries only the report and log, and the
+/// endpoint's `leader_exit_code` lands on the `Exited` fact the
+/// publish gate reads (`satisfied_invariant_check` counts only a
+/// proven zero).
+#[test]
+fn a_remote_invariant_check_collects_report_only() {
+    let rig = rig("ic-collect");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-collect");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    assert!(invocation.required_artifacts.is_empty());
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "invariant_check",
+        "success",
+        "completed",
+        None,
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("report.json", &report, "out/report.json"),
+                ("runtime.log", b"log tail\n", "out/runtime.log"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Done),
+    );
+    // The IC lane's positive process evidence: `Done` plus a proven
+    // exit status of 0 — exactly `check_exited_zero`.
+    assert_eq!(exit_facts(&rig.store, &seeded.execution_id), vec![Some(0)]);
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Success".to_string()]
+    );
+    // A report-only collection records no artifacts and no handoff.
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+    assert!(
+        collection_record(&rig.store, &seeded.request_id)
+            .artifact_ids
+            .is_empty()
+    );
+}
+
+/// A stop proof that carries no leader exit status resolves the
+/// writer but can never satisfy a status-zero gate — the `Exited`
+/// fact records `None` honestly.
+#[test]
+fn a_stop_proof_without_exit_code_records_no_pass() {
+    let rig = rig("no-exit-code");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-no-exit");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "invariant_check",
+        "success",
+        "completed",
+        None,
+    );
+    factory.feed(vec![
+        collected("col-1", &[("report.json", &report, "out/report.json")]),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Done),
+        "the bound stop proof still resolves the writer"
+    );
+    assert_eq!(
+        exit_facts(&rig.store, &seeded.execution_id),
+        vec![None],
+        "an unproven exit status is recorded, never a pass"
+    );
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+}
+
+/// A producing collection missing the handoff manifest is
+/// `collection_incomplete` — durable, terminal-invalid, never
+/// acknowledged, and no `Artifact` fact is emitted.
+#[test]
+fn a_producing_collection_without_handoff_is_incomplete() {
+    let rig = rig("no-handoff");
+    let seeded = seed_remote_coding(&rig, "remote-coding-no-handoff");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        None,
+    );
+    // The endpoint collects a report but no handoff or bundle — a
+    // producing Invocation that proves neither output nor custody.
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("report.json", &report, "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("collection_incomplete"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(
+        artifact_facts(&rig.store, &seeded.execution_id).is_empty(),
+        "incomplete never becomes Present evidence"
+    );
+    assert!(
+        !factory
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "an invalid collection is never acknowledged"
+    );
+}
+
+/// A handoff that names the branch-start commit as `produced_commit`
+/// — the writer committed nothing — records the same
+/// `nothing_produced` verdict the local handoff records.
+#[test]
+fn a_remote_handoff_claiming_the_branch_start_is_nothing_produced() {
+    let rig = rig("nothing-produced");
+    let seeded = seed_remote_coding(&rig, "remote-coding-nothing");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The worker produced a bundle of the branch — but its declared
+    // produced commit is the pinned head itself (an uncommitted
+    // artifact.json in a dirty workspace is exactly this claim).
+    let ws = rig.root.join("endpoint-ws-nothing");
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init"]);
+    git(
+        &ws,
+        &[
+            "fetch",
+            "--no-tags",
+            rig.source.to_str().unwrap(),
+            "+refs/heads/*:refs/imported/source/*",
+        ],
+    );
+    git(
+        &ws,
+        &[
+            "update-ref",
+            &format!("refs/heads/work/{}", wire.work_id),
+            &wire.base.object,
+        ],
+    );
+    let bundle_path = rig.root.join("export-nothing.bundle");
+    git(
+        &ws,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            &format!("refs/heads/work/{}", wire.work_id),
+        ],
+    );
+    let bundle = std::fs::read(&bundle_path).unwrap();
+    let handoff = RemoteHandoffV1 {
+        format_version: REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: wire.request_id.clone(),
+        invocation_id: wire.invocation_id.clone(),
+        repository: HandoffRepository {
+            host: wire.repository.host.clone(),
+            repository: wire.repository.repository.clone(),
+        },
+        base_commit: wire.base.object.clone(),
+        produced_commit: wire.base.object.clone(),
+        artifacts: vec![HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: 4,
+            claimed_sha256: sha256_hex("artifact-v1", b"fake"),
+        }],
+    };
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        None,
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            (
+                "handoff.json",
+                &serde_json::to_vec(&handoff).unwrap(),
+                "out/handoff.json",
+            ),
+            ("objects.bundle", &bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("nothing_produced"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// A collection replayed after a crash between the durable row's
+/// commit and the artifact-fact emission re-derives the identical
+/// verdicts — the lost emission is repaired, and the durable row is
+/// authoritative, never re-decided.
+#[test]
+fn a_replayed_collection_repairs_lost_artifact_facts() {
+    let rig = rig("replay-repair");
+    let seeded = seed_remote_coding(&rig, "remote-coding-replay");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let product = endpoint_produce(&rig, "r1", &wire, &[("artifact.json", b"body\n")]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    let collection = collected(
+        "col-1",
+        &[
+            ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("objects.bundle", &product.bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    );
+    // Collect answers; the acknowledge issue then faults on the
+    // exhausted script — the pass dies after the durable row commits
+    // but before custody is released.
+    factory.feed(vec![collection.clone()]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Collected),
+        "the row committed; only the ack was lost"
+    );
+    assert_eq!(artifact_facts(&rig.store, &seeded.execution_id).len(), 1);
+
+    // Simulate the crash losing the fact emissions the row's commit
+    // preceded: the artifact verdict and the report both go. The
+    // `report_pending` gate keys on the report's absence — with it
+    // gone the next pass replays the recorded collect receipt
+    // verbatim (never a second collect over the wire), and the
+    // replay re-derives and re-emits the identical verdicts.
+    {
+        let conn = rusqlite::Connection::open(rig.root.join("store.db")).unwrap();
+        let deleted = conn
+            .execute(
+                "DELETE FROM observations WHERE \
+                 (delivery_event_id LIKE 'rec:e-1:rem:1:artifact:%' \
+                  OR delivery_event_id LIKE 'rec:e-1:rem:1:report:%')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(deleted, 2);
+    }
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+    assert!(report_classifications(&rig.store, &seeded.execution_id).is_empty());
+
+    // The next pass replays the identical collection: verdicts are
+    // re-derived from the durable row's bytes, the lost facts are
+    // re-emitted (their delivery ids dedupe any still-present copy),
+    // and the recorded acknowledge replays its bytes.
+    factory.feed(vec![acknowledged()]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Present {
+            digest: sha256_hex("artifact-v1", b"body\n"),
+        }],
+        "the replayed collection re-emitted the lost verdict"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+}
+
+/// The full remote chain feeding the publish gate: Coding collects,
+/// the handoff acknowledges, and `drive_handoffs` seeds the remote
+/// row past the `.git` gate so the claim check and re-publish drive
+/// exactly like a local finish.
+#[test]
+fn the_remote_handoff_drives_the_claim_check_and_republishes() {
+    let rig = rig("claim-check");
+    let seeded = seed_remote_coding(&rig, "remote-coding-claim");
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), rig.head.clone()).unwrap();
+    let target_revision = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    open_change_target(
+        &rig.store,
+        &seeded.work_id,
+        &change,
+        &head,
+        "main",
+        &target_revision,
+    );
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let product = endpoint_produce(&rig, "cc1", &wire, &[("artifact.json", b"payload\n")]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    // The remote row has no local `.git` — before #381 the minting
+    // gate skipped it and no claim check ever ran.
+    assert!(
+        !rig.root
+            .join("ws")
+            .join(format!("ws-{}", seeded.work_id.0))
+            .exists()
+    );
+    sup.drive_handoffs(&rig.store).unwrap();
+
+    assert_eq!(
+        claim_checks(&rig.store, &seeded.execution_id),
+        vec![true],
+        "claimed_head == produced records the agreeing verdict"
+    );
+    // A repeated pass records the verdict once — the recorded
+    // `ClaimedHeadCheck` is the durable fence against re-emission.
+    sup.drive_handoffs(&rig.store).unwrap();
+    assert_eq!(claim_checks(&rig.store, &seeded.execution_id).len(), 1);
+}
