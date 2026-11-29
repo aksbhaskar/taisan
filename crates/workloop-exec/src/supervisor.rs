@@ -4014,7 +4014,11 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// report is still uncollected. `None` on the dispatch port means
     /// no remote machinery is wired — remote-bound requests refuse at
     /// `dispatch_remote` and any pre-existing bindings wait for a
-    /// driver rather than taking a guessed verdict.
+    /// driver rather than taking a guessed verdict. The production
+    /// composition root leaves the port `None` in this slice: wiring
+    /// `ProtocolDriver` over `SshSessionFactory` into `taisan run` is
+    /// the live-transport composition #384 exercises (live claim:
+    /// #386; `docs/remote-executor.md` §7.1).
     fn drive_remote_scoped(
         &self,
         store: &impl Store,

@@ -2238,7 +2238,13 @@ fn build_supervisor(
     // (#379): `workloop_config` carries the section's validation outcome
     // so a malformed block fails only the paths that consume it. `run`
     // is that path — the bounded error surfaces here, never inside a
-    // store-backed command that never dispatches.
+    // store-backed command that never dispatches. The supervisor's
+    // remote dispatch port stays `None` in this slice: constructing
+    // `ProtocolDriver` over `SshSessionFactory` in this function is
+    // the live-transport composition #384 owns (live claim: #386;
+    // `docs/remote-executor.md` §7.1) — until then a remote-bound
+    // request refuses `placement_unavailable`, never a silent local
+    // run.
     let placement = config.placement.as_ref().map_err(Clone::clone)?;
     Ok(Some(
         supervisor
