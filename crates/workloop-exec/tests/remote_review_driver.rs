@@ -20,9 +20,10 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1,
-    ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind,
-    collection_digest, item_content_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCollection, ExecutorCollectionRecord,
+    ExecutorCollectionState, ExecutorCommandV1, ExecutorIdentity, ExecutorLimits,
+    ExecutorOperation, ExecutorReceiptV1, ExecutorReconcile, OperationKind, collection_digest,
+    item_content_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
@@ -232,6 +233,28 @@ fn sweep_env(rig: &Rig) -> RemoteSweepEnv<'_> {
 /// `dispatch_remote` builds the request body under — the normal
 /// driver path, never a shortcut around it.
 fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<PosixProcessControl> {
+    remote_supervisor_bounded(
+        rig,
+        driver,
+        V2BudgetBounds {
+            max_turns: 8,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 4,
+            max_continuation_refs: 4,
+        },
+    )
+}
+
+/// The same supervisor with an overridden report/log budget — the
+/// request body `dispatch_remote` builds carries these bounds, so a
+/// small `max_report_bytes` exercises the over-bound report path
+/// inside the 1 MiB receipt bound.
+fn remote_supervisor_bounded(
+    rig: &Rig,
+    driver: Arc<ProtocolDriver>,
+    budget: V2BudgetBounds,
+) -> Supervisor<PosixProcessControl> {
     std::fs::create_dir_all(rig.root.join("ws")).unwrap();
     Supervisor::new(
         PosixProcessControl,
@@ -265,13 +288,7 @@ fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<Posix
             revision: 1,
             items: vec!["no-todo".into()],
         }),
-        budget: V2BudgetBounds {
-            max_turns: 8,
-            max_report_bytes: 1 << 20,
-            max_log_bytes: 1 << 25,
-            max_verification_commands: 4,
-            max_continuation_refs: 4,
-        },
+        budget,
         capabilities: vec!["artifact_json".into(), "process_control".into()],
         verification_egress_hosts: vec![],
     })
@@ -2043,4 +2060,809 @@ fn an_incomplete_collection_records_absent_evidence() {
     bind_and_report(&rig.store, &rig, &seeded.request_id);
     assert!(review_facts(&rig.store, &seeded.work_id).is_empty());
     assert!(sealed_rounds(&rig.store, &seeded.work_id).is_empty());
+}
+
+/// A faulted `acknowledge` is not discharged by the report fact
+/// landing: the emitted `WorkerReport` removed the request from the
+/// pending-report set, but the durable `Collected` row still owes the
+/// endpoint its acknowledgement — the next sweep drives it even
+/// though `pending` no longer contains the request, and the row
+/// reaches `Acknowledged`.
+#[test]
+fn an_unacknowledged_collection_is_driven_after_the_report_lands() {
+    let rig = rig("ack-owed");
+    let seeded = seed_remote_review(&rig, "remote-review-ack-owed");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "negative",
+        "findings_reported",
+        vec![json!({
+            "key": "find-1",
+            "summary": "unchecked error path",
+            "severity": "major",
+            "position": "src/lib.rs:41",
+        })],
+    );
+
+    // The collect lands and the report fact is emitted — then the
+    // acknowledge issue faults (the exhausted script answers nothing):
+    // the durable row stays `Collected` while the invocation leaves
+    // the pending set.
+    factory.feed(vec![collected(
+        "col-1",
+        &[("report.json", &report_body, "worker")],
+    )]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Negative".to_string()]
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Collected),
+        "the faulted acknowledge leaves the row collected"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_report_invocations())
+            .unwrap()
+            .iter()
+            .all(|i| i.request_id != seeded.request_id),
+        "the emitted report fact removed the request from the pending set"
+    );
+
+    // The report landed, yet the endpoint was never answered: the
+    // next pass still drives the `Collected` row to its
+    // acknowledgement — the emitted fact never discharged it.
+    factory.feed(vec![acknowledged()]);
+    let report = drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(report.collected, vec![seeded.request_id.clone()]);
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "the endpoint finally saw the acknowledgement"
+    );
+}
+
+/// The durable request's recorded stop proof — the receipt digest
+/// every `collect` command's payload names.
+fn stop_proof_receipt(rig: &Rig, seeded: &Seeded) -> ExecutorReceiptV1 {
+    ops(&rig.store, &seeded.request_id)
+        .iter()
+        .filter(|o| o.operation_kind == OperationKind::Observe)
+        .filter_map(|o| o.receipt_body.as_ref())
+        .filter_map(|body| ExecutorReceiptV1::parse(body).ok())
+        .next()
+        .expect("recorded stop proof")
+}
+
+/// Record a `collect` command + its `collected` receipt — the durable
+/// pair `record_and_issue` writes when the wire answer lands. Returns
+/// the verbatim entry set the declared digest covers.
+fn record_collect_op(
+    rig: &Rig,
+    seeded: &Seeded,
+    collection_id: &str,
+    items: &[(&str, &[u8], &str)],
+    ordinal: u32,
+) -> Vec<CollectionEntry> {
+    let recorded = ops(&rig.store, &seeded.request_id);
+    let prepare = ExecutorCommandV1::parse(&recorded[0].command_body).unwrap();
+    let identity = command_identity(&prepare);
+    let stop_receipt = stop_proof_receipt(rig, seeded);
+    let collect_cmd = ExecutorCommandV1::new(
+        identity.clone(),
+        format!("{}:collect:{ordinal}", seeded.request_id),
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stop_receipt.receipt_digest}),
+    )
+    .unwrap();
+    let collect_receipt = ExecutorReceiptV1::new(
+        identity,
+        INCARNATION,
+        collect_cmd.operation_id.clone(),
+        OperationKind::Collect,
+        collect_cmd.payload_digest.clone(),
+        collect_cmd.command_digest.clone(),
+        collected(collection_id, items),
+    )
+    .unwrap();
+    let op = ExecutorOperation::new(&collect_cmd).unwrap();
+    let receipt_body = collect_receipt.to_canonical_bytes().unwrap();
+    let entries: Vec<CollectionEntry> = items
+        .iter()
+        .map(|(item_id, body, source)| CollectionEntry {
+            item_id: item_id.to_string(),
+            bytes: body.len() as u64,
+            content_digest: item_content_digest(body),
+            source: source.to_string(),
+        })
+        .collect();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: op.clone(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: seeded.request_id.clone(),
+                operation_id: op.operation_id.clone(),
+                receipt_body: receipt_body.clone(),
+            })
+        })
+        .unwrap();
+    entries
+}
+
+/// Record an `acknowledge` command + its `acknowledged` receipt.
+fn record_ack_op(rig: &Rig, seeded: &Seeded, collection_id: &str, collection_digest: &str) {
+    let recorded = ops(&rig.store, &seeded.request_id);
+    let prepare = ExecutorCommandV1::parse(&recorded[0].command_body).unwrap();
+    let identity = command_identity(&prepare);
+    let ack_cmd = ExecutorCommandV1::new(
+        identity.clone(),
+        format!("{}:acknowledge:1", seeded.request_id),
+        OperationKind::Acknowledge,
+        json!({
+            "collection_id": collection_id,
+            "collection_digest": collection_digest,
+        }),
+    )
+    .unwrap();
+    let ack_receipt = ExecutorReceiptV1::new(
+        identity,
+        INCARNATION,
+        ack_cmd.operation_id.clone(),
+        OperationKind::Acknowledge,
+        ack_cmd.payload_digest.clone(),
+        ack_cmd.command_digest.clone(),
+        acknowledged(),
+    )
+    .unwrap();
+    let op = ExecutorOperation::new(&ack_cmd).unwrap();
+    let receipt_body = ack_receipt.to_canonical_bytes().unwrap();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: op.clone(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: seeded.request_id.clone(),
+                operation_id: op.operation_id.clone(),
+                receipt_body: receipt_body.clone(),
+            })
+        })
+        .unwrap();
+}
+
+/// Commit the durable collection row `collect_remote` would have
+/// written — in whatever state the crash window needs.
+fn seed_collection_row(
+    rig: &Rig,
+    seeded: &Seeded,
+    invocation: &Invocation,
+    collection_id: &str,
+    entries: &[CollectionEntry],
+    state: ExecutorCollectionState,
+) {
+    let stop_receipt = stop_proof_receipt(rig, seeded);
+    rig.store
+        .transact(|tx| {
+            let mut row = ExecutorCollection::new(
+                ExecutorCollectionRecord {
+                    request_id: seeded.request_id.clone(),
+                    invocation_id: invocation.id.0.clone(),
+                    collection_id: collection_id.into(),
+                    collection_digest: collection_digest(entries).unwrap(),
+                    stop_proof: stop_receipt.receipt_digest.clone(),
+                    entries: entries.to_vec(),
+                    artifact_ids: vec![],
+                    report_truncated: false,
+                    log_truncated: false,
+                },
+                state,
+                None,
+                0,
+            )
+            .unwrap();
+            row.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// Seed the crash window between the durable `Collected` commit and
+/// the `WorkerReport` emit: a receipted `collect` operation plus the
+/// collection row, with no report fact recorded.
+fn seed_collected_without_report(
+    rig: &Rig,
+    seeded: &Seeded,
+    invocation: &Invocation,
+    report_body: &[u8],
+) {
+    let entries = record_collect_op(
+        rig,
+        seeded,
+        "col-1",
+        &[("report.json", report_body, "worker")],
+        1,
+    );
+    seed_collection_row(
+        rig,
+        seeded,
+        invocation,
+        "col-1",
+        &entries,
+        ExecutorCollectionState::Collected,
+    );
+}
+
+/// A crash between the durable `Collected` commit and the report emit
+/// repairs on the next sweep: the recorded collect receipt replays the
+/// materialize → classify → emit → acknowledge tail verbatim — the
+/// `WorkerReport` lands and the row reaches `Acknowledged` without a
+/// second collect over the wire.
+#[test]
+fn a_lost_report_emit_repairs_from_the_recorded_collect_receipt() {
+    let rig = rig("repair-report");
+    let seeded = seed_remote_review(&rig, "remote-review-repair-report");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "negative",
+        "findings_reported",
+        vec![json!({
+            "key": "find-1",
+            "summary": "unchecked error path",
+            "severity": "major",
+            "position": "src/lib.rs:41",
+        })],
+    );
+    seed_collected_without_report(&rig, &seeded, &invocation, &report_body);
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Collected)
+    );
+    assert!(
+        report_classifications(&rig.store, &seeded.execution_id).is_empty(),
+        "the crash window left no report fact"
+    );
+
+    factory.feed(vec![acknowledged()]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Negative".to_string()],
+        "the lost report emit repaired from the recorded receipt"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_report_invocations())
+            .unwrap()
+            .iter()
+            .all(|i| i.request_id != seeded.request_id),
+        "the invocation left the pending set"
+    );
+    assert_eq!(
+        factory
+            .sent()
+            .iter()
+            .map(|c| c.operation_kind)
+            .collect::<Vec<_>>(),
+        vec![
+            OperationKind::Prepare,
+            OperationKind::Start,
+            OperationKind::Observe,
+            OperationKind::Acknowledge,
+        ],
+        "the repair replayed the recorded collect receipt — never a \
+         second collect over the wire"
+    );
+}
+
+/// The endpoint's acknowledgement-conflict answer is a ledger
+/// disagreement — `{"status":"conflict","reason":"acknowledgement_conflict"}`
+/// — the `conflicting_replay` fence, never a retryable fault.
+#[test]
+fn a_conflicting_acknowledgement_fences_conflicting_replay() {
+    let rig = rig("ack-conflict");
+    let seeded = seed_remote_review(&rig, "remote-review-ack-conflict");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "success",
+        "completed",
+        vec![],
+    );
+    factory.feed(vec![
+        collected("col-1", &[("report.json", &report_body, "worker")]),
+        json!({"status": "conflict", "reason": "acknowledgement_conflict"}),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert_eq!(
+        cursor.fenced_class.as_deref(),
+        Some("conflicting_replay"),
+        "a conflicting acknowledgement is a ledger disagreement, not a fault"
+    );
+    let fence_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fence_facts, vec![RemoteFenceClass::ConflictingReplay]);
+    assert!(
+        !op_kinds(&rig.store, &seeded.request_id).contains(&OperationKind::Acknowledge)
+            || factory
+                .sent()
+                .iter()
+                .filter(|c| c.operation_kind == OperationKind::Acknowledge)
+                .count()
+                == 1,
+        "the conflict fenced on the first acknowledgement"
+    );
+}
+
+/// The remote path classifies the verbatim endpoint-sent report body:
+/// a report over `max_report_bytes` (small here so the wire item fits
+/// inside the receipt's 1 MiB bound) is `invalid(report.oversize)` —
+/// the retained CAS prefix is truncated, the classification is not.
+#[test]
+fn an_oversize_remote_report_is_report_oversize() {
+    let rig = rig("oversize");
+    let seeded = seed_remote_review(&rig, "remote-review-oversize");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor_bounded(
+        &rig,
+        driver.clone(),
+        V2BudgetBounds {
+            max_turns: 8,
+            max_report_bytes: 4 * 1024,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 4,
+            max_continuation_refs: 4,
+        },
+    );
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let max_report = wire_request(&rig.store, &seeded.request_id)
+        .budget
+        .max_report_bytes;
+    assert_eq!(max_report, 4 * 1024);
+    let oversized = vec![b' '; (max_report + 1) as usize];
+    factory.feed(vec![
+        collected("col-1", &[("report.json", &oversized, "worker")]),
+        acknowledged(),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"report.oversize\"] }".to_string()]
+    );
+    assert!(
+        collection_record(&rig.store, &seeded.request_id).report_truncated,
+        "the retained prefix is honestly marked truncated"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+}
+
+/// A fence fact lost between the cursor commit and the fact write is
+/// re-reported under the recorded delivery id — including for a
+/// binding whose sealed body is corrupt, which never reaches the
+/// reconcile pass's fenced gate.
+#[test]
+fn a_lost_fence_fact_is_re_reported() {
+    let rig = rig("fence-repair");
+    let seeded = seed_remote_review(&rig, "remote-review-fence-repair");
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    // The durable cursor is fenced (the fact write was lost), and the
+    // binding's sealed body no longer verifies.
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: Some("record_corrupt".into()),
+                    next_attempt_unix_ms: 0,
+                    updated_seq: 1,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    rusqlite::Connection::open(rig.root.join("store.db"))
+        .unwrap()
+        .execute_batch("UPDATE executor_bindings SET binding_body=X'7b7d';")
+        .unwrap();
+    let fence_facts_before: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert!(fence_facts_before.is_empty(), "the fact write was lost");
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let fence_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fence_facts,
+        vec![RemoteFenceClass::RecordCorrupt],
+        "the lost fence fact re-reported under its recorded delivery id"
+    );
+
+    // A second pass dedupes silently — at-most-once over the wire.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let fence_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::RemoteFence { class, .. } => Some(*class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fence_facts, vec![RemoteFenceClass::RecordCorrupt]);
+}
+
+/// The repair replays the receipt that committed the durable row —
+/// selected by the row's collection identity, never by position. A
+/// later receipted `collect` naming a different declared collection is
+/// not repair material: replaying it against this row is the
+/// contract's `conflicting_replay`, not a repair.
+#[test]
+fn a_repair_uses_the_collect_receipt_matching_the_durable_row() {
+    let rig = rig("repair-digest-match");
+    let seeded = seed_remote_review(&rig, "remote-review-repair-digest-match");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let committed_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "negative",
+        "findings_reported",
+        vec![json!({
+            "key": "find-1",
+            "summary": "unchecked error path",
+            "severity": "major",
+            "position": "src/lib.rs:41",
+        })],
+    );
+    let foreign_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "success",
+        "completed",
+        vec![],
+    );
+
+    // The row was committed by `col-a`'s collection; a later collect
+    // receipt (recorded before its collect_remote pass ran) names a
+    // different collection — positionally last, but not the row's.
+    let committed_entries = record_collect_op(
+        &rig,
+        &seeded,
+        "col-a",
+        &[("report.json", &committed_body, "worker")],
+        1,
+    );
+    let _foreign_entries = record_collect_op(
+        &rig,
+        &seeded,
+        "col-b",
+        &[("report.json", &foreign_body, "worker")],
+        2,
+    );
+    seed_collection_row(
+        &rig,
+        &seeded,
+        &invocation,
+        "col-a",
+        &committed_entries,
+        ExecutorCollectionState::Collected,
+    );
+
+    factory.feed(vec![acknowledged()]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    // The committed collection's own receipt repaired the emit — the
+    // negative verdict is what landed, and the foreign receipt's
+    // success report never did.
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Negative".to_string()],
+        "the repair replays the durable row's own collection"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+            .unwrap()
+            .iter()
+            .all(|o| !matches!(o.fact, ObservationFact::RemoteFence { .. })),
+        "a positional receipt mismatch is not a ConflictingReplay"
+    );
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .all(|c| c.operation_kind != OperationKind::Collect),
+        "the repair never re-collected over the wire"
+    );
+}
+
+/// An `Acknowledged` row whose `WorkerReport` emit was lost — the
+/// durable state a pre-repair pass left behind — still resolves the
+/// report slot: the recorded collect receipt emits the fact, and the
+/// already-terminal row never sees a second acknowledge on the wire.
+#[test]
+fn an_acknowledged_row_without_a_report_repairs_without_double_ack() {
+    let rig = rig("repair-acked");
+    let seeded = seed_remote_review(&rig, "remote-review-repair-acked");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report_body = review_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "success",
+        "completed",
+        vec![],
+    );
+
+    // The pre-repair durable state: collection acknowledged, report
+    // fact never emitted — the invocation still pending.
+    let entries = record_collect_op(
+        &rig,
+        &seeded,
+        "col-1",
+        &[("report.json", &report_body, "worker")],
+        1,
+    );
+    seed_collection_row(
+        &rig,
+        &seeded,
+        &invocation,
+        "col-1",
+        &entries,
+        ExecutorCollectionState::Acknowledged,
+    );
+    record_ack_op(
+        &rig,
+        &seeded,
+        "col-1",
+        &collection_digest(&entries).unwrap(),
+    );
+    let sent_before = factory.sent().len();
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Success".to_string()],
+        "the lost emit repaired for the already-acknowledged row"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_report_invocations())
+            .unwrap()
+            .iter()
+            .all(|i| i.request_id != seeded.request_id),
+        "the invocation left the pending set"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        sent_before,
+        "the repair sent nothing over the wire — the acknowledge is \
+         idempotent on a terminal row"
+    );
+    assert_eq!(
+        ops(&rig.store, &seeded.request_id)
+            .iter()
+            .filter(|o| o.operation_kind == OperationKind::Acknowledge)
+            .count(),
+        1,
+        "no second acknowledge op was minted"
+    );
 }

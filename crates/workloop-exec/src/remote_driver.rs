@@ -674,8 +674,24 @@ pub fn drive_remote(
             }
 
             // The collection drive: a bound-incarnation terminal proof
-            // plus an uncollected report is the eligibility pair.
-            if pending.contains(&binding.request_id) {
+            // plus an open collection question is the eligibility
+            // pair — either the report slot is still uncollected, or a
+            // durable `Collected` row still owes the endpoint its
+            // acknowledgement. The report fact landing is what removes
+            // a request from `pending`; it never discharges the ack a
+            // recorded-but-unacknowledged collection carries.
+            let ack_owed = match store.transact(|tx| tx.executor_collection(&binding.request_id)) {
+                Ok(collection) => {
+                    collection.is_some_and(|c| c.state == ExecutorCollectionState::Collected)
+                }
+                // Enter the drive on a read failure too: an
+                // integrity-corrupt row is fenced by the drive's
+                // collection arm; any other store error surfaces as a
+                // bounded per-binding fault. Skipping here would leave
+                // both silently unhandled.
+                Err(_) => true,
+            };
+            if pending.contains(&binding.request_id) || ack_owed {
                 match drive_collection(
                     store,
                     config,
@@ -763,8 +779,51 @@ fn drive_collection(
         }
         Err(e) => return Err(e.into()),
     };
+    // The invocation's report slot: a `Collected`/`Acknowledged` row
+    // that committed while its `WorkerReport` emit was lost — a crash
+    // or fault between the row commit and the fact write — still owes
+    // the fact, repaired below from the recorded collect receipt.
+    // Derived from the observations themselves, never the caller's
+    // pending set, so a repair pass and a fresh pass decide alike.
+    let report_pending = !store.transact(|tx| {
+        Ok::<_, StoreError>(
+            tx.observations_for_execution(&request.execution_id)?
+                .iter()
+                .any(|o| {
+                    matches!(
+                        &o.fact,
+                        ObservationFact::WorkerReport { invocation_id, .. }
+                            if invocation_id == &invocation.id
+                    )
+                }),
+        )
+    })?;
     match collection.as_ref().map(|c| c.state) {
         Some(ExecutorCollectionState::Acknowledged) => {
+            // Rows committed before the emit-repair existed can be
+            // `Acknowledged` with the report emit lost — the recorded
+            // collect receipt repairs it verbatim (the acknowledge is
+            // idempotent on an already-terminal row).
+            if report_pending
+                && let Some(collect_receipt) =
+                    collect_receipt_for(&ops, collection.as_ref().expect("matched Some"))
+            {
+                return collect_items(
+                    store,
+                    config,
+                    transport,
+                    env,
+                    fields,
+                    &collect_receipt,
+                    &request,
+                    &invocation,
+                    &terminal,
+                    &policy,
+                    max_faults,
+                    now_unix_seconds,
+                    &mut local_report,
+                );
+            }
             return Ok(true);
         }
         Some(ExecutorCollectionState::Invalid) => {
@@ -786,21 +845,51 @@ fn drive_collection(
             return Ok(true);
         }
         Some(ExecutorCollectionState::Collected) => {
-            drive_acknowledge(
-                store,
-                config,
-                transport,
-                fields,
-                &ops,
-                &collection.unwrap(),
-                &request,
-                &policy,
-                max_faults,
-                now_unix_seconds,
-                &mut local_report,
-                request_id,
-            )?;
-            return Ok(true);
+            if report_pending {
+                // The row committed but its report fact never landed.
+                // The recorded collect receipt that committed this row
+                // replays the materialize → classify → emit →
+                // acknowledge tail verbatim — never a second collect
+                // over the wire.
+                if let Some(collect_receipt) =
+                    collect_receipt_for(&ops, collection.as_ref().expect("matched Some"))
+                {
+                    return collect_items(
+                        store,
+                        config,
+                        transport,
+                        env,
+                        fields,
+                        &collect_receipt,
+                        &request,
+                        &invocation,
+                        &terminal,
+                        &policy,
+                        max_faults,
+                        now_unix_seconds,
+                        &mut local_report,
+                    );
+                }
+                // No receipted collect to repair from — fall through
+                // to the minted collect; the endpoint replays its
+                // recorded bodies (`attach_bodies`).
+            } else {
+                drive_acknowledge(
+                    store,
+                    config,
+                    transport,
+                    fields,
+                    &ops,
+                    collection.as_ref().expect("matched Some"),
+                    &request,
+                    &policy,
+                    max_faults,
+                    now_unix_seconds,
+                    &mut local_report,
+                    request_id,
+                )?;
+                return Ok(true);
+            }
         }
         _ => {}
     }
@@ -946,6 +1035,31 @@ fn drive_collection(
             Ok(false)
         }
     }
+}
+
+/// The recorded `collect` receipt that committed this durable row —
+/// selected by the row's own collection identity, never by position.
+/// A receipted `collect` answering a different declared digest is a
+/// different collection's evidence: replaying it against this row is
+/// the contract's `conflicting_replay`, not a repair source.
+fn collect_receipt_for(
+    ops: &[ExecutorOperation],
+    collection: &ExecutorCollection,
+) -> Option<ExecutorReceiptV1> {
+    ops.iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .filter_map(|o| o.receipt_body.as_ref())
+        .filter_map(|body| ExecutorReceiptV1::parse(body).ok())
+        .find(|receipt| {
+            receipt.result.get("status").and_then(|s| s.as_str()) == Some("collected")
+                && receipt.result.get("collection_id").and_then(|c| c.as_str())
+                    == Some(collection.collection_id.as_str())
+                && receipt
+                    .result
+                    .get("collection_digest")
+                    .and_then(|c| c.as_str())
+                    == Some(collection.collection_digest.as_str())
+        })
 }
 
 /// The `collected` branch: materialize the receipt's inline items
@@ -1198,6 +1312,12 @@ fn drive_acknowledge(
     report: &mut ReconcileReport,
     request_id: &str,
 ) -> Result<bool, ExecError> {
+    // The acknowledge is idempotent on an already-terminal row: a
+    // repair pass that re-runs the emit tail for a lost WorkerReport
+    // never sends a second ack the endpoint would answer `conflict`.
+    if collection.state == ExecutorCollectionState::Acknowledged {
+        return Ok(true);
+    }
     let prior = store.transact(|tx| tx.executor_reconcile(request_id))?;
     let ordinal = count_kind(ops, OperationKind::Acknowledge);
     let mut payload = deadline_payload(fields, now_unix_seconds);
@@ -1250,13 +1370,21 @@ fn drive_acknowledge(
             })?;
             Ok(true)
         }
-        "acknowledgement_conflict" => {
+        // The deployed endpoint answers a mismatched acknowledgement
+        // `{"status":"conflict","reason":"acknowledgement_conflict"}`
+        // — a ledger disagreement, the `conflicting_replay` fence,
+        // never a retryable fault (the earlier vocabulary's bare
+        // `acknowledgement_conflict` status stays matched).
+        "conflict" | "acknowledgement_conflict" => {
             emit_fence(
                 store,
                 config,
                 request_id,
                 RemoteFenceClass::ConflictingReplay,
-                "endpoint refused the acknowledgement as conflicting",
+                &format!(
+                    "endpoint refused the acknowledgement as conflicting: {}",
+                    receipt_reason(Some(&receipt))
+                ),
                 now_unix_seconds,
                 report,
             )?;

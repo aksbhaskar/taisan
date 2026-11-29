@@ -1619,8 +1619,28 @@ pub(crate) fn emit_fence(
     let mut attempts = 0usize;
     loop {
         let prior = store.transact(|tx| tx.executor_reconcile(request_id))?;
-        if let Some((_stored_class, fenced)) = stored_fence(prior.as_ref()) {
+        if let Some((stored_class, fenced)) = stored_fence(prior.as_ref()) {
             // A racing write fenced first — the durable class wins.
+            // The fact is still at-least-once: a caller whose sealed
+            // record is corrupt never reaches `reconcile_one_inner`'s
+            // fenced gate — its `refence_fact` — so this arm repairs
+            // the crash window between cursor commit and fact write
+            // itself, under the same recorded delivery id.
+            let request = store.transact(|tx| tx.request(request_id))?;
+            if let Some(request) = request {
+                let invocation = store.transact(|tx| tx.invocation_for_request(request_id))?;
+                refence_fact(
+                    store,
+                    config,
+                    &request,
+                    invocation.map(|i| i.id),
+                    &stored_class,
+                    fenced,
+                    request_id,
+                    now_unix_seconds,
+                    report,
+                )?;
+            }
             report.fenced.push((request_id.to_string(), fenced));
             return Ok(());
         }
