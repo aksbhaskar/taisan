@@ -1979,9 +1979,9 @@ mod tests {
     /// #526 follow-up: the flush grace spends the call's own budget —
     /// a reader that never reaches EOF is abandoned at the deadline,
     /// not at the two-second cap, and a deadline already spent ends
-    /// the grace immediately. The platform-independent counterpart to
-    /// the transport-level `spawn_retry_spends_the_wait_budget_under_the_same_deadline`,
-    /// which exercises the same bound only where `ETXTBSY` reproduces.
+    /// the grace immediately. The shared anchor across the
+    /// spawn-and-wait composition is pinned below by
+    /// `spawn_retries_spend_the_wait_budget_under_the_same_deadline`.
     #[test]
     fn flush_readers_never_waits_past_the_call_deadline() {
         let stuck: JoinHandle<()> = std::thread::spawn(|| {
@@ -2111,6 +2111,63 @@ mod tests {
         assert!(
             reason.contains("exceeded the capture cap"),
             "the completeness gate rejects the truncated stream: {reason}"
+        );
+    }
+
+    /// INV-003: spawn retries spend the *same* call budget the wait
+    /// enforces — the deadline is anchored once, not re-anchored after
+    /// spawn success. The injected spawn consumes ~400ms of the call
+    /// before a child exists (two refused execves plus a slow
+    /// successful spawn — execve itself can take real time, and the
+    /// budget it spends is the call's, same as the retry delays); a
+    /// wait re-anchored at spawn success would return ~400ms past the
+    /// shared deadline. The deterministic counterpart to the
+    /// transport-level repro, which needed a held write fd released
+    /// mid-call — a scheduling race the injection seam removes.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_retries_spend_the_wait_budget_under_the_same_deadline() {
+        const DEADLINE_MS: u64 = 1000;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(DEADLINE_MS);
+        let mut attempts = 0u32;
+        let child = spawn_with_retry(
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+                } else {
+                    // A slow successful spawn — the budget execve
+                    // spends is the call's, same as the retry delays.
+                    std::thread::sleep(Duration::from_millis(350));
+                    Command::new("sh")
+                        .args(["-c", "sleep 30"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                }
+            },
+            deadline,
+        )
+        .expect("the retried spawn succeeds inside the deadline");
+        assert_eq!(attempts, 3, "two refused execves then the slow spawn");
+        let result = GhCliApi::new().wait_bounded(child, deadline, "test");
+        let elapsed = start.elapsed();
+        let Err(err) = result else {
+            panic!("the child is killed when the shared deadline lands")
+        };
+        assert!(
+            matches!(err, ApiError::Unknown { .. }),
+            "the child is killed when the shared deadline lands: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(DEADLINE_MS - 100),
+            "the wait ran to the shared deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(DEADLINE_MS + 200),
+            "a re-anchored wait would return ~400ms past the anchor: {elapsed:?}"
         );
     }
 }

@@ -1393,12 +1393,17 @@ fn hold_stub_busy(path: &Path) -> Option<fs::File> {
     }
 }
 
-/// `run_as`: the `gh api` spawn retries a transient ETXTBSY. Success
-/// is impossible while the fd is held, so an elapsed time past the
-/// hold window proves the call retried rather than succeeding first
-/// try.
+/// `run_as`: the `gh api` spawn retries a transient ETXTBSY through
+/// the real spawn path. While the fd is held every execve fails, so
+/// the call spends the full retry budget — ~250ms of granted delays —
+/// before surfacing the last refusal; `drop(hold)` is a synchronous
+/// close, after which the same call reaches the stub. No releaser
+/// thread schedules the release — the refusal's elapsed floor and the
+/// post-release success are both scheduling-independent, which
+/// removes the descheduled-release race the timed-window version
+/// carried.
 #[test]
-fn run_as_retries_etxtbsy_until_the_program_file_is_closed() {
+fn run_as_retries_etxtbsy_then_succeeds_once_the_file_is_free() {
     let dir = tempdir("etxtbsy-run-as");
     let gh = stub_gh(
         &dir,
@@ -1412,33 +1417,42 @@ esac
     let Some(hold) = hold_stub_busy(&gh) else {
         return;
     };
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        drop(hold);
-    });
-    let start = std::time::Instant::now();
     let mut api = GhCliApi::with_gh(&gh);
-    let head = api.read_branch(&repository(), "b").unwrap();
-    let elapsed = start.elapsed();
-    releaser.join().unwrap();
-    assert_eq!(head, Some("aaa111".to_string()));
+    let start = std::time::Instant::now();
+    let err = api.read_branch(&repository(), "b").unwrap_err();
+    let refused_elapsed = start.elapsed();
     assert!(
-        elapsed >= std::time::Duration::from_millis(100),
-        "success was impossible while the fd was held ~150ms — the call must have retried: {elapsed:?}"
+        matches!(err, ApiError::Refused { .. }),
+        "a permanently busy program file is a spawn refusal: {err:?}"
     );
+    assert!(
+        refused_elapsed >= std::time::Duration::from_millis(200),
+        "the refusal arrived after the ~250ms retry budget, not on the first attempt: {refused_elapsed:?}"
+    );
+    assert!(
+        calls(&dir).is_empty(),
+        "a refused execve never reaches the stub: {}",
+        calls(&dir)
+    );
+    drop(hold);
+    let head = api.read_branch(&repository(), "b").unwrap();
+    assert_eq!(head, Some("aaa111".to_string()));
     assert_eq!(
         calls(&dir).lines().count(),
         1,
-        "a refused execve never reaches the stub: {}",
+        "the freed program file spawned normally: {}",
         calls(&dir)
     );
 }
 
 /// `run_plain`: the same held-write-fd repro on the direct-program
 /// spawn site — the object transport's `git merge-base --is-ancestor`
-/// is the first `git` spawn the guarded write makes.
+/// is the first `git` spawn the guarded write makes. While the fd is
+/// held the call spends the retry budget and refuses; the synchronous
+/// `drop` frees the inode, and the next call runs the whole guarded
+/// sequence — the same scheduling-independent shape as `run_as`.
 #[test]
-fn run_plain_retries_etxtbsy_until_the_program_file_is_closed() {
+fn run_plain_retries_etxtbsy_then_succeeds_once_the_file_is_free() {
     let dir = tempdir("etxtbsy-run-plain");
     let gh = stub_gh_for_push(&dir);
     let git = stub_git(&dir, "exit 0\n");
@@ -1447,28 +1461,36 @@ fn run_plain_retries_etxtbsy_until_the_program_file_is_closed() {
     let Some(hold) = hold_stub_busy(&git) else {
         return;
     };
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        drop(hold);
-    });
-    let start = std::time::Instant::now();
     let mut api = GhCliApi::with_gh(gh)
         .with_git(&git)
         .with_git_transport(&store);
+    let start = std::time::Instant::now();
+    let err = api
+        .write_ref(&repository(), "b", "new000", Some("expected111"))
+        .unwrap_err();
+    let refused_elapsed = start.elapsed();
+    assert!(
+        matches!(err, ApiError::Refused { .. }),
+        "a permanently busy program file is a spawn refusal: {err:?}"
+    );
+    assert!(
+        refused_elapsed >= std::time::Duration::from_millis(200),
+        "the refusal arrived after the ~250ms retry budget, not on the first attempt: {refused_elapsed:?}"
+    );
+    assert!(
+        git_calls(&dir).is_empty(),
+        "a refused execve never reaches the stub: {}",
+        git_calls(&dir)
+    );
+    drop(hold);
     let head = api
         .write_ref(&repository(), "b", "new000", Some("expected111"))
         .unwrap();
-    let elapsed = start.elapsed();
-    releaser.join().unwrap();
     assert_eq!(head, "new000");
-    assert!(
-        elapsed >= std::time::Duration::from_millis(100),
-        "success was impossible while the fd was held ~150ms — the call must have retried: {elapsed:?}"
-    );
     let argv = git_calls(&dir);
     assert!(
         argv.contains("merge-base --is-ancestor") && argv.contains(" push "),
-        "both git spawns landed once the retry cleared: {argv}"
+        "both git spawns landed once the file was free: {argv}"
     );
 }
 
@@ -1504,46 +1526,51 @@ esac
     );
 }
 
-/// INV-003: spawn retries spend the *same* call budget the wait
-/// enforces — the deadline is anchored once at call time, not
-/// re-anchored after spawn. The fd is released at HOLD_MS so spawn
-/// succeeds mid-call; the stub then sleeps 30s. If `wait_bounded`
-/// still added a fresh `effective` at spawn success, the call would
-/// return at HOLD_MS + TIMEOUT_MS; sharing one deadline returns it at
-/// TIMEOUT_MS. HOLD_MS stays inside the retry budget (10 × 25 ms)
-/// with ~100 ms of scheduling slack — the sibling tests' 150 ms — so
-/// the release does not race the final spawn attempt within that
-/// window.
+/// INV-003: the retry loop is gated by the *call's own* deadline
+/// through the real `run_as` composition — not by the retry count.
+/// With a 60 ms timeout the deadline gate (`now + 25 ms < deadline`)
+/// stops the loop after the second granted delay at ~50 ms, far
+/// inside the 250 ms count budget. The refusal arriving past the
+/// first delay proves the loop ran; arriving far under the budget
+/// proves the same anchor the wait enforces produced the gate —
+/// through the production `deadline` variable, not a test-side
+/// copy. No fd release is involved, so nothing in the outcome
+/// schedules against the budget.
 #[test]
-fn spawn_retry_spends_the_wait_budget_under_the_same_deadline() {
-    const HOLD_MS: u64 = 150;
-    const TIMEOUT_MS: u64 = 700;
-    let dir = tempdir("etxtbsy-shared-deadline");
-    let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
-    let Some(hold) = hold_stub_busy(&gh) else {
+fn spawn_retries_stop_at_the_call_deadline() {
+    const TIMEOUT_MS: u64 = 60;
+    let dir = tempdir("etxtbsy-deadline-gate");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo/git/ref/heads/b) echo '{"object":{"sha":"aaa111"}}' ;;
+esac
+"#,
+    );
+    let Some(_hold) = hold_stub_busy(&gh) else {
         return;
     };
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(HOLD_MS));
-        drop(hold);
-    });
-    let start = std::time::Instant::now();
     let mut api = GhCliApi::with_gh(&gh).with_timeout(std::time::Duration::from_millis(TIMEOUT_MS));
+    let start = std::time::Instant::now();
     let err = api.read_branch(&repository(), "b").unwrap_err();
     let elapsed = start.elapsed();
-    releaser.join().unwrap();
     assert!(
-        matches!(err, ApiError::Unknown { .. }),
-        "the child is killed when the shared deadline lands: {err:?}"
+        matches!(err, ApiError::Refused { .. }),
+        "a permanently busy program file is a spawn refusal: {err:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(HOLD_MS + TIMEOUT_MS),
-        "a re-anchored wait would extend the call past the hold window: {elapsed:?}"
+        elapsed >= std::time::Duration::from_millis(20),
+        "the refusal follows at least one granted retry delay: {elapsed:?}"
     );
-    assert_eq!(
-        calls(&dir).lines().count(),
-        1,
-        "the retry cleared once and the stub ran: {}",
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "the deadline gate cut the loop well inside the 250ms count budget: {elapsed:?}"
+    );
+    assert!(
+        calls(&dir).is_empty(),
+        "no attempt ever reached the stub: {}",
         calls(&dir)
     );
 }
