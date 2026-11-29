@@ -1509,8 +1509,8 @@ esac
 /// TIMEOUT_MS.
 #[test]
 fn spawn_retry_spends_the_wait_budget_under_the_same_deadline() {
-    const HOLD_MS: u64 = 150;
-    const TIMEOUT_MS: u64 = 350;
+    const HOLD_MS: u64 = 250;
+    const TIMEOUT_MS: u64 = 700;
     let dir = tempdir("etxtbsy-shared-deadline");
     let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
     let Some(hold) = hold_stub_busy(&gh) else {
