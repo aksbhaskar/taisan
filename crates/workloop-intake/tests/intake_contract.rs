@@ -108,6 +108,7 @@ fn config(issue_read: bool) -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

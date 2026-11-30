@@ -141,6 +141,7 @@ fn config(repository: &RepositoryRef) -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

@@ -1,0 +1,565 @@
+//! The review-arm ledger and its dedicated Core entry `arm_review()`
+//! (`docs/review-arming.md`, #310, decision D1).
+//!
+//! A routed `pull_request` event, a settle-time lane emit, or a coverage
+//! reconciler scan produces a `ReviewArmRequest`; `arm_review()` is the
+//! single entry every producer calls — dedup and ordering live here, and
+//! producers never touch the ledger directly. The arm record is a
+//! *request*, not a fact: the gate (#311) later transitions it through
+//! `pending → deferred → armed | superseded | dropped`, and the
+//! reconciler (#322) emits the same record shape.
+//!
+//! Contract-test injection: the documented local path is this same
+//! entry — `arm_review(store, config, &request, now)` — which is exactly
+//! what the GitHub receiver (`GitHubAdapter::deliver_pull_request_event`)
+//! calls after parsing an untrusted payload. Tests inject
+//! [`ReviewArmRequest`]s directly; no transport is required.
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::EventSequence;
+use crate::identity::{ChangeRequestRef, CommitRevision, HostActorRef, check_opaque};
+use crate::observation::DeliveryId;
+use crate::store::{Effect, Store, StoreError};
+use crate::work::WorkloopConfig;
+
+/// The producer identity behind an arm (`webhook` | `lane_emit` |
+/// `reconciler`). Never rewritten by later transitions, and propagated
+/// to the minted request so per-source latency stays measurable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmSource {
+    Webhook,
+    LaneEmit,
+    Reconciler,
+}
+
+impl ArmSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::LaneEmit => "lane_emit",
+            Self::Reconciler => "reconciler",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "webhook" => Some(Self::Webhook),
+            "lane_emit" => Some(Self::LaneEmit),
+            "reconciler" => Some(Self::Reconciler),
+            _ => None,
+        }
+    }
+}
+
+/// Arm lifecycle (`docs/review-arming.md` §3). `pending` and `deferred`
+/// are the *open* states — the store enforces at most one open arm per
+/// `(repository, change_request)`. `armed`, `superseded`, and `dropped`
+/// are terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewArmState {
+    Pending,
+    Deferred,
+    Armed,
+    Superseded,
+    Dropped,
+}
+
+impl ReviewArmState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Deferred => "deferred",
+            Self::Armed => "armed",
+            Self::Superseded => "superseded",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "deferred" => Some(Self::Deferred),
+            "armed" => Some(Self::Armed),
+            "superseded" => Some(Self::Superseded),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+
+    /// Whether the arm still occupies the change's single open slot.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Pending | Self::Deferred)
+    }
+}
+
+/// Why a deferred arm is held — the proof-pending distinction lives in
+/// the reason, not a flag (`docs/review-arming.md` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmHoldReason {
+    ProducerLive,
+    BindingUnresolvable,
+}
+
+impl ArmHoldReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ProducerLive => "producer_live",
+            Self::BindingUnresolvable => "binding_unresolvable",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "producer_live" => Some(Self::ProducerLive),
+            "binding_unresolvable" => Some(Self::BindingUnresolvable),
+            _ => None,
+        }
+    }
+}
+
+/// What the entry did with one accepted event. The gate's own decision
+/// vocabulary (`deferred`, `released`, `armed`, `dropped`, `skipped`)
+/// appends rows to the same event ledger (#311); this set is what
+/// `arm_review()` itself can decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmEventDecision {
+    /// A new open arm was recorded.
+    Recorded,
+    /// The event superseded the open arm's head in place — the arm
+    /// retargets the newest observed head, keeping its identity,
+    /// `source`, and any `hold_reason`.
+    Retargeted,
+    /// Per-head or per-delivery dedup: the head is already named by the
+    /// open arm or already covered by an armed arm's resolved head.
+    Duplicate,
+    /// The event predates the open arm's newest observed head —
+    /// evidence for its own revision, never a retarget.
+    Stale,
+    /// No new arm was opened: the change's arm ledger is past the
+    /// per-change bound (`max_arms_per_change`, D7).
+    Dropped,
+}
+
+impl ArmEventDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Retargeted => "retargeted",
+            Self::Duplicate => "duplicate",
+            Self::Stale => "stale",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "recorded" => Some(Self::Recorded),
+            "retargeted" => Some(Self::Retargeted),
+            "duplicate" => Some(Self::Duplicate),
+            "stale" => Some(Self::Stale),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+}
+
+/// The durable arm record (`docs/review-arming.md` §3). At most one
+/// *open* row exists per `(repository, change_request)`; later states
+/// accumulate as history the gate and reconciler read back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewArm {
+    /// Install-scoped opaque id.
+    pub arm_id: String,
+    /// The arm's identity: `(repository, change_request)`.
+    pub change: ChangeRequestRef,
+    /// The head the newest accepted event asserted — evidence, never
+    /// the dispatch target. The gate resolves the *live* head at arm
+    /// time; this value can be stale by construction.
+    pub event_head: CommitRevision,
+    /// The verified live head resolved at arm time (`None` until the
+    /// gate sets it — `arm_review()` never writes this field).
+    pub resolved_head: Option<CommitRevision>,
+    /// The producer identity; never rewritten by later transitions.
+    pub source: ArmSource,
+    /// Event author/sender — provenance only, never a filter input.
+    pub author: Option<HostActorRef>,
+    /// Transport identity (e.g. webhook delivery GUID) of the event
+    /// that opened this arm — at-least-once dedup provenance; `None`
+    /// for internal producers.
+    pub delivery: Option<DeliveryId>,
+    pub state: ReviewArmState,
+    /// `producer_live` | `binding_unresolvable` while `state` is
+    /// `deferred`; the proof-pending distinction is in the reason.
+    pub hold_reason: Option<ArmHoldReason>,
+    /// Terminal detail for `dropped` (e.g. `bound`, `revisit_expired`).
+    pub state_reason: Option<String>,
+    /// Bounded-revisit bookkeeping the gate drives
+    /// (`review_arm_revisit_seconds`): recheck count and next-due.
+    pub revisit_count: u32,
+    pub revisit_due_unix_seconds: Option<i64>,
+    /// The event time the newest accepted event asserted, clamped to
+    /// its ingest time — the freshness ordering basis: a delayed event
+    /// for an older head can never move this backward.
+    pub emitted_at: i64,
+    /// Ingest clock of the newest accepted event — the dispatch-side
+    /// quiet window basis (D6): the gate dispatches only after
+    /// `review_arm.debounce_seconds` without a newer event.
+    pub last_event_unix_seconds: i64,
+    /// Sequence of the newest accepted event — per-change ordering and
+    /// latency evidence (`emitted_at`/`recorded_seq` → `armed_seq`).
+    pub recorded_seq: EventSequence,
+    /// Sequence of the arming decision; `None` until the gate arms.
+    pub armed_seq: Option<EventSequence>,
+}
+
+/// One accepted arm event — the per-event durable evidence D6 requires
+/// ("every event writes an arm record") and the delivery-dedup store.
+/// Rows are append-only; `decision` is shared vocabulary with the
+/// gate's own decision records (#311).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewArmEvent {
+    /// Global ordering position (also the row key): decisions evaluate
+    /// in commit order (`docs/review-arming.md` §2.6).
+    pub recorded_seq: EventSequence,
+    /// The arm this event touched; `None` when no arm exists (a
+    /// `dropped` decision past the per-change bound).
+    pub arm_id: Option<String>,
+    pub change: ChangeRequestRef,
+    /// The head this event asserted — evidence for its own revision.
+    pub event_head: CommitRevision,
+    pub source: ArmSource,
+    /// The `pull_request` action (`opened`/`synchronize`/…) for webhook
+    /// events; `None` for internal producers.
+    pub action: Option<String>,
+    pub author: Option<HostActorRef>,
+    /// Event time as the producer stamped it — unclamped evidence (the
+    /// ingest-time clamp lives on the arm's freshness fields). Keeping
+    /// the raw stamp here also makes delivery replay dedup exact: a
+    /// clamped stamp would compare differently on each arrival.
+    pub emitted_at: i64,
+    pub decision: ArmEventDecision,
+    /// Machine detail for negative decisions (`bound`, `stale`,
+    /// conflicting `delivery`, …).
+    pub reason: Option<String>,
+    /// Transport identity — the dedup key; `None` for internal
+    /// producers, which never deduplicate.
+    pub delivery: Option<DeliveryId>,
+}
+
+/// Named arming configuration (`docs/review-arming.md` D6/D7 and §2.3).
+/// Resolved from the installation's `review_arm` section; absent means
+/// the defaults below.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewArmConfig {
+    /// Dispatch-side quiet window (D6): an open arm becomes
+    /// dispatchable only once this many seconds have passed without a
+    /// newer event. Evaluated by the gate against
+    /// `last_event_unix_seconds`.
+    #[serde(default = "default_debounce_seconds")]
+    pub debounce_seconds: u64,
+    /// Bounded recheck cadence for deferred arms (`§2.3`): a
+    /// proof-pending deferral is re-evaluated at least this often —
+    /// covers producer crashes and the publish→bind race. Consumed by
+    /// the gate (#311); declared here so both issues share the knob.
+    #[serde(default = "default_revisit_seconds")]
+    pub revisit_seconds: u64,
+    /// Per-change arm bound (D7): the Work-wide arm ledger caps total
+    /// arm instances per `(repository, change_request)`; a change past
+    /// the bound records `dropped{bound}` instead of arming again.
+    #[serde(default = "default_max_arms_per_change")]
+    pub max_arms_per_change: u32,
+}
+
+fn default_debounce_seconds() -> u64 {
+    30
+}
+fn default_revisit_seconds() -> u64 {
+    300
+}
+fn default_max_arms_per_change() -> u32 {
+    5
+}
+
+impl Default for ReviewArmConfig {
+    fn default() -> Self {
+        Self {
+            debounce_seconds: default_debounce_seconds(),
+            revisit_seconds: default_revisit_seconds(),
+            max_arms_per_change: default_max_arms_per_change(),
+        }
+    }
+}
+
+/// One validated arm request — the `arm_review()` input every producer
+/// builds. Fields are already typed: adapters construct the identities
+/// through their validating constructors, so unparseable wire data
+/// never reaches this boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewArmRequest {
+    /// `(repository, change_request)` the arm addresses.
+    pub change: ChangeRequestRef,
+    /// The head the producer's observation asserted — evidence only.
+    /// `CommitRevision::new` already bounds it; `arm_review` refuses a
+    /// head naming a different repository than `change`.
+    pub event_head: CommitRevision,
+    pub source: ArmSource,
+    /// Event author/sender — recorded as provenance, never consulted.
+    pub author: Option<HostActorRef>,
+    /// Transport delivery identity for at-least-once dedup; `None` for
+    /// internal producers (`lane_emit`, `reconciler`), which never
+    /// deduplicate on delivery.
+    pub delivery: Option<DeliveryId>,
+    /// The `pull_request` action for webhook events (`opened`,
+    /// `synchronize`, `reopened`, `ready_for_review`); `None` otherwise.
+    pub action: Option<String>,
+    /// Event time as the producer reported it — clamped to ingest time
+    /// inside the entry, so a future stamp cannot poison ordering.
+    pub emitted_at: i64,
+}
+
+/// What `arm_review()` decided for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArmReceipt {
+    /// A new open arm was recorded.
+    Recorded { arm_id: String },
+    /// The event superseded the open arm's head in place.
+    Retargeted { arm_id: String },
+    /// Per-head or per-delivery dedup: no new arm.
+    Duplicate,
+    /// The event predates the open arm's newest observed head.
+    Stale { arm_id: String },
+    /// The change is past `max_arms_per_change` — the event records a
+    /// `dropped{bound}` decision and no arm opens.
+    BoundExceeded,
+    /// The request failed boundary validation — nothing was written.
+    Rejected(String),
+}
+
+/// The dedicated Core entry every arming producer calls (D1): dedup
+/// and ordering live here — delivery identity dedupes the transport,
+/// `(change, head)` dedupes semantics, `recorded_seq` orders. The
+/// producer-liveness gate evaluates downstream (#311); this entry only
+/// records the request durably. It performs no host reads: ingest
+/// never blocks on route completeness, and coverage a missed event
+/// would have produced degrades to the reconciler (#322).
+pub fn arm_review(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    request: &ReviewArmRequest,
+    now_unix_seconds: i64,
+) -> Result<ArmReceipt, StoreError> {
+    // Boundary validation: the request carries typed identities, but
+    // the bare strings it embeds (delivery identity, action) are
+    // transport data re-checked here so a trusted-constructor caller
+    // cannot slip unvalidated bytes into durable records.
+    if let Some(delivery) = &request.delivery
+        && let Err(e) = check_opaque("delivery source", &delivery.source)
+            .and_then(|()| check_opaque("delivery event_id", &delivery.event_id))
+    {
+        return Ok(ArmReceipt::Rejected(e));
+    }
+    if let Some(action) = &request.action
+        && let Err(e) = check_opaque("action", action)
+    {
+        return Ok(ArmReceipt::Rejected(e));
+    }
+    if request.event_head.repository != request.change.repository {
+        return Ok(ArmReceipt::Rejected(
+            "event head names a different repository than the change".into(),
+        ));
+    }
+    // Evidence ranks by the time the producer stamped on the event,
+    // clamped to the ingest time — a delayed or future-stamped event
+    // can neither post-date its own arrival nor poison freshness
+    // ordering (the same clamp deliver_webhook applies).
+    let emitted_at = request.emitted_at.min(now_unix_seconds);
+
+    store.transact(|tx| {
+        // At-least-once transport dedup: identical content under a
+        // recorded delivery is a replay; different content is a
+        // producer conflict — refused, never folded in.
+        if let Some(delivery) = &request.delivery
+            && let Some(existing) = tx.review_arm_event_for_delivery(delivery)?
+        {
+            return Ok(if same_request_content(&existing, request) {
+                ArmReceipt::Duplicate
+            } else {
+                ArmReceipt::Rejected("delivery identity reused with different content".into())
+            });
+        }
+
+        let arms = tx.review_arms_for_change(&request.change)?;
+        let open = arms.iter().find(|a| a.state.is_open());
+
+        if let Some(open) = open {
+            if emitted_at < open.emitted_at {
+                // A delayed event for an older head: evidence for its
+                // own revision; it cannot resurrect a superseded head.
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertReviewArmEvent {
+                    event: event_row(
+                        seq,
+                        Some(&open.arm_id),
+                        request,
+                        request.emitted_at,
+                        ArmEventDecision::Stale,
+                        Some("predates the arm's newest observed head"),
+                    ),
+                })?;
+                return Ok(ArmReceipt::Stale {
+                    arm_id: open.arm_id.clone(),
+                });
+            }
+            let seq = tx.alloc_seq()?;
+            let mut arm = open.clone();
+            arm.recorded_seq = seq;
+            arm.emitted_at = emitted_at;
+            arm.last_event_unix_seconds = now_unix_seconds;
+            let (receipt, decision) = if arm.event_head == request.event_head {
+                // Same head, distinct delivery: the quiet window tracks
+                // the newest event — the arm refreshes seq/time but
+                // keeps its head.
+                (ArmReceipt::Duplicate, ArmEventDecision::Duplicate)
+            } else {
+                // Supersede-not-queue: the open arm retargets the newest
+                // observed head in place; a deferred arm keeps its
+                // hold_reason automatically.
+                arm.event_head = request.event_head.clone();
+                (
+                    ArmReceipt::Retargeted {
+                        arm_id: arm.arm_id.clone(),
+                    },
+                    ArmEventDecision::Retargeted,
+                )
+            };
+            let expected_seq = open.recorded_seq;
+            let arm_id = arm.arm_id.clone();
+            tx.apply(&Effect::UpdateReviewArm { arm, expected_seq })?;
+            tx.apply(&Effect::InsertReviewArmEvent {
+                event: event_row(
+                    seq,
+                    Some(&arm_id),
+                    request,
+                    request.emitted_at,
+                    decision,
+                    None,
+                ),
+            })?;
+            return Ok(receipt);
+        }
+
+        // No open arm: per-head coverage dedup — a head an armed arm
+        // already resolved is covered and records `duplicate` (the
+        // reconciler's sealed-round leg of coverage is computed by
+        // #322's scan, which sees this same ledger).
+        if let Some(covering) = arms.iter().find(|a| {
+            a.state == ReviewArmState::Armed
+                && a.resolved_head.as_ref() == Some(&request.event_head)
+        }) {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewArmEvent {
+                event: event_row(
+                    seq,
+                    Some(&covering.arm_id),
+                    request,
+                    request.emitted_at,
+                    ArmEventDecision::Duplicate,
+                    Some("head already covered by an armed arm"),
+                ),
+            })?;
+            return Ok(ArmReceipt::Duplicate);
+        }
+
+        // Per-change arm bound (D7): the Work-wide arm ledger caps
+        // total arm instances; a change past the bound records a
+        // `dropped{bound}` decision rather than arming forever. The
+        // gate surfaces the Attention record (#311).
+        if arms.len() as u64 >= config.review_arm.max_arms_per_change as u64 {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewArmEvent {
+                event: event_row(
+                    seq,
+                    None,
+                    request,
+                    request.emitted_at,
+                    ArmEventDecision::Dropped,
+                    Some("bound"),
+                ),
+            })?;
+            return Ok(ArmReceipt::BoundExceeded);
+        }
+
+        let seq = tx.alloc_seq()?;
+        let arm_id = tx.alloc_id("arm")?;
+        let arm = ReviewArm {
+            arm_id: arm_id.clone(),
+            change: request.change.clone(),
+            event_head: request.event_head.clone(),
+            resolved_head: None,
+            source: request.source,
+            author: request.author.clone(),
+            delivery: request.delivery.clone(),
+            state: ReviewArmState::Pending,
+            hold_reason: None,
+            state_reason: None,
+            revisit_count: 0,
+            revisit_due_unix_seconds: None,
+            emitted_at,
+            last_event_unix_seconds: now_unix_seconds,
+            recorded_seq: seq,
+            armed_seq: None,
+        };
+        tx.apply(&Effect::InsertReviewArm { arm })?;
+        tx.apply(&Effect::InsertReviewArmEvent {
+            event: event_row(
+                seq,
+                Some(&arm_id),
+                request,
+                request.emitted_at,
+                ArmEventDecision::Recorded,
+                None,
+            ),
+        })?;
+        Ok(ArmReceipt::Recorded { arm_id })
+    })
+}
+
+/// Whether a delivery replay carries byte-identical arm content — the
+/// replay/conflict distinction `handle_observation` applies to
+/// observations, over the arm event's recorded fields.
+fn same_request_content(existing: &ReviewArmEvent, request: &ReviewArmRequest) -> bool {
+    existing.change == request.change
+        && existing.event_head == request.event_head
+        && existing.source == request.source
+        && existing.action == request.action
+        && existing.author == request.author
+        && existing.emitted_at == request.emitted_at
+}
+
+fn event_row(
+    seq: EventSequence,
+    arm_id: Option<&String>,
+    request: &ReviewArmRequest,
+    emitted_at: i64,
+    decision: ArmEventDecision,
+    reason: Option<&str>,
+) -> ReviewArmEvent {
+    ReviewArmEvent {
+        recorded_seq: seq,
+        arm_id: arm_id.cloned(),
+        change: request.change.clone(),
+        event_head: request.event_head.clone(),
+        source: request.source,
+        action: request.action.clone(),
+        author: request.author.clone(),
+        emitted_at,
+        decision,
+        reason: reason.map(str::to_string),
+        delivery: request.delivery.clone(),
+    }
+}

@@ -1,6 +1,6 @@
--- workloop v20 store: current-state tables enforcing structural
+-- workloop v21 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 20` marks the format; a stamped older file with
+-- `PRAGMA user_version = 21` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -22,7 +22,9 @@
 -- artifact_handoffs.verification_placement column pinning the separate
 -- verification placement and bound executor at handoff creation (#506);
 -- v20 added the executor_reconcile durable reconciliation cursor (#378,
--- docs/executor-transport-contract.md §14).
+-- docs/executor-transport-contract.md §14); v21 added the review-arm
+-- ledger — review_arms plus the review_arm_events per-event decision
+-- and delivery-dedup log (#310, docs/review-arming.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -650,3 +652,77 @@ CREATE TABLE IF NOT EXISTS intake_settings (
     pending_queue_limit INTEGER NOT NULL CHECK (pending_queue_limit > 0),
     recorded_seq INTEGER NOT NULL
 );
+
+-- The review-arm ledger (`docs/review-arming.md` §3, #310): at most one
+-- open (`pending`/`deferred`) arm per (host, repository, change_request);
+-- `armed`/`superseded`/`dropped` rows accumulate as per-change history —
+-- the Work-wide arm ledger bounding total review spend (D7). `event_head`
+-- is evidence only; `resolved_head` is set only when the gate arms from a
+-- verified live read. `emitted_at` is the producer-stamped event time
+-- clamped to ingest time (freshness ordering); `last_event_unix_seconds`
+-- is the ingest clock of the newest accepted event — the D6 dispatch-side
+-- quiet window the gate evaluates against `review_arm.debounce_seconds`.
+CREATE TABLE IF NOT EXISTS review_arms (
+    arm_id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    display_number INTEGER,
+    event_head TEXT NOT NULL,
+    resolved_head TEXT,
+    source TEXT NOT NULL CHECK (source IN ('webhook', 'lane_emit', 'reconciler')),
+    author TEXT,
+    delivery TEXT,
+    state TEXT NOT NULL CHECK (state IN
+        ('pending', 'deferred', 'armed', 'superseded', 'dropped')),
+    hold_reason TEXT CHECK (hold_reason IN
+        ('producer_live', 'binding_unresolvable')),
+    state_reason TEXT,
+    revisit_count INTEGER NOT NULL DEFAULT 0 CHECK (revisit_count >= 0),
+    revisit_due_unix_seconds INTEGER,
+    emitted_at INTEGER NOT NULL,
+    last_event_unix_seconds INTEGER NOT NULL,
+    recorded_seq INTEGER NOT NULL,
+    armed_seq INTEGER,
+    CHECK (state <> 'deferred' OR hold_reason IS NOT NULL),
+    CHECK (state <> 'armed' OR
+        (resolved_head IS NOT NULL AND armed_seq IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_review_arm
+    ON review_arms (host, repository, change_request)
+    WHERE state IN ('pending', 'deferred');
+CREATE INDEX IF NOT EXISTS review_arms_change
+    ON review_arms (host, repository, change_request);
+
+-- Per-event arm evidence (D6: "every event writes an arm record") and
+-- the at-least-once dedup store — the same shape observations use.
+-- `decision` is shared vocabulary with the gate's own records (#311):
+-- the entry writes 'recorded'/'retargeted'/'duplicate'/'stale'/
+-- 'dropped'; 'reason' carries machine detail ('bound', …). The event
+-- keeps `arm_id` of the arm it touched; NULL when no arm exists.
+-- `emitted_at` here is the producer's raw stamp — evidence; the
+-- ingest-time clamp lives on the arm row's freshness fields.
+CREATE TABLE IF NOT EXISTS review_arm_events (
+    recorded_seq INTEGER PRIMARY KEY,
+    arm_id TEXT REFERENCES review_arms(arm_id),
+    host TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    event_head TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('webhook', 'lane_emit', 'reconciler')),
+    action TEXT,
+    author TEXT,
+    emitted_at INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT,
+    delivery_scope TEXT,
+    delivery_host TEXT,
+    delivery_source TEXT,
+    delivery_event_id TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS review_arm_events_dedupe
+    ON review_arm_events (delivery_scope, delivery_host, delivery_source,
+                          delivery_event_id)
+    WHERE delivery_event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS review_arm_events_change
+    ON review_arm_events (host, repository, change_request);

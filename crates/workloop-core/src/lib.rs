@@ -10,6 +10,7 @@ pub mod placement;
 pub mod ports;
 pub mod projection;
 pub mod review;
+pub mod review_arm;
 pub mod stage;
 pub mod store;
 pub mod work;

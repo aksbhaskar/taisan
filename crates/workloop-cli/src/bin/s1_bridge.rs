@@ -2008,6 +2008,7 @@ mod tests {
                 },
                 budget: ExecutionBudget::default(),
                 policy: WorkPolicy::default(),
+                review_arm: Default::default(),
             },
             workspace_root: PathBuf::from("/tmp"),
             remote: "https://example.invalid/repo.git".into(),

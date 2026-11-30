@@ -77,6 +77,11 @@ pub struct WorkloopConfig {
     /// consume it, never submit, status, or any other store-backed
     /// command.
     pub placement: Result<crate::placement::PlacementPolicy, String>,
+    /// Review-arming knobs (`docs/review-arming.md`, #310): the D6
+    /// debounce quiet window, the deferred-arm revisit cadence, and
+    /// the D7 per-change arm bound. Resolved from the installation's
+    /// `review_arm` section; absent means the approved defaults.
+    pub review_arm: crate::review_arm::ReviewArmConfig,
 }
 
 /// The capability set every publishable Work needs, plus `issue_read`

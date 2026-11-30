@@ -331,6 +331,29 @@ pub enum Effect {
         settings: IntakeSettingsRecord,
         expected_revision: Option<String>,
     },
+    /// Records a new review arm (`docs/review-arming.md` §3, #310).
+    /// At most one open (`pending`/`deferred`) arm may exist per
+    /// `(host, repository, change_request)` — a second open arm is a
+    /// `ConstraintConflict`.
+    InsertReviewArm {
+        arm: crate::review_arm::ReviewArm,
+    },
+    /// Full-row write guarded by `expected_seq` — the `recorded_seq`
+    /// the writer read. A decision made against a stale view is a
+    /// `ConstraintConflict`, never a lost update; supersession
+    /// retargets and the gate's defer/arm/drop transitions share the
+    /// same guard.
+    UpdateReviewArm {
+        arm: crate::review_arm::ReviewArm,
+        expected_seq: EventSequence,
+    },
+    /// Appends one arm-event decision record — the per-event durable
+    /// evidence (D6) and the transport dedup store. The
+    /// delivery-identity dedupe index makes a redelivery a
+    /// `ConstraintConflict` the entry classifies as replay.
+    InsertReviewArmEvent {
+        event: crate::review_arm::ReviewArmEvent,
+    },
 }
 
 /// The active installation intake-settings record: the content
@@ -1078,6 +1101,46 @@ pub trait ReadView {
     /// which Commands were ever accepted (e.g. whether a released wait
     /// ever saw its resume/retry).
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
+
+    /// The open (`pending`/`deferred`) arm for one change, if any — at
+    /// most one exists per `(host, repository, change_request)`.
+    fn open_review_arm(
+        &self,
+        _change: &ChangeRequestRef,
+    ) -> Result<Option<crate::review_arm::ReviewArm>, StoreError> {
+        Ok(None)
+    }
+    /// Every arm recorded for one change, oldest first — the per-change
+    /// arm ledger (D7) and the coverage evidence the gate and
+    /// reconciler read.
+    fn review_arms_for_change(
+        &self,
+        _change: &ChangeRequestRef,
+    ) -> Result<Vec<crate::review_arm::ReviewArm>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// All currently open arms — the gate's deferral-release and
+    /// bounded-revisit sweep set.
+    fn open_review_arms(&self) -> Result<Vec<crate::review_arm::ReviewArm>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The arm event recorded for a transport delivery identity, if
+    /// any — the replay/conflict check backing at-least-once dedup.
+    /// Stores that cannot look one up return none.
+    fn review_arm_event_for_delivery(
+        &self,
+        _delivery: &crate::observation::DeliveryId,
+    ) -> Result<Option<crate::review_arm::ReviewArmEvent>, StoreError> {
+        Ok(None)
+    }
+    /// The arm-event history for one change, oldest first — the
+    /// decision log behind `docs/review-arming.md` §8's audit trail.
+    fn review_arm_events_for_change(
+        &self,
+        _change: &ChangeRequestRef,
+    ) -> Result<Vec<crate::review_arm::ReviewArmEvent>, StoreError> {
+        Ok(Vec::new())
+    }
 
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
 }
