@@ -1122,4 +1122,197 @@ fn missing_db_fails_closed_without_creating_a_store() {
     );
     assert!(!db.exists());
     assert!(!out.exists());
+
+    // A touched zero-byte file passes `is_file()` but is bootstrap-
+    // eligible: `open` reads user_version 0 on a table-less file and
+    // mints the schema plus a fresh store_id/history_epoch into it.
+    // The gate refuses it the same way as a missing path (#546).
+    std::fs::File::create(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert_eq!(
+        std::fs::metadata(&db).unwrap().len(),
+        0,
+        "a bootstrap would leave schema bytes behind"
+    );
+
+    // File size is not the bootstrap boundary: a valid SQLite file
+    // whose tables were all dropped is non-empty yet still unversioned
+    // and table-less, so `open` would mint the schema into it. The
+    // gate refuses by the version stamp, not the byte length (#546).
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); DROP TABLE t;")
+            .unwrap();
+    }
+    let bytes_before = std::fs::read(&db).unwrap();
+    assert!(!bytes_before.is_empty());
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes_before,
+        "a bootstrap would mutate the unversioned database"
+    );
+
+    // A file that is not a database at all is refused the same way:
+    // the stamp probe cannot read a version, so the file never
+    // reaches `open` (#546).
+    std::fs::write(&db, b"this is not a sqlite database").unwrap();
+    let bytes_before = std::fs::read(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
+
+    // A file stamped NEWER than this build exists — it must not be
+    // misreported as absent. The gate routes it to `open`, whose
+    // format gate refuses with the unsupported-format store error
+    // before any mutating pragma (#546).
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", 999_i64).unwrap();
+    }
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("newer than supported"),
+        "a newer stamp is unsupported, not absent: {}",
+        env["reason"]["message"]
+    );
+
+    // A stamp inside the supported range is not proof of identity:
+    // a foreign file claiming v1 without the v1 schema passes the
+    // probe but is refused by `open`'s per-version schema gate
+    // before any mutating pragma — never migrated or WAL-flipped.
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE foreign_t(x);").unwrap();
+        conn.pragma_update(None, "user_version", 1_i64).unwrap();
+    }
+    let bytes_before = std::fs::read(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("recognized schema"),
+        "a foreign stamped file is refused as unsupported, not absent: {}",
+        env["reason"]["message"]
+    );
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes_before,
+        "the format gate refuses before WAL or migration touches the file"
+    );
+
+    // A negative stamp is existing-but-unsupported too: `open`'s
+    // format gate refuses it as `store` (exit 4). Its detail text
+    // inherits the store-side "newer than supported" wording — a
+    // pre-existing inaccuracy in `open`, not this surface's
+    // diagnostic, so only the typed class is pinned here.
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", -5_i64).unwrap();
+    }
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+}
+
+/// A populated store held open by a live WAL connection is still a
+/// store: the probe's read-only open reads the stamp from the WAL
+/// snapshot, so evidence queries are not misreported as absent. A
+/// writer holding the write lock does not fool the probe either —
+/// the file reaches `open` and fails with the honest `store` class
+/// (database is locked), never a false store_unavailable (#546).
+#[test]
+fn live_wal_store_is_not_refused_as_absent() {
+    let root = root("live-wal");
+    let db = root.join("workloop.db");
+    populate(&db);
+    let held = rusqlite::Connection::open(&db).unwrap();
+    held.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert!(
+        output.status.success(),
+        "a live WAL store answers the read-only query: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let env = export_envelope(&output);
+    assert_eq!(env.status, QueryStatus::Accepted);
+
+    held.execute_batch("BEGIN IMMEDIATE; CREATE TABLE held_writer(x);")
+        .unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    held.execute_batch("ROLLBACK").unwrap();
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        env["reason"]["code"], "store",
+        "a store under a blocking writer fails honest, not absent: {env}"
+    );
+}
+
+/// A `--db` naming a FIFO (or any non-regular file) must be refused
+/// without ever being opened — `open(O_RDONLY)` on a FIFO blocks
+/// until a writer appears, so the gate checks `is_file` before the
+/// stamp probe (#546).
+#[cfg(unix)]
+#[test]
+fn fifo_db_fails_closed_without_blocking() {
+    let root = root("fifo-db");
+    let db = root.join("workloop.db");
+    let config = root.join("config.json");
+    let c_path = std::ffi::CString::new(db.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let mut child = Command::new(bin())
+        .args([
+            "--db",
+            &*db.to_string_lossy(),
+            "--config",
+            &*config.to_string_lossy(),
+            "evidence",
+            "export",
+            "--limit",
+            "100",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("taisan spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(
+                status.code(),
+                Some(4),
+                "a FIFO --db is refused with the store class"
+            );
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the evidence query must not block opening a FIFO --db"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

@@ -570,13 +570,17 @@ fn run(cli: Cli) -> i32 {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    // Read-only evidence queries must never mint a store: `open` at a
-    // missing `--db` would bootstrap a fresh `store_id`/`history_epoch`
-    // and return a successful empty export from a nonexistent
-    // installation, so a missing path fails closed with the store
-    // class before `open` runs.
+    // Read-only evidence queries must never mint a store: `open`
+    // bootstraps a fresh `store_id`/`history_epoch` into any file
+    // whose stamp reads unversioned — a missing path, an empty file,
+    // or a valid SQLite database whose tables were all dropped — and
+    // would return a successful empty export from a nonexistent
+    // installation. The regular-file check runs first so a FIFO or
+    // device node is refused without ever being opened; only a file
+    // already stamped as a store may reach `open`, which classifies
+    // a foreign or newer stamp before any mutating pragma.
     if let Commands::Evidence { command } = &cli.command
-        && !db_abs.is_file()
+        && (!db_abs.is_file() || SqliteStore::stamped_store_version(&db_abs).is_none())
     {
         let kind = match command {
             EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,

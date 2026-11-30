@@ -17,7 +17,7 @@
 //! or incomplete, an unversioned database with user tables (a slice-0
 //! file — archive-only), and a newer version are all refused at open.
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -314,6 +314,29 @@ impl SqliteStore {
     pub fn in_memory(capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(internal)?;
         Self::init(conn, capacity)
+    }
+
+    /// Read-only probe: `Some(version)` when `path` names a SQLite
+    /// database carrying a nonzero `user_version` stamp — the marker
+    /// `init`'s format gate reads to decide whether a file already is
+    /// a store. `None` for a missing path, a non-database file, or an
+    /// unversioned database (an empty file included — every
+    /// bootstrap-eligible shape). No bootstrap, no WAL pragma, no
+    /// schema writes. A stamp outside `1..=FORMAT_VERSION` still
+    /// answers `Some`: the caller routes the file through `open`,
+    /// whose format gate refuses a newer or foreign-stamped file
+    /// before any mutating pragma — never a bootstrap.
+    pub fn stamped_store_version(path: &std::path::Path) -> Option<i64> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        conn.busy_timeout(BUSY_TIMEOUT).ok()?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .ok()?;
+        (version != 0).then_some(version)
     }
 
     fn init(conn: Connection, capacity: u32) -> Result<Self, StoreError> {

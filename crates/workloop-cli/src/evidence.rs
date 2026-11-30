@@ -150,10 +150,11 @@ fn usage(kind: CommandKind, actor: &str, message: &str) -> i32 {
 }
 
 /// Emit a store-class refusal for a read-only evidence query whose
-/// resolved `--db` names no regular file. `SqliteStore::open` mints a
-/// store at a missing path, which would mint a fresh
-/// `store_id`/`history_epoch` and answer with a successful empty
-/// export from a nonexistent installation — the caller checks before
+/// resolved `--db` names no existing store — a missing path, a
+/// non-regular file, a non-database file, or an unversioned
+/// database, all of which `SqliteStore::open` would bootstrap into a
+/// fresh `store_id`/`history_epoch` answering with a successful empty
+/// export from a nonexistent installation. The caller checks before
 /// open and fails closed instead. Diagnostics name the flag, never
 /// the resolved host path: the contract bars host paths from
 /// reason messages on this surface.
@@ -161,7 +162,7 @@ pub fn missing_store(kind: CommandKind, actor_label: &str) -> i32 {
     error(
         Some(command(kind, actor_label)),
         ErrorCode::StoreUnavailable,
-        "the --db path names no regular file; evidence queries never create a store",
+        "the --db path names no existing store; evidence queries never create a store",
     )
 }
 
