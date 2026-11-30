@@ -289,3 +289,87 @@ fn host_credentials_bind_per_role_provider_refs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `[reconcile]` section (#322, review-arming §6/D5/D7): absent
+/// resolves to the documented defaults over the installation's
+/// managed repository set — its bound repository plus the selector
+/// allowlist; an explicit `repositories` list resolves at this
+/// boundary, and every bound must be positive.
+#[test]
+fn reconcile_settings_default_to_the_managed_set_and_validate() {
+    use workloop_config::ReconcileConfig;
+
+    let dir = root("install-reconcile");
+    let path = dir.join("config.json");
+    let installation = load_or_create(&path).unwrap();
+
+    // No section: the managed set is the bound repository, and the
+    // documented defaults hold.
+    let settings = installation.reconcile_settings().unwrap();
+    assert_eq!(settings.repositories.len(), 1);
+    assert_eq!(
+        settings.repositories[0].repository.as_str(),
+        installation.repository
+    );
+    assert_eq!(settings.max_repositories_per_tick, 4);
+    assert_eq!(settings.max_pulls_per_repository, 16);
+    assert_eq!(settings.max_review_arms_per_change, 8);
+
+    // An explicit list narrows the scope to the named ids; an empty
+    // list scans nothing.
+    let mut i = installation.clone();
+    i.reconcile = Some(ReconcileConfig {
+        repositories: Some(vec!["other-repo".into()]),
+        ..ReconcileConfig::default()
+    });
+    let settings = i.reconcile_settings().unwrap();
+    assert_eq!(settings.repositories.len(), 1);
+    assert_eq!(settings.repositories[0].repository.as_str(), "other-repo");
+    i.reconcile = Some(ReconcileConfig {
+        repositories: Some(vec![]),
+        ..ReconcileConfig::default()
+    });
+    assert!(i.reconcile_settings().unwrap().repositories.is_empty());
+
+    // Every bound is positive — zero is never silently "unlimited".
+    let mut i = installation.clone();
+    i.reconcile = Some(ReconcileConfig {
+        max_pulls_per_repository: 0,
+        ..ReconcileConfig::default()
+    });
+    let err = i.reconcile_settings().unwrap_err();
+    assert!(err.contains("> 0"), "expected the bound error: {err}");
+
+    // A malformed repository id is reported, never crashed through.
+    let mut i = installation;
+    i.reconcile = Some(ReconcileConfig {
+        repositories: Some(vec!["bad\nrepo".into()]),
+        ..ReconcileConfig::default()
+    });
+    let err = i.reconcile_settings().unwrap_err();
+    assert!(
+        err.contains("reconcile.repositories"),
+        "expected the repository-id error: {err}"
+    );
+
+    // A pre-#322 file — no reconcile key at all — parses unchanged.
+    std::fs::write(
+        &path,
+        r#"{
+            "actor_id": "actor-old",
+            "actor_kind": "human",
+            "host_instance": "host-local",
+            "repository": "local-repo",
+            "adapter": "fixture"
+        }"#,
+    )
+    .unwrap();
+    let legacy = load_or_create(&path).unwrap();
+    assert!(
+        legacy.reconcile.is_none(),
+        "a file without the section carries no override"
+    );
+    assert_eq!(legacy.reconcile_settings().unwrap().repositories.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

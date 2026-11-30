@@ -1,6 +1,6 @@
 //! `run` driver integration: the single-flight lease refuses a second
 //! driver, reclaims after a crash, `--once` emits the terminal envelope
-//! while the eight-phase tick report is persisted durably, and `--work`
+//! while the nine-phase tick report is persisted durably, and `--work`
 //! scopes a pass.
 
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ fn own_owner(nonce: &str) -> RunLeaseOwner {
 }
 
 #[test]
-fn run_once_emits_one_eight_phase_tick_report_and_persists_it() {
+fn run_once_emits_one_nine_phase_tick_report_and_persists_it() {
     let dir = root("report");
     let out = run_cli(&dir, &["run", "--once"]);
     assert!(
@@ -98,6 +98,7 @@ fn run_once_emits_one_eight_phase_tick_report_and_persists_it() {
         names,
         [
             "source_refresh",
+            "review_coverage",
             "dispatch_admission",
             "in_flight_supervision",
             "host_outbox",
@@ -106,7 +107,7 @@ fn run_once_emits_one_eight_phase_tick_report_and_persists_it() {
             "retention_sweep",
             "attention_derivation",
         ],
-        "the approved eight-phase order"
+        "the approved nine-phase order"
     );
     assert!(
         phases.iter().all(|p| p["status"] == "completed"),
@@ -170,7 +171,7 @@ fn the_retention_boundary_is_the_bodies_root_not_the_callers_cwd() {
     );
     let report: serde_json::Value =
         serde_json::from_str(&store.events("tick_report").unwrap()[0]).unwrap();
-    let retention = &report["phases"][6];
+    let retention = &report["phases"][7];
     assert_eq!(retention["phase"], "retention_sweep");
     assert_eq!(retention["held"][0], "foreign-body:outside_root");
 
@@ -366,7 +367,7 @@ fn a_bounded_multi_pass_run_reports_each_pass_and_stays_single_flight() {
     for payload in &reports {
         let value: serde_json::Value = serde_json::from_str(payload).unwrap();
         assert_eq!(value["kind"], "tick_report");
-        assert_eq!(value["phases"].as_array().unwrap().len(), 8);
+        assert_eq!(value["phases"].as_array().unwrap().len(), 9);
         assert_eq!(value["aborted"], false);
     }
     assert_eq!(store.count_events("tick_report").unwrap(), 2);
@@ -452,7 +453,7 @@ fn the_sweep_never_reclaims_the_store_or_the_config() {
     );
     let report: serde_json::Value =
         serde_json::from_str(&store.events("tick_report").unwrap()[0]).unwrap();
-    let retention = &report["phases"][6];
+    let retention = &report["phases"][7];
     assert_eq!(retention["phase"], "retention_sweep");
     let held: Vec<&str> = retention["held"]
         .as_array()
@@ -638,7 +639,7 @@ fn the_outbox_phase_surfaces_unattemptable_intents_as_held() {
     let store = store(&dir);
     let report: serde_json::Value =
         serde_json::from_str(&store.events("tick_report").unwrap()[0]).unwrap();
-    let outbox = &report["phases"][3];
+    let outbox = &report["phases"][4];
     assert_eq!(outbox["phase"], "host_outbox");
     let held = outbox["held"].as_array().unwrap();
     assert!(
@@ -689,7 +690,7 @@ fn primitive_on_path(name: &str) -> bool {
 /// collects and classifies the report as validated evidence, and
 /// drives the produced commit through durable handoff, declared
 /// verification, and the agreeing-claim verdict — every step a durable
-/// fact inside the eight-phase tick, never a fixture shortcut. The
+/// fact inside the nine-phase tick, never a fixture shortcut. The
 /// launch runs under the approved reference profile, which declares
 /// the `bwrap` primitive: on a host without it the contract refuses
 /// dispatch (OPS-01), so the evidence is gathered where the primitive

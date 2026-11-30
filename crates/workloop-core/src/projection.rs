@@ -450,6 +450,49 @@ fn attention_views(
             );
         }
     }
+    // A `dropped{bound}` arm event (D7) is the Work-wide arm ledger
+    // refusing more review spend: the reconciler will not re-emit for
+    // this change on its own — the recorded drop is durable, so
+    // Attention derives from the event row and stays live until an
+    // operator decision (raise the bound, or accept the uncovered
+    // head) makes the next scan's classification move on. Attribution
+    // runs the §4 fallback backwards — this Work's own intents and
+    // `change_head` subjects name its changes, then the ledger's
+    // per-change index reads just those events — so a Work with no host
+    // changes never scans the ledger, and the ledger is never
+    // re-scanned per Work. That re-derivation (rather than trusting a
+    // coverage row's cached `work_id`) is deliberate: an adopted or
+    // re-attributed change reports against the Work it resolves to
+    // now.
+    {
+        let mut owned_changes = std::collections::BTreeSet::new();
+        for intent in tx.action_intents()? {
+            if intent.work_id == *work_id {
+                owned_changes.extend(crate::review_arm::intent_changes(&intent));
+            }
+        }
+        for observation in tx.observations_for_work(work_id)? {
+            if let ObservationFact::ChangeHead { change, .. } = &observation.fact {
+                owned_changes.insert(change.clone());
+            }
+        }
+        for change in owned_changes {
+            for event in tx.review_arm_events_for_change(&change)? {
+                if event.decision != crate::review_arm::ArmEventDecision::Dropped
+                    || event.reason.as_deref() != Some("bound")
+                {
+                    continue;
+                }
+                push(
+                    "review_arm_bound",
+                    format!("{}:{}", change.change_request.as_str(), event.recorded_seq),
+                    None,
+                    "decide the bounded review arm: raise the arm bound or accept the uncovered head",
+                    vec![format!("{}:{}", event.change, event.event_head)],
+                );
+            }
+        }
+    }
     // No-progress: durable usage says nothing material happened inside the
     // policy window. Attention only — never proof of termination. A
     // progress record that cannot be classified (no basis, or predating

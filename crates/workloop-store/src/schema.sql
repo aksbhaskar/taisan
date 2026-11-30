@@ -786,3 +786,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS review_arm_events_dedupe
     WHERE delivery_event_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS review_arm_events_change
     ON review_arm_events (host, repository, change_request);
+
+-- Per-head coverage evidence (`docs/review-arming.md` §6): the scan's
+-- classification of one (repository, change, head) plus the decision
+-- it took, overwritten in place each scan — a position record, not
+-- history. The row doubles as the least-recently-serviced cursor:
+-- a change's newest recorded_seq stamps when the scan last serviced
+-- it.
+CREATE TABLE IF NOT EXISTS review_coverage (
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    "change" TEXT NOT NULL,
+    head TEXT NOT NULL,
+    class TEXT NOT NULL CHECK (class IN
+        ('covered', 'never_run', 'in_flight', 'failed', 'incomplete')),
+    decision TEXT NOT NULL,
+    work_id TEXT,
+    arm_id TEXT,
+    observed_unix_seconds INTEGER NOT NULL,
+    recorded_seq INTEGER NOT NULL,
+    PRIMARY KEY (repository, change_request, head)
+);

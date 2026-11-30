@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `23` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `22`
+//! `PRAGMA user_version` is the format gate: `24` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `23`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -78,8 +78,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `23` adds the `works.change_binding` adoption record and the
 /// `adopted_artifacts` per-head provenance rows
 /// (`docs/existing-pr-adoption.md`, #382).
+/// `24` adds the `review_coverage` per-head evidence table
+/// (`docs/review-arming.md` §6, #322).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 23;
+pub(crate) const FORMAT_VERSION: i64 = 24;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -119,6 +121,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "resource_reservations",
     "review_arm_events",
     "review_arms",
+    "review_coverage",
     "review_rounds",
     "round_judgments",
     "run_lease",
@@ -201,6 +204,11 @@ const V22_ADDED_TABLES: &[&str] = &["verification_runs"];
 /// provenance rows, #382). Installed by the same `SCHEMA` batch on
 /// upgrade; v23 also adds the `works.change_binding` column.
 const V23_ADDED_TABLES: &[&str] = &["adopted_artifacts"];
+
+/// The table the v23 → v24 migration adds (the per-head coverage
+/// evidence table, `docs/review-arming.md` §6, #322). Installed by
+/// the same `SCHEMA` batch on upgrade.
+const V24_ADDED_TABLES: &[&str] = &["review_coverage"];
 
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
@@ -472,9 +480,9 @@ impl SqliteStore {
             // except the v17 and v19 additions (v16 and v17 each
             // add a column, not a table), and a v18–v20 file
             // everything except v20's reconcile cursor, v21's arm
-            // ledger, v22's verification record, and v23's
-            // adopted-artifact rows (v19 and v23 each add a column,
-            // not a table). A
+            // ledger, v22's verification record, v23's
+            // adopted-artifact rows, and v24's coverage table (v19
+            // and v23 each add a column, not a table). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -500,6 +508,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -518,6 +527,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -535,6 +545,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -551,6 +562,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -566,6 +578,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -580,6 +593,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -593,6 +607,7 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -610,12 +625,14 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
                 // A v15–v17 file holds every table except the v18
-                // hold record and v20's reconcile cursor (v16 and
-                // v17 each add a column, not a table).
+                // hold record, v20's reconcile cursor, and v21's
+                // review-arm tables (v16 and v17 each add a column,
+                // not a table, and v19 adds a column, not a table).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -624,13 +641,15 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
                 // A v18–v20 file holds every table except v20's
                 // reconcile cursor, v21's arm-ledger tables, v22's
-                // verification record, and v23's adopted-artifact rows
-                // (v19 adds a column, not a table).
+                // verification record, v23's adopted-artifact rows,
+                // and v24's coverage table (v19 adds a column, not
+                // a table).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -638,21 +657,34 @@ impl SqliteStore {
                             && !V21_ADDED_TABLES.contains(t)
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
-                // A v21 file lacks v22's verification record and
-                // v23's adopted-artifact rows.
+                // A v21 file lacks v22's verification record, v23's
+                // adopted-artifact rows, and v24's coverage table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V22_ADDED_TABLES.contains(t) && !V23_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V22_ADDED_TABLES.contains(t)
+                            && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
+                    })
+                    .all(|t| present.contains(*t))
+            } else if version < 23 {
+                // A v22 file lacks v23's adopted-artifact rows and
+                // v24's coverage table.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| {
+                        !V23_ADDED_TABLES.contains(t) && !V24_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
             } else {
-                // A v22 file lacks only v23's adopted-artifact rows
-                // (v23 also adds a column, not a table).
+                // A v23 file lacks only v24's coverage table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V23_ADDED_TABLES.contains(t))
+                    .filter(|t| !V24_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1881,6 +1913,25 @@ fn judgment_from_row(row: &rusqlite::Row<'_>) -> Result<RoundJudgment, rusqlite:
     })
 }
 
+fn review_coverage_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<workloop_core::review_arm::ReviewCoverage, rusqlite::Error> {
+    let change: ChangeRequestRef = de_row(&row.get::<_, String>(2)?)?;
+    let head =
+        CommitRevision::new(change.repository.clone(), row.get::<_, String>(3)?).map_err(conv)?;
+    Ok(workloop_core::review_arm::ReviewCoverage {
+        repository: change.repository.clone(),
+        head,
+        class: untag(&row.get::<_, String>(4)?)?,
+        decision: row.get(5)?,
+        work_id: row.get::<_, Option<String>>(6)?.map(WorkId),
+        arm_id: row.get(7)?,
+        observed_unix_seconds: row.get(8)?,
+        recorded_seq: row.get(9)?,
+        change,
+    })
+}
+
 fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error> {
     Ok(WorkUsage {
         work_id: WorkId(row.get::<_, String>(0)?),
@@ -2893,6 +2944,28 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn review_arms(&self) -> Result<Vec<workloop_core::review_arm::ReviewArm>, StoreError> {
+        self.query_all(
+            &format!("SELECT {REVIEW_ARM_COLS} FROM review_arms ORDER BY recorded_seq"),
+            [],
+            review_arm_from_row,
+        )
+    }
+
+    fn review_coverage(
+        &self,
+        repository: &RepositoryRef,
+    ) -> Result<Vec<workloop_core::review_arm::ReviewCoverage>, StoreError> {
+        self.query_all(
+            "SELECT repository, change_request, \"change\", head, class, \
+             decision, work_id, arm_id, observed_unix_seconds, recorded_seq \
+             FROM review_coverage WHERE repository=?1 \
+             ORDER BY recorded_seq",
+            params![repository.to_string()],
+            review_coverage_from_row,
+        )
+    }
+
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError> {
         self.query_all(
             "SELECT id, round_id, source_key, content_digest, severity, \
@@ -3451,6 +3524,33 @@ impl TxView for Tx<'_> {
         self.exec(
             "UPDATE work_usage SET merge_check_services=?2 WHERE work_id=?1",
             params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
+    fn write_review_coverage(
+        &mut self,
+        record: &workloop_core::review_arm::ReviewCoverage,
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "INSERT INTO review_coverage (repository, change_request, \"change\", \
+             head, class, decision, work_id, arm_id, observed_unix_seconds, \
+             recorded_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
+             ON CONFLICT (repository, change_request, head) DO UPDATE SET \
+             \"change\"=?3, class=?5, decision=?6, work_id=?7, arm_id=?8, \
+             observed_unix_seconds=?9, recorded_seq=?10",
+            params![
+                record.repository.to_string(),
+                record.change.change_request.as_str(),
+                json(&record.change)?,
+                record.head.object,
+                tag(&record.class),
+                record.decision,
+                record.work_id.as_ref().map(|w| w.0.clone()),
+                record.arm_id,
+                record.observed_unix_seconds,
+                record.recorded_seq,
+            ],
         )?;
         Ok(())
     }

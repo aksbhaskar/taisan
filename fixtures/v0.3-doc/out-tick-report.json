@@ -12,6 +12,11 @@
             "processed": 0
         },
         {
+            "phase": "review_coverage",
+            "status": "completed",
+            "processed": 0
+        },
+        {
             "phase": "dispatch_admission",
             "status": "completed",
             "processed": 0

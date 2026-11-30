@@ -1,5 +1,6 @@
 //! The review-arm ledger and its dedicated Core entry `arm_review()`
-//! (`docs/review-arming.md`, #310, decision D1).
+//! (`docs/review-arming.md`, #310, decision D1), plus the §6 coverage
+//! reconciler's classification and bounded scan (#322).
 //!
 //! A routed `pull_request` event, a settle-time lane emit, or a coverage
 //! reconciler scan produces a `ReviewArmRequest`; `arm_review()` is the
@@ -17,10 +18,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::EventSequence;
-use crate::identity::{ChangeRequestRef, CommitRevision, HostActorRef, check_opaque};
-use crate::observation::DeliveryId;
-use crate::store::{Effect, Store, StoreError};
+use crate::domain::{EventSequence, WorkId};
+use crate::identity::{
+    ChangeRequestRef, CommitRevision, HostActorRef, RepositoryRef, check_opaque,
+};
+use crate::observation::{DeliveryId, NormalizedEffectFact, ObservationFact};
+use crate::store::{Effect, HostAction, HostActionIntent, ReadView, Store, StoreError, TxView};
 use crate::work::WorkloopConfig;
 
 /// The producer identity behind an arm (`webhook` | `lane_emit` |
@@ -380,6 +383,29 @@ pub fn arm_review(
     let emitted_at = request.emitted_at.min(now_unix_seconds);
 
     store.transact(|tx| {
+        arm_review_tx(
+            tx,
+            config.review_arm.max_arms_per_change,
+            request,
+            emitted_at,
+            now_unix_seconds,
+        )
+    })
+}
+
+/// The transaction half of [`arm_review`]: the coverage reconciler's
+/// per-repository scan (#322) calls it inside its own transaction so
+/// classification, arming, and the coverage-row write commit together.
+/// The caller has already validated the request's boundary strings and
+/// clamped `emitted_at` to the ingest clock.
+pub(crate) fn arm_review_tx(
+    tx: &mut dyn TxView,
+    max_arms_per_change: u32,
+    request: &ReviewArmRequest,
+    emitted_at: i64,
+    now_unix_seconds: i64,
+) -> Result<ArmReceipt, StoreError> {
+    {
         // At-least-once transport dedup: identical content under a
         // recorded delivery is a replay; different content is a
         // producer conflict — refused, never folded in.
@@ -479,7 +505,7 @@ pub fn arm_review(
         // total arm instances; a change past the bound records a
         // `dropped{bound}` decision rather than arming forever. The
         // gate surfaces the Attention record (#311).
-        if arms.len() as u64 >= config.review_arm.max_arms_per_change as u64 {
+        if arms.len() as u64 >= max_arms_per_change as u64 {
             let seq = tx.alloc_seq()?;
             tx.apply(&Effect::InsertReviewArmEvent {
                 event: event_row(
@@ -526,7 +552,7 @@ pub fn arm_review(
             ),
         })?;
         Ok(ArmReceipt::Recorded { arm_id })
-    })
+    }
 }
 
 /// Whether a delivery replay carries byte-identical arm content — the
@@ -562,4 +588,428 @@ fn event_row(
         reason: reason.map(str::to_string),
         delivery: request.delivery.clone(),
     }
+}
+
+/// The §6 coverage class for one observed `(change, head)` (#322).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageClass {
+    /// A sealed complete round covers the head, an open arm names it,
+    /// or an `armed` arm owns its in-flight dispatch.
+    Covered,
+    /// No round and no arm — the scan emits an arm.
+    NeverRun,
+    /// An open arm names a different (older) head — the emit for the
+    /// live head retargets it in place.
+    InFlight,
+    /// A `dropped` arm covers the head — the arm ran out of its path —
+    /// or the host reports live a head whose arm was `superseded`
+    /// (the superseding head is gone; the superseded arm never
+    /// dispatched, so nothing covers it). The scan re-arms under the
+    /// bound.
+    Failed,
+    /// A sealed round exists for the head but is `partial`/
+    /// `unavailable` — bounded re-arm.
+    Incomplete,
+}
+
+/// Per-head coverage evidence (§6): the scan's classification of one
+/// `(change, head)` plus the decision it took, overwritten in place
+/// each scan — a position record, not history, in the same shape as
+/// `merge_check_services` (a cursor cell, not an audited Effect).
+/// The row also serves as the least-recently-serviced cursor: a
+/// change's newest row stamps when the scan last serviced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCoverage {
+    pub repository: RepositoryRef,
+    pub change: ChangeRequestRef,
+    /// The exact head the classification bound.
+    pub head: CommitRevision,
+    pub class: CoverageClass,
+    /// The decision taken this scan — a bounded vocabulary:
+    /// `open_arm:<id>`, `armed:<id>`, `sealed_round` (a `covered`
+    /// head's covering evidence), `arm:<id>` (`never_run` emit),
+    /// `rearm:<id>` (`failed`/`incomplete` emit), `retarget:<id>`
+    /// (`in_flight` emit — the open arm retargets the live head in
+    /// place), `duplicate:<id>` (the ledger's per-head dedup replayed),
+    /// `stale:<id>` (the emit predated the open arm's newest observed
+    /// head), `dropped_bound` (the D7 bound held — no arm row mints).
+    pub decision: String,
+    /// The Work the change attributes to, when resolvable — evidence
+    /// for the arm's downstream binding, not a gate.
+    #[serde(default)]
+    pub work_id: Option<WorkId>,
+    /// The arm covering the head at scan time (open or the newest
+    /// terminal row for the head), when any.
+    #[serde(default)]
+    pub arm_id: Option<String>,
+    /// When the scan observed the head.
+    pub observed_unix_seconds: i64,
+    /// The scan-position stamp — the least-recently-serviced key.
+    pub recorded_seq: EventSequence,
+}
+
+/// The Work a change request belongs to in this installation — the
+/// §4 `attribute_change` fallback: recorded intents that carry the
+/// change or produced it on a receipt first, then an
+/// already-attributed `change_head` Observation. `None` = unowned:
+/// the PR is foreign to this lane, and coverage classifies off the
+/// arm ledger alone (adopted review-only Works are D2/#311).
+pub fn resolve_change_work(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<WorkId>, StoreError> {
+    for intent in tx.action_intents()? {
+        if intent_changes(&intent).iter().any(|c| c == change) {
+            return Ok(Some(intent.work_id.clone()));
+        }
+    }
+    for observation in tx.all_observations()? {
+        if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
+            && c == change
+            && let Some(work_id) = &observation.subject_work_id
+        {
+            return Ok(Some(work_id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// The changes one recorded intent carries — named by its action, or
+/// produced on its receipt. [`resolve_change_work`] and the
+/// projection's per-Work arm attribution share it so both agree on
+/// what "carries" means.
+pub(crate) fn intent_changes(intent: &HostActionIntent) -> Vec<ChangeRequestRef> {
+    let mut out: Vec<ChangeRequestRef> = Vec::new();
+    let mut push = |c: &ChangeRequestRef| {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    };
+    match &intent.action {
+        HostAction::UpdateChangeRequest { change: c, .. }
+        | HostAction::PostComment { change: c, .. }
+        | HostAction::PublishReviewFeedback { change: c, .. }
+        | HostAction::ReplyToThread { change: c, .. }
+        | HostAction::ResolveThread { change: c, .. }
+        | HostAction::MarkReady { change: c, .. } => push(c),
+        HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. } => {}
+    }
+    for effect in &intent.effects {
+        match effect {
+            NormalizedEffectFact::ChangeOpened { change: c, .. }
+            | NormalizedEffectFact::MetadataUpdated { change: c, .. }
+            | NormalizedEffectFact::CommentPosted { change: c, .. }
+            | NormalizedEffectFact::ReviewPublished { change: c, .. }
+            | NormalizedEffectFact::ReplyPosted { change: c, .. }
+            | NormalizedEffectFact::ThreadResolved { change: c, .. }
+            | NormalizedEffectFact::ReadyObserved { change: c, .. } => push(c),
+            NormalizedEffectFact::RefPublished { .. } => {}
+        }
+    }
+    out
+}
+
+/// The §6 classification of one observed `(change, head)`: sealed
+/// rounds bound to the change's attributed Work plus the arm ledger —
+/// never host writes, never guesses. `work_id` is `None` for an
+/// unowned change, which classifies off the arm ledger alone.
+///
+/// An `armed` arm naming the head classifies `Covered`: the dispatch
+/// pipeline owns the head's review and a silent post-arm failure is
+/// the gate's `dropped` record to write, not the scan's to infer.
+pub fn classify_coverage(
+    tx: &dyn TxView,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    work_id: Option<&WorkId>,
+) -> Result<CoverageClass, StoreError> {
+    let arms = tx.review_arms_for_change(change)?;
+    let open = arms.iter().find(|a| a.state.is_open());
+    if open.is_some_and(|arm| &arm.event_head == head) {
+        return Ok(CoverageClass::Covered);
+    }
+    let mut incomplete_round = false;
+    if let Some(work_id) = work_id {
+        for round in tx.rounds_for_work(work_id)? {
+            if round.target.change == *change && &round.target.head == head {
+                if round.completeness == "complete" {
+                    return Ok(CoverageClass::Covered);
+                }
+                incomplete_round = true;
+            }
+        }
+    }
+    if open.is_some() {
+        return Ok(CoverageClass::InFlight);
+    }
+    // The newest arm row for this exact head: `armed` owns the head's
+    // dispatch (covered); `dropped` is recorded failure (bounded
+    // re-arm); `superseded` re-observed means the host moved back —
+    // a dropped-from-open arm, so it re-arms under the same bound.
+    let latest = arms
+        .iter()
+        .filter(|arm| &arm.event_head == head)
+        .max_by_key(|arm| arm.recorded_seq);
+    match latest.map(|arm| arm.state) {
+        Some(ReviewArmState::Armed) => return Ok(CoverageClass::Covered),
+        Some(ReviewArmState::Dropped | ReviewArmState::Superseded) => {
+            return Ok(CoverageClass::Failed);
+        }
+        _ => {}
+    }
+    if incomplete_round {
+        return Ok(CoverageClass::Incomplete);
+    }
+    Ok(CoverageClass::NeverRun)
+}
+
+/// One open pull the host's enumeration returned — the reconciler's
+/// read-primitive output for one repository.
+#[derive(Debug, Clone)]
+pub struct ObservedPull {
+    /// The change-request identity — `(repository, change_request)`.
+    pub change: ChangeRequestRef,
+    /// The live head the enumeration observed.
+    pub head: CommitRevision,
+}
+
+/// The §6 bounds one scan pass enforces.
+#[derive(Debug, Clone)]
+pub struct ScanBounds {
+    /// Repositories serviced per pass; the caller iterates the
+    /// ordered scope and stops past this count.
+    pub max_repositories_per_tick: usize,
+    /// Pulls serviced per repository per pass.
+    pub max_pulls_per_repository: usize,
+    /// `review_arm.max_arms_per_change` (D7).
+    pub max_arms_per_change: u32,
+}
+
+/// What one repository's scan decided — the phase report's evidence.
+#[derive(Debug, Clone, Default)]
+pub struct CoverageScanReport {
+    /// Pulls classified this scan.
+    pub scanned: usize,
+    /// Pulls whose request minted or retargeted an arm row
+    /// (`recorded`/`retargeted` — both leave an open arm for the live
+    /// head).
+    pub armed: usize,
+    /// Pulls whose request recorded `dropped{bound}`.
+    pub dropped_bound: usize,
+    /// Pulls the bound or deadline left unserviced — stable
+    /// `change_request` ids for the phase's deferred list.
+    pub deferred: Vec<String>,
+}
+
+/// What the whole `review_coverage` phase decided — the union of the
+/// per-repository reports plus the repositories the repo bound left
+/// unvisited.
+#[derive(Debug, Clone, Default)]
+pub struct CoverageReport {
+    /// Repositories scanned this pass.
+    pub repositories_scanned: usize,
+    /// Pulls classified across all scanned repositories.
+    pub scanned: usize,
+    /// Arm rows minted or retargeted across all scanned repositories.
+    pub armed: usize,
+    /// `dropped{bound}` records across all scanned repositories.
+    pub dropped_bound: usize,
+    /// Unserviced pulls and unvisited repositories, as stable ids.
+    pub deferred: Vec<String>,
+    /// Repositories whose enumeration failed — held with the recorded
+    /// reason; their service position is untouched so a later pass
+    /// retries them.
+    pub held: Vec<String>,
+}
+
+/// Order the configured repository scope least-recently-serviced
+/// first — the repo-level half of the §6 cursor. A repository's
+/// service stamp is its newest coverage row's `recorded_seq`; a
+/// repository with no rows sorts before every serviced one. The
+/// caller iterates the result and stops at `max_repositories_per_tick`
+/// (or the deadline), so a bounded pass rotates through the whole
+/// scope instead of always servicing the leading repositories.
+pub fn order_repositories_by_service(
+    tx: &dyn TxView,
+    repositories: &[RepositoryRef],
+) -> Result<Vec<RepositoryRef>, StoreError> {
+    let mut positioned = Vec::with_capacity(repositories.len());
+    for repository in repositories {
+        let newest = tx
+            .review_coverage(repository)?
+            .iter()
+            .map(|row| row.recorded_seq)
+            .max();
+        positioned.push((newest.unwrap_or(i64::MIN), repository.clone()));
+    }
+    positioned.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
+    });
+    Ok(positioned.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The §6 scan of one repository's enumerated open pulls, run inside
+/// the caller's transaction. Orders candidates least-recently-serviced
+/// first — a change's newest coverage row stamps when the scan last
+/// serviced it — classifies each `(change, head)`, emits at most one
+/// arm per uncovered head through [`arm_review_tx`], and overwrites the
+/// per-head coverage row. The pull bound and the tick deadline leave
+/// the tail as `deferred` for a later pass.
+///
+/// The scan is read-only toward the host: enumeration happened before
+/// the call; the only writes are arm-ledger Effects and coverage rows.
+pub fn scan_repository_coverage(
+    tx: &mut dyn TxView,
+    repository: &RepositoryRef,
+    pulls: &[ObservedPull],
+    bounds: &ScanBounds,
+    now: i64,
+    deadline: Option<i64>,
+    clock: &mut dyn FnMut() -> i64,
+) -> Result<CoverageScanReport, StoreError> {
+    let mut report = CoverageScanReport::default();
+    // The service position of a change is its newest coverage row's
+    // recorded_seq — never-serviced changes sort first, then the
+    // stalest, so a bounded pass rotates through the list instead of
+    // re-reading the same leading set every pass.
+    let mut positions: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for row in tx.review_coverage(repository)? {
+        let position = positions
+            .entry(row.change.change_request.as_str().to_string())
+            .or_insert(row.recorded_seq);
+        *position = (*position).max(row.recorded_seq);
+    }
+    let mut candidates: Vec<&ObservedPull> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for pull in pulls {
+        if pull.change.repository != *repository || pull.head.repository != pull.change.repository {
+            // An enumeration returning a pull outside the scanned
+            // repository, or a head naming a different repository than
+            // its change, is a host-side defect; silently scoping it
+            // would stamp coverage rows under the wrong repository.
+            continue;
+        }
+        if seen.insert(pull.change.change_request.as_str().to_string()) {
+            candidates.push(pull);
+        }
+    }
+    candidates.sort_by(|a, b| {
+        let pa = positions
+            .get(a.change.change_request.as_str())
+            .copied()
+            .unwrap_or(i64::MIN);
+        let pb = positions
+            .get(b.change.change_request.as_str())
+            .copied()
+            .unwrap_or(i64::MIN);
+        pa.cmp(&pb).then_with(|| {
+            a.change
+                .change_request
+                .as_str()
+                .cmp(b.change.change_request.as_str())
+        })
+    });
+    for pull in candidates {
+        let key = pull.change.change_request.as_str().to_string();
+        if report.scanned >= bounds.max_pulls_per_repository
+            || deadline.is_some_and(|d| clock() >= d)
+        {
+            report.deferred.push(key);
+            continue;
+        }
+        let work_id = resolve_change_work(tx, &pull.change)?;
+        report.scanned += 1;
+        let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref())?;
+        let (decision, arm_id) = match class {
+            CoverageClass::Covered => {
+                let arms = tx.review_arms_for_change(&pull.change)?;
+                let covering = arms
+                    .iter()
+                    .filter(|a| a.event_head == pull.head)
+                    .max_by_key(|a| a.recorded_seq);
+                match covering {
+                    Some(arm) if arm.state.is_open() => {
+                        (format!("open_arm:{}", arm.arm_id), Some(arm.arm_id.clone()))
+                    }
+                    Some(arm) => (format!("armed:{}", arm.arm_id), Some(arm.arm_id.clone())),
+                    None => ("sealed_round".into(), None),
+                }
+            }
+            CoverageClass::NeverRun
+            | CoverageClass::InFlight
+            | CoverageClass::Failed
+            | CoverageClass::Incomplete => {
+                // The enumeration just observed this head live — the
+                // same `arm_review` entry every producer uses, shared
+                // inside this transaction so the arm writes and the
+                // coverage row commit together.
+                let receipt = arm_review_tx(
+                    tx,
+                    bounds.max_arms_per_change,
+                    &ReviewArmRequest {
+                        change: pull.change.clone(),
+                        event_head: pull.head.clone(),
+                        source: ArmSource::Reconciler,
+                        author: None,
+                        delivery: None,
+                        action: None,
+                        emitted_at: now,
+                    },
+                    now,
+                    now,
+                )?;
+                match receipt {
+                    ArmReceipt::Recorded { arm_id } => {
+                        report.armed += 1;
+                        let verb = if class == CoverageClass::NeverRun {
+                            "arm"
+                        } else {
+                            "rearm"
+                        };
+                        (format!("{verb}:{arm_id}"), Some(arm_id))
+                    }
+                    ArmReceipt::Retargeted { arm_id } => {
+                        report.armed += 1;
+                        (format!("retarget:{arm_id}"), Some(arm_id))
+                    }
+                    ArmReceipt::Duplicate => {
+                        let arm_id = tx
+                            .review_arms_for_change(&pull.change)?
+                            .iter()
+                            .filter(|a| a.event_head == pull.head)
+                            .max_by_key(|a| a.recorded_seq)
+                            .map(|a| a.arm_id.clone());
+                        (
+                            format!("duplicate:{}", arm_id.clone().unwrap_or_default()),
+                            arm_id,
+                        )
+                    }
+                    ArmReceipt::Stale { arm_id } => (format!("stale:{arm_id}"), Some(arm_id)),
+                    ArmReceipt::BoundExceeded => {
+                        report.dropped_bound += 1;
+                        ("dropped_bound".into(), None)
+                    }
+                    ArmReceipt::Rejected(reason) => {
+                        report.deferred.push(format!("{key} rejected:{reason}"));
+                        continue;
+                    }
+                }
+            }
+        };
+        let recorded_seq = tx.alloc_seq()?;
+        tx.write_review_coverage(&ReviewCoverage {
+            repository: repository.clone(),
+            change: pull.change.clone(),
+            head: pull.head.clone(),
+            class,
+            decision,
+            work_id,
+            arm_id,
+            observed_unix_seconds: now,
+            recorded_seq,
+        })?;
+    }
+    Ok(report)
 }

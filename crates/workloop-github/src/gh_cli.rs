@@ -1565,6 +1565,18 @@ impl GitHubApi for GhCliApi {
             .collect()
     }
 
+    fn list_open_pull_requests(
+        &mut self,
+        repository: &RepositoryRef,
+    ) -> Result<Vec<RemotePull>, ApiError> {
+        let slug = Self::slug(repository)?;
+        let pulls = self.api_pages(
+            &format!("repos/{slug}/pulls"),
+            &[("state", "open"), ("per_page", "100")],
+        )?;
+        pulls.iter().map(Self::remote_pull).collect()
+    }
+
     fn check_runs(
         &mut self,
         repository: &RepositoryRef,

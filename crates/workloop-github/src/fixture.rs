@@ -23,6 +23,7 @@ use workloop_core::observation::{
     BranchState, Completeness, DeliveryId, DeliveryScope, HostActionStatus, IssueState,
     NormalizedEffectFact, Observation, ObservationFact, ReadRevision, ReadSubject, RefRelation,
 };
+use workloop_core::review_arm::{CoverageReport, ObservedPull, ScanBounds};
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
@@ -2202,6 +2203,54 @@ impl FixtureGithub {
                 }
             }
         }
+    }
+
+    /// The §6 coverage pass (`docs/review-arming.md`): enumerate the
+    /// fixture's open change requests per configured repository and
+    /// let Core classify each `(change, head)`, emit bounded arm
+    /// requests, and record the per-head coverage row. The fixture
+    /// enumerates from its model — open means registered and not
+    /// merged — and a change id never registered with its scoped ref
+    /// cannot be scoped to a repository, so it is skipped.
+    pub fn reconcile_review_coverage(
+        &self,
+        store: &impl Store,
+        _config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        repositories: &[RepositoryRef],
+        bounds: &ScanBounds,
+    ) -> Result<CoverageReport, StoreError> {
+        crate::coverage::reconcile_review_coverage(
+            store,
+            repositories,
+            bounds,
+            clock,
+            deadline,
+            &mut |repository| {
+                let mut pulls = Vec::new();
+                for (change_id, head) in &self.changes {
+                    if self.merged_changes.contains(change_id) {
+                        continue;
+                    }
+                    let Some(change) = self.change_refs.get(change_id) else {
+                        continue;
+                    };
+                    if change.repository != *repository {
+                        continue;
+                    }
+                    let Some(head) = CommitRevision::new(repository.clone(), head.clone()).ok()
+                    else {
+                        continue;
+                    };
+                    pulls.push(ObservedPull {
+                        change: change.clone(),
+                        head,
+                    });
+                }
+                Ok(pulls)
+            },
+        )
     }
 
     /// Phase 1 (read-only source refresh): re-read every declared issue

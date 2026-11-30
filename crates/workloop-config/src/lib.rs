@@ -104,6 +104,66 @@ impl Default for RetentionConfig {
     }
 }
 
+/// Review coverage reconciler bounds (`docs/review-arming.md` §6).
+/// `None` in the file means the approved defaults over the managed
+/// repository set. Unknown keys are refused: a misspelled bound must
+/// surface as a load error, never silently revert to a default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileConfig {
+    /// Repository ids the reconciler scans for open change requests.
+    /// Absent defaults to the installation's managed set — its bound
+    /// repository plus the selector allowlist (D5). An explicit empty
+    /// list scans nothing.
+    #[serde(default)]
+    pub repositories: Option<Vec<String>>,
+    /// Bound on repositories serviced per pass; the unvisited tail
+    /// waits for a later pass.
+    #[serde(default = "default_reconcile_max_repositories")]
+    pub max_repositories_per_tick: usize,
+    /// Bound on pull requests serviced per repository per pass —
+    /// the least-recently-serviced cursor rotates which PRs are read
+    /// when the bound binds.
+    #[serde(default = "default_reconcile_max_pulls")]
+    pub max_pulls_per_repository: usize,
+    /// The D7 bound: arm rows one `(repository, change)` may mint
+    /// before further requests record `dropped{bound}` + Attention —
+    /// the Work-wide bound `failed`/`incomplete` re-arms charge.
+    #[serde(default = "default_max_review_arms_per_change")]
+    pub max_review_arms_per_change: u32,
+}
+
+fn default_reconcile_max_repositories() -> usize {
+    4
+}
+fn default_reconcile_max_pulls() -> usize {
+    16
+}
+fn default_max_review_arms_per_change() -> u32 {
+    8
+}
+
+impl Default for ReconcileConfig {
+    fn default() -> Self {
+        Self {
+            repositories: None,
+            max_repositories_per_tick: default_reconcile_max_repositories(),
+            max_pulls_per_repository: default_reconcile_max_pulls(),
+            max_review_arms_per_change: default_max_review_arms_per_change(),
+        }
+    }
+}
+
+/// The validated reconciler surface: concrete repository scope plus
+/// the §6 bounds the `review_coverage` phase enforces.
+#[derive(Debug, Clone)]
+pub struct ReconcileSettings {
+    pub repositories: Vec<RepositoryRef>,
+    pub max_repositories_per_tick: usize,
+    pub max_pulls_per_repository: usize,
+    pub max_review_arms_per_change: u32,
+}
+
 /// The on-disk installation record. Fields an adapter does not use
 /// pass through untouched, so a file either adapter wrote stays valid
 /// for both.
@@ -219,6 +279,11 @@ pub struct Installation {
     /// and the per-change arm bound. Absent means the approved defaults.
     #[serde(default)]
     pub review_arm: Option<ReviewArmConfig>,
+    /// Review coverage reconciler policy (`docs/review-arming.md` §6);
+    /// absent means the approved defaults over the managed repository
+    /// set (bound repository + selector allowlist).
+    #[serde(default)]
+    pub reconcile: Option<ReconcileConfig>,
     /// Alternate admission: the selector policy the `propose` path is
     /// bound to, held as the raw JSON it was written as. The shape is
     /// parsed at the selector boundary (`selection_policy`), never
@@ -751,6 +816,7 @@ fn load_or_create_with(
         loop_config: None,
         retention: None,
         review_arm: None,
+        reconcile: None,
         selector: None,
         placement: None,
     };
@@ -787,6 +853,64 @@ impl Installation {
     /// defaults when the file carries no `retention` section.
     pub fn retention_settings(&self) -> RetentionConfig {
         self.retention.clone().unwrap_or_default()
+    }
+
+    /// The validated coverage-reconciler settings
+    /// (`docs/review-arming.md` §6). Absent `reconcile.repositories`
+    /// resolves to the installation's managed set — the bound
+    /// repository plus every selector-allowlist repository (D5); an
+    /// explicit list is parsed at this boundary so a malformed
+    /// repository id fails the run, never config load.
+    pub fn reconcile_settings(&self) -> Result<ReconcileSettings, String> {
+        let section = self.reconcile.clone().unwrap_or_default();
+        if section.max_repositories_per_tick == 0
+            || section.max_pulls_per_repository == 0
+            || section.max_review_arms_per_change == 0
+        {
+            return Err("reconcile bounds (max_repositories_per_tick, \
+                 max_pulls_per_repository, max_review_arms_per_change) \
+                 must all be > 0"
+                .into());
+        }
+        let repositories = match &section.repositories {
+            Some(ids) => {
+                let host = self.host_instance_id()?;
+                let mut set = BTreeSet::new();
+                for id in ids {
+                    set.insert(RepositoryRef::new(
+                        host.clone(),
+                        RepositoryId::new(id.clone()).map_err(|e| {
+                            format!("installation reconcile.repositories[{id}]: {e}")
+                        })?,
+                    ));
+                }
+                set.into_iter().collect()
+            }
+            None => self.managed_repositories()?,
+        };
+        Ok(ReconcileSettings {
+            repositories,
+            max_repositories_per_tick: section.max_repositories_per_tick,
+            max_pulls_per_repository: section.max_pulls_per_repository,
+            max_review_arms_per_change: section.max_review_arms_per_change,
+        })
+    }
+
+    /// The repositories this installation manages (D5): its bound
+    /// repository plus the selector allowlist — the set the reconciler
+    /// scans when `reconcile.repositories` is not configured.
+    fn managed_repositories(&self) -> Result<Vec<RepositoryRef>, String> {
+        let host = self.host_instance_id()?;
+        let mut set = BTreeSet::new();
+        set.insert(RepositoryRef::new(
+            host,
+            RepositoryId::new(self.repository.clone())
+                .map_err(|e| format!("installation repository: {e}"))?,
+        ));
+        if let Some((_, policy)) = self.selection_policy()? {
+            set.extend(policy.allowlist);
+        }
+        Ok(set.into_iter().collect())
     }
 
     /// The stable actor identity every adapter's requests carry.

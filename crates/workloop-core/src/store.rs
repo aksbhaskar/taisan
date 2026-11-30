@@ -1084,6 +1084,25 @@ pub trait ReadView {
     fn latest_round(&self, work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError>;
     /// All sealed review rounds for a Work, oldest first.
     fn rounds_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewRound>, StoreError>;
+
+    /// Every durable arm row. Callers that can scope the read (the
+    /// Attention derivation's per-Work change set, the ledger's own
+    /// transitions) use `review_arms_for_change`; this full read is
+    /// for whole-ledger inspections — stores without the ledger
+    /// return none.
+    fn review_arms(&self) -> Result<Vec<crate::review_arm::ReviewArm>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every coverage-evidence row for one repository — the scan's
+    /// least-recently-serviced cursor set. Stores without the table
+    /// return none, which orders every candidate as never-serviced.
+    fn review_coverage(
+        &self,
+        _repository: &RepositoryRef,
+    ) -> Result<Vec<crate::review_arm::ReviewCoverage>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
     /// The judgment recorded for one sealed round, if any.
@@ -1216,6 +1235,21 @@ pub trait TxView: ReadView {
         work_id: &WorkId,
         services: &[MergeCheckService],
     ) -> Result<(), StoreError>;
+    /// Overwrites one per-head coverage-evidence row in place — the
+    /// same deliberately-not-an-audited-[`Effect`] choice as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// `(repository, change, head)` instead of one event row per
+    /// head per scan. The record is a position the next scan reads;
+    /// decisions that matter (arm writes) stay audited Effects.
+    /// The default store without the table records nothing — the
+    /// scan then re-classifies every head as never-serviced rather
+    /// than fabricating a position.
+    fn write_review_coverage(
+        &mut self,
+        _record: &crate::review_arm::ReviewCoverage,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Installation-scoped unique IDs (fresh UUID-based).
     fn alloc_id(&mut self, prefix: &str) -> Result<String, StoreError>;
 

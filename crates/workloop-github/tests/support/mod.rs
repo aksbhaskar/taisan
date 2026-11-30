@@ -103,6 +103,13 @@ pub struct InMemoryGitHub {
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
     active_credential: Option<String>,
+    /// `set_credential(None)` calls since construction — the ambient-
+    /// identity reset an ambient read performs before listing.
+    credential_resets: usize,
+    /// `set_read_deadline` calls since construction — the read bound
+    /// an ambient scan installs so its listing cannot outlast the
+    /// pass's tick deadline.
+    read_deadline_calls: usize,
     /// `read_pull` calls since construction — the remote-read volume
     /// the bounded loops must keep inside their per-pass budgets.
     pull_reads: usize,
@@ -163,6 +170,18 @@ impl InMemoryGitHub {
     /// read volume for the bounded merge-detection and scan loops.
     pub fn pull_reads(&self) -> usize {
         self.pull_reads
+    }
+
+    /// `set_credential(None)` calls since construction — the ambient
+    /// reset an unscoped read performs.
+    pub fn credential_resets(&self) -> usize {
+        self.credential_resets
+    }
+
+    /// `set_read_deadline` calls since construction — the pass read
+    /// bound an ambient scan installs.
+    pub fn read_deadline_calls(&self) -> usize {
+        self.read_deadline_calls
     }
 
     /// The stored pull request, for assertions on post-effect state.
@@ -466,7 +485,14 @@ impl GitHubApi for InMemoryGitHub {
     }
 
     fn set_credential(&mut self, credential: Option<ResolvedCredential>) {
+        if credential.is_none() {
+            self.credential_resets += 1;
+        }
         self.active_credential = credential.map(|c| c.expose().to_string());
+    }
+
+    fn set_read_deadline(&mut self, _deadline: Option<std::time::Instant>) {
+        self.read_deadline_calls += 1;
     }
 
     fn authenticate(
@@ -724,6 +750,23 @@ impl GitHubApi for InMemoryGitHub {
             })
             .map(|(_, pull)| pull.remote())
             .filter(|pull| !pull.merged)
+            .collect())
+    }
+
+    fn list_open_pull_requests(
+        &mut self,
+        repository: &RepositoryRef,
+    ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_lost("list_open_pull_requests") {
+            return Err(err);
+        }
+        Ok(self
+            .pulls
+            .iter()
+            .filter(|((repo, _), pull)| {
+                repo == &repository.to_string() && pull.state == PullState::Open && !pull.merged
+            })
+            .map(|(_, pull)| pull.remote())
             .collect())
     }
 
