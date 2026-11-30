@@ -2132,3 +2132,74 @@ fn the_stopped_proof_carries_the_leader_exit_code() {
     assert_eq!(receipt.result["status"], "stopped");
     assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(7));
 }
+
+/// A stop proven by `request_stop` carries the leader's proven exit
+/// status just like the observe path — the coordinator's `Exited`
+/// fact reads the durable record, not which operation proved the
+/// stop, and the escalation's inspection may be the first terminal
+/// evidence (a natural exit before any observe ran).
+#[test]
+fn a_request_stop_proof_carries_the_exited_leader_code() {
+    let fx = fixture("exit-code-stop");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    fx.port.exit_all(7);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(7));
+}
+
+/// A leader the escalation ended by signal carries no proven exit
+/// status — absent stays absent, and a status-zero gate can never
+/// count a fabricated code.
+#[test]
+fn a_signaled_leader_proof_records_no_exit_code() {
+    let fx = fixture("exit-code-signaled");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(null));
+}
+
+/// A stop proven by deadline enforcement — not the observe arm —
+/// carries the leader's proven exit status too: a worker that exited
+/// normally before its bound elapsed earns its code on the sweep
+/// path. `manner: signaled` proves the proof came from the
+/// escalation, never the observe arm's `exit`.
+#[test]
+fn a_deadline_enforced_stop_carries_the_exited_leader_code() {
+    let fx = fixture("exit-code-deadline");
+    // Far enough out to start, close enough to expire in-test.
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    // The worker exits normally before the bound elapses; no observe
+    // ran, so the sweep's escalation is the first terminal evidence.
+    fx.port.exit_all(0);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "signaled");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(0));
+}

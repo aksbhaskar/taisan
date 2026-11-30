@@ -1,7 +1,8 @@
 # Per-change security review — PR #533 (remote Coding/Fix/InvariantCheck run)
 
 - **Reviewed head**: `47f8ee546afe3c0a75ac82ea9cf049f58d06b989` (plus
-  this round's manifest-supersede fix; the new code is covered below).
+  the manifest-supersede fix and the stop-path exit-status persist;
+  the new code is covered below).
 - **Reviewer**: shadow-verdict-fix converge run (agent), 2026-11-30.
 - **Scope**: branch `issue-381-agent`. Production surfaces touched:
   `crates/workloop-executor/src/runner.rs` (workspace rebuild from a
@@ -68,7 +69,13 @@
   `GIT_ALLOW_PROTOCOL=file`, `GIT_CONFIG_NOSYSTEM=1`, bounded I/O and
   wall clock (`runner.rs:1844-1871`; `bounded.rs:92-103`, `:228`).
 - **Terminal facts stay fail-closed**: `leader_exit_code` is read from
-  the durable process record (`service.rs:968-992`); the coordinator's
+  the durable process record (`service.rs:968-992`), which every proof
+  path reaching a `Stopped` leader observation now writes —
+  `prove_stopped` inspects the leader before `reap` consumes the wait
+  status and persists a proven normal-exit code on request_stop and
+  deadline enforcement exactly as the observe arm does; an
+  inconclusive re-inspection or a signal death writes nothing
+  (`runner.rs:1441-1459`); the coordinator's
   `adopt_terminal` maps an absent or out-of-range member to `None`,
   which can never satisfy a status-zero gate
   (`remote_reconcile.rs:1438-1456`). The replay repair in
@@ -103,6 +110,7 @@
 | Endpoint-contract text pinned every role's expected head under `refs/taisan/export/base`; only Coding uses `base` — Fix/InvariantCheck/CodeReview pin `predecessor`/`artifact`/`review-head` with `base` separately required | Resolved in-change — §5 now describes the always-required base pin plus the role-ref head pin exactly as `expected_head_ref` and `build_workspace` verify it | `docs/remote-executor-endpoint.md:150-160`; `remote_prepare.rs:150-169`; `runner.rs:942-958`; `remote_export.rs:278-325` |
 | A remote successor producing run could never earn `Present`: the predecessor's produced commit carries the bound manifest as tracked bytes the shim refused to rewrite, leaving a Foreign manifest → `Unfulfillable`; and the masked test seeded a non-manifest predecessor file the real chain never contains | Resolved in-change — remote-custody supersede of manifest-shaped tracked debris, a manifest-only delta (`A`/`M` on `artifact.json` with a Bound produced blob) classified `nothing_produced`, and the predecessor fixture now seeds the real manifest shape | `main.rs` `write_artifact_manifest`/`tracked_manifest_debris`; `remote_collect.rs:335-367`; `remote_producing_driver.rs` `predecessor_produced`, `a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced`, `a_remote_fix_delta_of_only_a_non_manifest_slot_write_is_unfulfillable`; `wire_contract.rs` supersede/tracked-content/local-refusal tests |
 | This record's line locators drifted from the snapshot head (the cited `read_bounded_file` range was the collect item closure; overlay/`copy_tree`/`walk` ranges were off by the same shift), contradicting its "no code changed" claim | Resolved in-change — locators corrected to the recorded head and the reviewed-head note rewritten | `runner.rs:1009-1037`, `1536-1580`, `1912-1954`, `1971-1993`, `1995-2010` |
+| A stop-driven terminal proof never persisted the leader's exit status: `stop_escalation`'s `all_stopped` discarded the inspected `Stopped { exit_code }` and `prove_stopped` reaped without recording, so a leader that exited normally before the stop answered `leader_exit_code: null` — the `Exited` fact recorded `None` and a status-zero gate could never count a proven 0 | Resolved in-change — `prove_stopped`, the single funnel for every proof (observe, request_stop, deadline sweep), inspects the leader once before `reap` consumes the wait status and persists the proven code when none was recorded; a signal death or unprovable status still records absent, never a fabricated code | `runner.rs:1415-1430`, `:1432-1459`; `service.rs:979-984`; `contract.rs` `a_request_stop_proof_carries_the_exited_leader_code`, `a_signaled_leader_proof_records_no_exit_code`, `a_deadline_enforced_stop_carries_the_exited_leader_code` |
 | Required-tier change carried no `docs/security/reviews/` record | Resolved in-change — this record | `docs/security/review-policy.md:104-110` |
 | Executor-side `git_env` lacks the `-c core.hooksPath=/dev/null`, `credential.helper=`, and `GIT_CONFIG_COUNT` clearing that `remote_export`'s git invocations and `isolation::prepare` carry, while `rev-parse`/`status`/`bundle create` run in repos a Worker can influence | Waived — pre-existing, not introduced here (`bundle_objects` ran in the Worker-writable workspace before this PR); none of the invoked commands execute hooks or config-designated external helpers, and the one-start slot keeps worker-modified trees out of the `workspace_is_pinned`/`status` path. Recorded as a hardening note for follow-up | `runner.rs:1844-1852`; `remote_export.rs:333-339`; `isolation.rs:86-104`; `runner.rs:913-917` |
 | Worker-side `remote_invocation()` tests marker presence, not the `=1` value the docs name | Waived — the env is an endpoint-built allowlist, so presence is itself the unforgeable signal; value-checking would add nothing | `taisan-worker-claude/src/main.rs:1621-1623`; `runner.rs:597-602` |

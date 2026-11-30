@@ -1438,6 +1438,25 @@ impl Runner {
         manner: &str,
         operation_id: &str,
     ) -> StopProof {
+        // Record the proven exit once — `reap` consumes the wait
+        // status, and a stop-driven proof (request_stop, deadline
+        // enforcement) can reach here without the observe arm ever
+        // persisting the code the status-zero gate reads. The durable
+        // record is re-read so a stale caller snapshot neither rolls
+        // back other fields nor overwrites a recorded observation. A
+        // signal death or unprovable status writes nothing — the
+        // contract's absent rule.
+        if process.leader_exit_code.is_none()
+            && let ProcessEvidence::Stopped {
+                exit_code: Some(code),
+                ..
+            } = self.port.inspect(&process.leader)
+            && let Ok(Some(mut latest)) = self.state.process(&record.request_id)
+            && latest.leader_exit_code.is_none()
+        {
+            latest.leader_exit_code = Some(Some(code));
+            let _ = self.state.put_process(&record.request_id, &latest);
+        }
         let _ = self.port.reap(process.leader.pid);
         let mut proof = StopProof {
             manner: manner.into(),
