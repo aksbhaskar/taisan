@@ -8,9 +8,9 @@
 
 use std::collections::BTreeSet;
 
+use workloop_core::arm::{ArmOutcome, ArmSource};
 use workloop_core::domain::*;
 use workloop_core::identity::*;
-use workloop_core::review_arm::{ArmReceipt, ArmSource};
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig};
 use workloop_github::adapter::GitHubAdapter;
@@ -67,7 +67,9 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
     }
 }
 
@@ -78,7 +80,8 @@ fn payload(action: &str) -> serde_json::Value {
             "node_id": "PR_node_1",
             "id": 42,
             "number": 7,
-            "head": { "sha": "abc123def" }
+            "head": { "sha": "abc123def", "ref": "feature-x" },
+            "base": { "ref": "main" }
         },
         "repository": { "full_name": "local-repo" },
         "sender": { "login": "alice", "id": 9, "type": "User" }
@@ -111,6 +114,8 @@ fn parse_pull_request_event_validation() {
             Some("alice"),
             "sender is provenance"
         );
+        assert_eq!(event.source_branch.as_deref(), Some("feature-x"));
+        assert_eq!(event.target_branch.as_deref(), Some("main"));
     }
     // The numeric REST id is the fallback when node_id is absent.
     let mut p = payload("opened");
@@ -193,19 +198,13 @@ fn deliver_performs_no_host_reads() {
             NOW,
         )
         .unwrap();
-    assert!(matches!(receipt, ArmReceipt::Recorded { .. }));
+    assert!(matches!(receipt, ArmOutcome::Recorded { .. }));
     // The arm is durable and webhook-sourced; no remote read or write
     // happened — ingest never blocks on route completeness.
     assert_eq!(adapter.client().pull_reads(), 0);
     assert!(adapter.client().writes().is_empty());
     let arm = store
-        .transact(|tx| {
-            tx.open_review_arm(&ChangeRequestRef {
-                repository: RepositoryRef::new(host(), RepositoryId::trusted("local-repo")),
-                change_request: ChangeRequestId::trusted("PR_node_1"),
-                display_number: Some(7),
-            })
-        })
+        .transact(|tx| tx.open_arm(&repo(), "PR_node_1"))
         .unwrap()
         .expect("the delivered event armed durably");
     assert_eq!(arm.source, ArmSource::Webhook);
@@ -227,6 +226,6 @@ fn deliver_performs_no_host_reads() {
             NOW,
         )
         .unwrap();
-    assert_eq!(replay, ArmReceipt::Duplicate);
+    assert!(matches!(replay, ArmOutcome::Duplicate { .. }));
     assert_eq!(adapter.client().pull_reads(), 0);
 }

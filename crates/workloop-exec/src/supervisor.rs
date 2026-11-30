@@ -6935,6 +6935,9 @@ mod tests {
             vec![],
             workloop_core::work::WorkloopConfig {
                 placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+                reviewer: workloop_core::stage::Reviewer::Both,
+                review_arm_revisit_seconds: 3600,
+                review_arm_debounce_seconds: 300,
 
                 host: workloop_core::work::HostTemplate {
                     adapter: workloop_core::identity::AdapterId::trusted("fixture"),
@@ -6955,7 +6958,6 @@ mod tests {
                 },
                 budget: ExecutionBudget::default(),
                 policy: WorkPolicy::default(),
-                review_arm: Default::default(),
             },
         );
         let identity = ProcessIdentity {
@@ -7052,6 +7054,9 @@ mod tests {
     fn scripted_config() -> workloop_core::work::WorkloopConfig {
         workloop_core::work::WorkloopConfig {
             placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
 
             host: workloop_core::work::HostTemplate {
                 adapter: workloop_core::identity::AdapterId::trusted("fixture"),
@@ -7072,7 +7077,6 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
-            review_arm: Default::default(),
         }
     }
 

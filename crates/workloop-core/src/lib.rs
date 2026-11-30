@@ -1,5 +1,7 @@
+pub mod arm;
 pub mod census;
 pub mod command;
+pub mod coverage;
 pub mod credential;
 pub mod domain;
 pub mod executor;
@@ -11,7 +13,6 @@ pub mod ports;
 pub mod projection;
 pub mod provenance;
 pub mod review;
-pub mod review_arm;
 pub mod stage;
 pub mod store;
 pub mod work;

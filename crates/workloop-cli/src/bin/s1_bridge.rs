@@ -1981,6 +1981,9 @@ mod tests {
             store: SqliteStore::in_memory(1).unwrap(),
             config: WorkloopConfig {
                 placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+                reviewer: workloop_core::stage::Reviewer::Both,
+                review_arm_revisit_seconds: 3600,
+                review_arm_debounce_seconds: 300,
                 host: HostTemplate {
                     adapter: AdapterId::trusted("s1-bridge"),
                     repository: repository.clone(),
@@ -2008,7 +2011,6 @@ mod tests {
                 },
                 budget: ExecutionBudget::default(),
                 policy: WorkPolicy::default(),
-                review_arm: Default::default(),
             },
             workspace_root: PathBuf::from("/tmp"),
             remote: "https://example.invalid/repo.git".into(),

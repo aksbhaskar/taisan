@@ -13,9 +13,9 @@ use crate::command::{
 };
 use crate::domain::*;
 use crate::identity::{
-    ActorRole, CommitRevision, DiffTarget, EvidenceRef, HostActorRef, HostBinding, HostCapability,
-    HostInstanceId, IssueRef, RepositoryRef, RoleBinding, SourceGate, SourceSnapshot,
-    canonical_host_instance,
+    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
+    HostActorRef, HostBinding, HostCapability, HostInstanceId, IssueRef, RepositoryRef,
+    RoleBinding, SourceGate, SourceSnapshot, canonical_host_instance,
 };
 use crate::mergeability::{
     ConflictDisposition, ConflictEpisode, ConflictEscalation, ConflictFixRequest,
@@ -77,11 +77,15 @@ pub struct WorkloopConfig {
     /// consume it, never submit, status, or any other store-backed
     /// command.
     pub placement: Result<crate::placement::PlacementPolicy, String>,
-    /// Review-arming knobs (`docs/review-arming.md`, #310): the D6
-    /// debounce quiet window, the deferred-arm revisit cadence, and
-    /// the D7 per-change arm bound. Resolved from the installation's
-    /// `review_arm` section; absent means the approved defaults.
-    pub review_arm: crate::review_arm::ReviewArmConfig,
+    /// Reviewer axis (D1): `devin` disables Shadow dispatch — arms
+    /// record `skipped{reviewer_axis}` and never mint requests.
+    pub reviewer: crate::stage::Reviewer,
+    /// Bounded revisit for deferred arms (D4): after this interval a
+    /// still-unresolvable/unknown deferral drops with Attention.
+    pub review_arm_revisit_seconds: u64,
+    /// Debounce quiet window (D6): an arm waits this long after the
+    /// last head update before the gate evaluates it.
+    pub review_arm_debounce_seconds: u64,
 }
 
 /// The capability set every publishable Work needs, plus `issue_read`
@@ -559,14 +563,41 @@ pub fn current_target(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<Option<DiffTarget>, StoreError> {
-    let observations = tx.observations_for_work(work_id)?;
     let work = tx.work(work_id)?;
     let Some(work) = work else { return Ok(None) };
-    let Some((change, target_branch)) = applied_opened_change(tx, work_id)? else {
-        return Ok(None);
+    // Adopted (review-only) Work has no `open_change_request` receipt:
+    // the bound-change record carries change and branches in place of
+    // the handoff chain (review-arming.md §4.1, D2), and observations
+    // are read unscoped (ingest does not subject-bind them to the
+    // adopted Work).
+    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
+        tx.change_binding_for_work(work_id)?
+    } else {
+        None
+    };
+    let observations = if adopted_binding.is_some() {
+        tx.all_observations()?
+    } else {
+        tx.observations_for_work(work_id)?
+    };
+    let (change, target_branch) = match applied_opened_change(tx, work_id)? {
+        Some(pair) => pair,
+        None => match &adopted_binding {
+            Some(b) => (
+                ChangeRequestRef {
+                    repository: b.repository.clone(),
+                    change_request: ChangeRequestId::trusted(b.change_request.clone()),
+                    display_number: None,
+                },
+                b.target_branch.clone().unwrap_or_default(),
+            ),
+            None => return Ok(None),
+        },
     };
     // The latest ChangeHead for that change, ordered by observed time
-    // with insertion order breaking ties.
+    // with insertion order breaking ties. For adopted Work — which
+    // owns no lane observations — fall back to the newest armed arm's
+    // recorded head for the bound change.
     let head = observations
         .iter()
         .enumerate()
@@ -581,15 +612,39 @@ pub fn current_target(
         })
         .max_by_key(|(t, i, _)| (*t, *i))
         .map(|(_, _, h)| h);
-    let Some(head) = head.or_else(|| {
+    let head = match head {
+        Some(h) => h,
         // The admission anchor counts as the head until the first
         // refresh records a `ChangeHead` for the adopted change (#382).
-        work.change_binding.as_ref().map(|b| b.head.clone())
-    }) else {
-        return Ok(None);
+        None => match work.change_binding.as_ref().map(|b| b.head.clone()) {
+            Some(h) => h,
+            None => {
+                let mut newest_seq: Option<EventSequence> = None;
+                let mut newest_head: Option<CommitRevision> = None;
+                for arm in
+                    tx.arms_for_change(&change.repository, change.change_request.as_str())?
+                {
+                    if arm.state == crate::arm::ArmState::Armed
+                        && newest_seq.is_none_or(|s| arm.recorded_seq >= s)
+                    {
+                        newest_seq = Some(arm.recorded_seq);
+                        newest_head = Some(
+                            arm.resolved_head
+                                .clone()
+                                .unwrap_or_else(|| arm.event_head.clone()),
+                        );
+                    }
+                }
+                match newest_head {
+                    Some(h) => h,
+                    None => return Ok(None),
+                }
+            }
+        },
     };
     // Latest target-branch revision, so a target-only move changes the
-    // diff target without any head change.
+    // diff target without any head change. An adopted binding falls
+    // back to the host-read revision recorded at bind time.
     let target_revision = observations
         .iter()
         .enumerate()
@@ -607,7 +662,12 @@ pub fn current_target(
             None
         })
         .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(_, _, r)| r);
+        .map(|(_, _, r)| r)
+        .or_else(|| {
+            adopted_binding
+                .as_ref()
+                .and_then(|b| b.target_revision.clone())
+        });
     Ok(Some(DiffTarget {
         change,
         head,
@@ -1270,6 +1330,7 @@ fn admit_work(
             SourceGate::NeedsCheck
         },
         policy: config.policy.clone(),
+        provenance: WorkProvenance::Lane,
         created_seq: seq,
         change_binding,
     };
@@ -1333,7 +1394,7 @@ fn admit_work(
     ))
 }
 
-fn new_execution(
+pub(crate) fn new_execution(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     work: &Work,
@@ -2429,16 +2490,20 @@ fn decide_release_judgment(
     next.repair_prerequisites = vec![];
     next.paused_since_unix_seconds = None;
     // `fix` dispositions route the next admission to the bounded fix
-    // account; terminal dispositions leave the normal Coding role.
-    next.next_role = if judgment
-        .decisions
-        .iter()
-        .any(|d| d.choice == FindingChoice::Fix)
-    {
-        Some(InvocationRole::Fix)
-    } else {
-        None
-    };
+    // account; terminal dispositions leave the normal Coding role. An
+    // arm-recorded `Review` survives: review-arming D3 dispatches the
+    // armed review on the next resume before any other role.
+    next.next_role = execution.next_role.clone().or_else(|| {
+        if judgment
+            .decisions
+            .iter()
+            .any(|d| d.choice == FindingChoice::Fix)
+        {
+            Some(InvocationRole::Fix)
+        } else {
+            None
+        }
+    });
     let mut next_work = work.clone();
     next_work.version += 1;
     let mut effects = close_pause_effects(tx, &work, &execution, now_unix_seconds)?;
@@ -2522,14 +2587,18 @@ pub fn admit_queued_role(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    // `queued` is the ordinary admission point. `waiting` admits only
-    // the pre-publication invariant check: lifecycle.md's
-    // `waiting → ready` transition issues the next step's request under
-    // the same Execution and reservation, and the check is the only
-    // role the publish gate re-requests from `waiting` today — every
-    // other role still requires a Command-driven requeue first.
+    // `queued` is the ordinary admission point. `waiting` admits the
+    // pre-publication invariant check (the publish gate re-requests it)
+    // and Review — the review-arming gate (review-arming.md D3) admits
+    // a review round under the same Execution while the publish lane
+    // keeps waiting for its own evidence. Every other role still
+    // requires a Command-driven requeue first.
     if execution.state != ExecutionState::Queued
-        && !(execution.state == ExecutionState::Waiting && role == InvocationRole::InvariantCheck)
+        && !(execution.state == ExecutionState::Waiting
+            && matches!(
+                role,
+                InvocationRole::InvariantCheck | InvocationRole::Review
+            ))
     {
         return Ok(None);
     }
@@ -3114,6 +3183,11 @@ pub fn handle_observation(
                 observation: obs.clone(),
             })?;
             assess(tx, config, obs, now_unix_seconds)?;
+            // Event-driven release (review-arming.md §3): a
+            // `change_binding` write or a producer settle inside this
+            // same transaction may unblock deferred arms — re-evaluate
+            // them now rather than waiting for the next service pass.
+            crate::arm::reevaluate_open_arms(tx, config, now_unix_seconds)?;
             Ok(IngestReceipt::Recorded)
         })
         .or_else(|e| {
@@ -4159,12 +4233,46 @@ fn reconcile_intent(
         },
         other => other,
     };
+    let applied = recorded == HostActionStatus::Applied;
     tx.apply(&Effect::UpdateHostActionIntent {
         action_id: action_id.to_string(),
         status: recorded,
         authenticated_actor,
-        effects,
-    })
+        effects: effects.clone(),
+    })?;
+    // The open receipt committing is the moment the lane's durable
+    // change binding exists (review-arming.md §4 `change_binding`):
+    // deferred arms gated on binding proof re-resolve on this write.
+    if applied && matches!(intent.action, HostAction::OpenChangeRequest { .. }) {
+        for e in &effects {
+            if let NormalizedEffectFact::ChangeOpened {
+                change,
+                target_branch,
+                ..
+            } = e
+                && effect_matches(&intent, std::slice::from_ref(e))
+            {
+                let existing =
+                    tx.change_binding(&change.repository, change.change_request.as_str())?;
+                let expected = existing.map(|b| b.recorded_seq).unwrap_or(0);
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertChangeBinding {
+                    binding: crate::arm::ChangeBinding {
+                        repository: change.repository.clone(),
+                        change_request: change.change_request.as_str().to_string(),
+                        work_id: intent.work_id.clone(),
+                        target_branch: Some(target_branch.clone()),
+                        base: None,
+                        target_revision: None,
+                        provenance: crate::arm::BindingProvenance::Lane,
+                        recorded_seq: seq,
+                    },
+                    expected_seq: expected,
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the receipt evidences real drift for this intent — a
@@ -5202,6 +5310,16 @@ fn maybe_publish(
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     if execution.state != ExecutionState::Waiting {
+        return Ok(());
+    }
+    // Adopted (review-only) Work never mints host-write intents:
+    // provenance binds at creation and can't be promoted
+    // (review-arming.md §9 — write-capable stage effects refuse under
+    // adopted provenance).
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|w| w.provenance == WorkProvenance::Adopted)
+    {
         return Ok(());
     }
     let invocations = tx.invocations_for_execution(&execution.id)?;

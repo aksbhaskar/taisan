@@ -163,6 +163,9 @@ fn preview_fails_fast_under_held_write_lock() {
     let host = HostInstanceId::trusted("test-host");
     let config = WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: RepositoryRef::new(host.clone(), RepositoryId::trusted("local-repo")),
@@ -193,7 +196,6 @@ fn preview_fails_fast_under_held_write_lock() {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     };
     // `Submit` allocates sequence and IDs inside the pass — the first
     // write the deferred transaction attempts cannot upgrade while A

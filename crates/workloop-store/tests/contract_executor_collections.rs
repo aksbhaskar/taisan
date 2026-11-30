@@ -34,6 +34,9 @@ fn repo() -> RepositoryRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -64,7 +67,6 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     }
 }
 
@@ -646,7 +648,7 @@ fn a_v14_store_gains_the_collections_table() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 24, "the upgrade lands on the current format");
+    assert_eq!(version, 25, "the upgrade lands on the current format");
     assert!(
         store
             .transact(|tx| tx.executor_collection(&request_id))
@@ -700,7 +702,7 @@ fn a_v13_store_upgrades_through_v14_and_v15() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 24, "the upgrade lands on the current format");
+    assert_eq!(version, 25, "the upgrade lands on the current format");
     // The request row survived; re-attach the binding the v13 reshape
     // dropped so the collection's foreign key holds.
     assert!(

@@ -2,24 +2,25 @@
 //! `docs/review-arming.md` §2.2): a routed `pull_request` webhook
 //! payload parses into a [`PullRequestEvent`], and
 //! [`GitHubAdapter::deliver_pull_request_event`] feeds it into Core's
-//! dedicated `arm_review()` entry — dedup, supersession, and ordering
-//! live in Core; this adapter only validates and binds the payload.
+//! dedicated `arm_review()` entry — dedup, supersession, ordering, and
+//! the producer-liveness gate live in Core (#311); this adapter only
+//! validates and binds the payload.
 //!
 //! Local injection for contract tests: the same
-//! [`workloop_core::review_arm::arm_review`] this calls is the
+//! [`workloop_core::arm::arm_review`] this calls is the
 //! documented entry — a test may either parse a payload and call
 //! `deliver_pull_request_event` (exercising the full boundary) or
-//! inject a `ReviewArmRequest` into `arm_review()` directly. No
+//! inject an `ArmRequest` into `arm_review()` directly. No
 //! transport is required for either path, and a delivery failure or an
 //! unrouted event degrades to the coverage reconciler (#322) — this
 //! path never blocks on route completeness and never reads the host.
 
+use workloop_core::arm::{ArmOutcome, ArmRequest, ArmSource, arm_review};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, HostActorId, HostActorRef, HostInstanceId,
     RepositoryId, RepositoryRef,
 };
 use workloop_core::observation::{DeliveryId, DeliveryScope};
-use workloop_core::review_arm::{ArmReceipt, ArmSource, ReviewArmRequest, arm_review};
 use workloop_core::store::{Store, StoreError};
 use workloop_core::work::WorkloopConfig;
 
@@ -73,6 +74,13 @@ pub struct PullRequestEvent {
     /// `sender` — recorded as provenance, never consulted by any gate.
     /// `None` when the payload carries no usable sender.
     pub author: Option<HostActorRef>,
+    /// `pull_request.head.ref` — the change's source branch, recorded
+    /// so the gate can distinguish a lane-published change from an
+    /// adopted one. `None` when the payload omits it.
+    pub source_branch: Option<String>,
+    /// `pull_request.base.ref` — the change's target branch, the same
+    /// evidence the adopted-binding path records.
+    pub target_branch: Option<String>,
 }
 
 /// One delivered `pull_request` webhook: the transport GUID GitHub
@@ -148,11 +156,14 @@ pub fn parse_pull_request_event(
                 actor,
             })
         });
+    let branch = |key: &str| pr.pointer(key).and_then(|v| v.as_str()).map(str::to_string);
     Ok(Some(PullRequestEvent {
         action,
         change,
         head,
         author,
+        source_branch: branch("/head/ref"),
+        target_branch: branch("/base/ref"),
     }))
 }
 
@@ -160,7 +171,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// Route one validated `pull_request` delivery into Core's arming
     /// entry (`docs/review-arming.md` §4): the delivery's GUID dedupes
     /// the transport, and the event becomes a `webhook`-sourced
-    /// [`ReviewArmRequest`]. The method makes no host calls — the arm
+    /// [`ArmRequest`]. The method makes no host calls — the arm
     /// resolves the live head at dispatch (#311), so a stale
     /// `head.sha` in the payload is harmless evidence.
     ///
@@ -174,15 +185,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         config: &WorkloopConfig,
         delivery: &PullRequestDelivery,
         now_unix_seconds: i64,
-    ) -> Result<ArmReceipt, StoreError> {
+    ) -> Result<ArmOutcome, StoreError> {
         arm_review(
             store,
             config,
-            &ReviewArmRequest {
+            &ArmRequest {
                 change: delivery.event.change.clone(),
                 event_head: delivery.event.head.clone(),
                 source: ArmSource::Webhook,
-                author: delivery.event.author.clone(),
+                author: delivery
+                    .event
+                    .author
+                    .as_ref()
+                    .map(|a| a.actor.as_str().to_string()),
                 delivery: Some(DeliveryId {
                     scope: DeliveryScope::Host {
                         host: delivery.event.change.repository.host.clone(),
@@ -190,8 +205,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     source: "github.webhook".into(),
                     event_id: delivery.event_id.clone(),
                 }),
-                action: Some(delivery.event.action.as_str().into()),
-                emitted_at: delivery.emitted_at,
+                emitted_at_unix_seconds: Some(delivery.emitted_at),
+                source_branch: delivery.event.source_branch.clone(),
+                target_branch: delivery.event.target_branch.clone(),
+                base: None,
+                target_revision: None,
             },
             now_unix_seconds,
         )

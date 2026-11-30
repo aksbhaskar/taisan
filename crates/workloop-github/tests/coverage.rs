@@ -7,9 +7,10 @@
 
 use std::collections::BTreeSet;
 
+use workloop_core::arm::*;
+use workloop_core::coverage::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
-use workloop_core::review_arm::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig};
 use workloop_github::adapter::GitHubAdapter;
@@ -68,7 +69,31 @@ fn bounds() -> ScanBounds {
     ScanBounds {
         max_repositories_per_tick: 4,
         max_pulls_per_repository: 16,
-        max_arms_per_change: 8,
+    }
+}
+
+fn config() -> WorkloopConfig {
+    WorkloopConfig {
+        placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        host: HostTemplate {
+            adapter: AdapterId::trusted("github"),
+            repository: repo(),
+            contract_version: 1,
+            actors: vec![],
+        },
+        declared_capabilities: BTreeSet::new(),
+        lanes: LanePolicy::default(),
+        required_checks: vec![],
+        allowed_effects: AllowedEffects {
+            workspace_write: true,
+            host_write: true,
+            network: false,
+        },
+        budget: ExecutionBudget::default(),
+        policy: WorkPolicy::default(),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
     }
 }
 
@@ -86,6 +111,7 @@ fn a_scan_arms_uncovered_heads_and_stays_read_only() {
     ];
     let report = reconcile_review_coverage(
         &store,
+        &config(),
         std::slice::from_ref(&repository),
         &bounds(),
         &mut || NOW,
@@ -103,7 +129,7 @@ fn a_scan_arms_uncovered_heads_and_stays_read_only() {
     assert_eq!(arms.len(), 2);
     assert!(
         arms.iter()
-            .all(|a| a.source == ArmSource::Reconciler && a.state == ReviewArmState::Pending),
+            .all(|a| a.source == ArmSource::Reconciler && a.state == ArmState::Pending),
         "every emit lands as an open reconciler arm: {arms:?}"
     );
     let coverage = store
@@ -132,6 +158,7 @@ fn a_failed_enumeration_holds_the_repository_and_records_nothing() {
     let repository = repo();
     let report = reconcile_review_coverage(
         &store,
+        &config(),
         std::slice::from_ref(&repository),
         &bounds(),
         &mut || NOW,
@@ -173,6 +200,7 @@ fn the_repository_bound_defers_and_rotates_the_tail() {
 
     let report = reconcile_review_coverage(
         &store,
+        &config(),
         &[repository.clone(), other.clone()],
         &bounds,
         &mut || NOW,
@@ -188,6 +216,7 @@ fn the_repository_bound_defers_and_rotates_the_tail() {
     // list.
     let report = reconcile_review_coverage(
         &store,
+        &config(),
         &[repository.clone(), other.clone()],
         &bounds,
         &mut || NOW,
@@ -219,26 +248,7 @@ fn the_adapter_scan_runs_ambient_under_the_pass_read_deadline() {
         .unwrap();
     let mut adapter = GitHubAdapter::for_host(host(), api);
 
-    let config = WorkloopConfig {
-        placement: Ok(workloop_core::placement::PlacementPolicy::default()),
-        host: HostTemplate {
-            adapter: AdapterId::trusted("github"),
-            repository: repository.clone(),
-            contract_version: 1,
-            actors: vec![],
-        },
-        declared_capabilities: BTreeSet::new(),
-        lanes: LanePolicy::default(),
-        required_checks: vec![],
-        allowed_effects: AllowedEffects {
-            workspace_write: true,
-            host_write: true,
-            network: false,
-        },
-        budget: ExecutionBudget::default(),
-        policy: WorkPolicy::default(),
-        review_arm: Default::default(),
-    };
+    let config = config();
     let report = adapter
         .reconcile_review_coverage(
             &store,

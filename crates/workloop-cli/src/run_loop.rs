@@ -29,7 +29,7 @@ use workloop_core::domain::{ExecutionId, ExecutionState, WorkId};
 use workloop_core::observation::HostActionStatus;
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::projection::{self, QueryResult};
-use workloop_core::review_arm::{CoverageReport, ScanBounds};
+use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::work::{
     WorkloopConfig, consume_due_recovery_intents, dispatch_scan, sweep_scoped,
@@ -332,7 +332,7 @@ impl HostDriver for FixtureGithub {
             clock,
             deadline,
             &reconcile.repositories,
-            &scan_bounds(reconcile, config),
+            &scan_bounds(reconcile),
         )
     }
 }
@@ -390,21 +390,20 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
             clock,
             deadline,
             &reconcile.repositories,
-            &scan_bounds(reconcile, config),
+            &scan_bounds(reconcile),
         )
     }
 }
 
 /// The reconciler's §6 bounds, projected from the validated
-/// installation settings. The per-change arm bound is the single D7
-/// `review_arm.max_arms_per_change` — the Work-wide ledger's own
-/// configured bound, so the scan's re-arms charge exactly what
-/// webhook and lane producers are charged.
-fn scan_bounds(reconcile: &ReconcileSettings, config: &WorkloopConfig) -> ScanBounds {
+/// installation settings. The per-change arm bound is not a scan
+/// bound: `arm_review` charges the gate's own D7
+/// `policy.max_review_arms_per_change`, so the scan's re-arms pay
+/// exactly what webhook and lane producers are charged.
+fn scan_bounds(reconcile: &ReconcileSettings) -> ScanBounds {
     ScanBounds {
         max_repositories_per_tick: reconcile.max_repositories_per_tick,
         max_pulls_per_repository: reconcile.max_pulls_per_repository,
-        max_arms_per_change: config.review_arm.max_arms_per_change,
     }
 }
 
@@ -1064,19 +1063,45 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else {
             let now = clock();
-            let result = sweep_scoped(pass.store, pass.config, now, scope);
+            // The deferred-arm bounded revisit rides this phase (D4):
+            // `service_review_arms` is the no-event fallback that
+            // releases or drops deferrals the assessment path did not
+            // already re-evaluate this pass.
+            let result = sweep_scoped(pass.store, pass.config, now, scope).and_then(|r| {
+                workloop_core::arm::service_review_arms(
+                    pass.store,
+                    pass.config,
+                    now,
+                    &mut *clock,
+                    Some(deadline),
+                    scope,
+                )
+                .map(|arms| (r, arms))
+            });
             push!(match result {
-                Ok(r) => {
+                Ok((r, arms)) => {
                     let mut p = PhaseReport::completed(name);
-                    p.processed = r.examined;
+                    p.processed = r.examined + arms.scanned as usize;
                     p.held = r
                         .conflicts
                         .iter()
                         .map(|id| format!("{}:sweep_conflict", id.0))
                         .collect();
                     p.reason = Some(format!(
-                        "stops_recorded={} terminal_failures={} completed={}",
-                        r.stops_recorded, r.terminal_failures, r.completed
+                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={}{})",
+                        r.stops_recorded,
+                        r.terminal_failures,
+                        r.completed,
+                        arms.scanned,
+                        arms.armed,
+                        arms.deferred,
+                        arms.dropped,
+                        arms.skipped,
+                        if arms.deferred_scan {
+                            " cut=tick.deadline"
+                        } else {
+                            ""
+                        }
                     ));
                     p
                 }
@@ -1401,7 +1426,8 @@ mod tests {
         ArtifactFact, BranchState, CheckConclusion, Completeness, HostActionStatus, IssueState,
         NormalizedEffectFact, Observation, ObservationFact, ProcessStateFact,
     };
-    use workloop_core::review_arm::{ArmSource, CoverageClass, ReviewArmState};
+    use workloop_core::arm::{ArmSource, ArmState};
+    use workloop_core::coverage::CoverageClass;
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
     use workloop_github::api::{
@@ -1415,6 +1441,9 @@ mod tests {
     fn config() -> WorkloopConfig {
         WorkloopConfig {
             placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
             host: workloop_core::work::HostTemplate {
                 adapter: AdapterId::trusted("fixture"),
                 repository: RepositoryRef::new(
@@ -1448,7 +1477,6 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
-            review_arm: Default::default(),
         }
     }
 
@@ -2290,7 +2318,7 @@ mod tests {
         assert_eq!(arms[0].change, change);
         assert_eq!(arms[0].event_head.object, "head-1");
         assert_eq!(arms[0].source, ArmSource::Reconciler);
-        assert_eq!(arms[0].state, ReviewArmState::Pending);
+        assert_eq!(arms[0].state, ArmState::Pending);
 
         let rows = store
             .transact(|tx| tx.review_coverage(&repository))

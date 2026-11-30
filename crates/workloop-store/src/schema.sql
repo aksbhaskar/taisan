@@ -31,7 +31,10 @@
 -- per-head provenance rows (#382, docs/existing-pr-adoption.md); v24
 -- added the review_coverage per-head coverage evidence and the
 -- review_repository_service per-repository service stamp (#322,
--- docs/review-arming.md §6).
+-- docs/review-arming.md §6); v25 reshapes review_arms into the
+-- producer-liveness gate's arm ledger, replaces review_arm_events with
+-- the append-only review_arm_decisions log, adds the change_bindings
+-- durable change→Work mapping, and adds works.provenance (#311).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -60,6 +63,10 @@ CREATE TABLE IF NOT EXISTS works (
     approved_spec INTEGER NOT NULL,
     source_gate TEXT NOT NULL,
     policy TEXT NOT NULL,
+    -- 'lane' (submitted, produces host writes) or 'adopted' (review-only,
+    -- minted by the review-arm gate for an unowned change, #311/D2).
+    provenance TEXT NOT NULL DEFAULT 'lane'
+        CHECK (provenance IN ('lane','adopted')),
     created_seq INTEGER NOT NULL,
     -- The immutable adoption record (#382): JSON ChangeBinding set only
     -- by `adopt`, null on every submitted Work and on pre-v23 rows.
@@ -716,79 +723,89 @@ CREATE TABLE IF NOT EXISTS intake_settings (
     recorded_seq INTEGER NOT NULL
 );
 
--- The review-arm ledger (`docs/review-arming.md` §3, #310): at most one
--- open (`pending`/`deferred`) arm per (host, repository, change_request);
--- `armed`/`superseded`/`dropped` rows accumulate as per-change history —
--- the Work-wide arm ledger bounding total review spend (D7). `event_head`
--- is evidence only; `resolved_head` is set only when the gate arms from a
--- verified live read. `emitted_at` is the producer-stamped event time
--- clamped to ingest time (freshness ordering); `last_event_unix_seconds`
--- is the ingest clock of the newest accepted event — the D6 dispatch-side
--- quiet window the gate evaluates against `review_arm.debounce_seconds`.
+-- ---------------------------------------------------------------------------
+-- Review-arming gate (#311, docs/review-arming.md)
+-- ---------------------------------------------------------------------------
+
+-- Durable change→Work binding (§4 change_binding). Written when an
+-- open_change_request receipt applies, when the gate resolves the
+-- attribute_change fallback, or when an unowned change is adopted.
+-- Where a PR later takes the lane's publish path, the same row
+-- upgrades provenance rather than duplicating.
+CREATE TABLE IF NOT EXISTS change_bindings (
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    work_id TEXT NOT NULL REFERENCES works(id),
+    target_branch TEXT,
+    -- Adopted bindings carry the host-read merge-base and base-branch
+    -- revision the review diff/target_revision bind (JSON CommitRevision).
+    base TEXT,
+    target_revision TEXT,
+    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')),
+    recorded_seq INTEGER NOT NULL,
+    PRIMARY KEY (repository, change_request)
+);
+CREATE INDEX IF NOT EXISTS change_bindings_work
+    ON change_bindings (work_id);
+
+-- The deferred-arm ledger (§3): at most one open arm per
+-- (repository, change_request) pair — enforced by the partial unique
+-- index below. `recorded_seq` doubles as the row's optimistic version.
 CREATE TABLE IF NOT EXISTS review_arms (
     arm_id TEXT PRIMARY KEY,
-    host TEXT NOT NULL,
     repository TEXT NOT NULL,
     change_request TEXT NOT NULL,
-    display_number INTEGER,
     event_head TEXT NOT NULL,
     resolved_head TEXT,
-    source TEXT NOT NULL CHECK (source IN ('webhook', 'lane_emit', 'reconciler')),
+    source TEXT NOT NULL CHECK (source IN ('webhook','lane_emit','reconciler')),
+    -- Author is telemetry only, never a gate input (§8).
     author TEXT,
     delivery TEXT,
+    emitted_at_unix_seconds INTEGER,
+    source_branch TEXT,
+    target_branch TEXT,
+    base TEXT,
+    target_revision TEXT,
     state TEXT NOT NULL CHECK (state IN
-        ('pending', 'deferred', 'armed', 'superseded', 'dropped')),
-    hold_reason TEXT CHECK (hold_reason IN
-        ('producer_live', 'binding_unresolvable')),
-    state_reason TEXT,
-    revisit_count INTEGER NOT NULL DEFAULT 0 CHECK (revisit_count >= 0),
-    revisit_due_unix_seconds INTEGER,
-    emitted_at INTEGER NOT NULL,
-    last_event_unix_seconds INTEGER NOT NULL,
+        ('pending','deferred','armed','superseded','dropped','skipped')),
+    hold_reason TEXT CHECK (hold_reason IS NULL OR hold_reason IN
+        ('producer_live','binding_unresolvable','dispatch_deferred')),
+    bound_work_id TEXT REFERENCES works(id),
+    bound_execution_id TEXT,
+    deferred_since_unix_seconds INTEGER,
+    revisit_count INTEGER NOT NULL DEFAULT 0,
+    next_revisit_unix_seconds INTEGER,
+    last_head_update_unix_seconds INTEGER NOT NULL,
     recorded_seq INTEGER NOT NULL,
     armed_seq INTEGER,
-    CHECK (state <> 'deferred' OR hold_reason IS NOT NULL),
-    CHECK (state <> 'armed' OR
-        (resolved_head IS NOT NULL AND armed_seq IS NOT NULL))
+    armed_execution_id TEXT,
+    armed_request_id TEXT,
+    closed_reason TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS one_open_review_arm
-    ON review_arms (host, repository, change_request)
-    WHERE state IN ('pending', 'deferred');
-CREATE INDEX IF NOT EXISTS review_arms_change
-    ON review_arms (host, repository, change_request);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_arm_per_change
+    ON review_arms (repository, change_request)
+    WHERE state IN ('pending','deferred');
+CREATE INDEX IF NOT EXISTS review_arms_work
+    ON review_arms (bound_work_id);
+CREATE INDEX IF NOT EXISTS review_arms_due
+    ON review_arms (next_revisit_unix_seconds)
+    WHERE state = 'deferred';
+CREATE INDEX IF NOT EXISTS review_arms_dropped
+    ON review_arms (state) WHERE state = 'dropped';
 
--- Per-event arm evidence (D6: "every event writes an arm record") and
--- the at-least-once dedup store — the same shape observations use.
--- `decision` is shared vocabulary with the gate's own records (#311):
--- the entry writes 'recorded'/'retargeted'/'duplicate'/'stale'/
--- 'dropped'; 'reason' carries machine detail ('bound', …). The event
--- keeps `arm_id` of the arm it touched; NULL when no arm exists.
--- `emitted_at` here is the producer's raw stamp — evidence; the
--- ingest-time clamp lives on the arm row's freshness fields.
-CREATE TABLE IF NOT EXISTS review_arm_events (
-    recorded_seq INTEGER PRIMARY KEY,
-    arm_id TEXT REFERENCES review_arms(arm_id),
-    host TEXT NOT NULL,
-    repository TEXT NOT NULL,
-    change_request TEXT NOT NULL,
-    event_head TEXT NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('webhook', 'lane_emit', 'reconciler')),
-    action TEXT,
-    author TEXT,
-    emitted_at INTEGER NOT NULL,
+-- Append-only gate decision log (§8): every decision records
+-- decision + reason + source + seq; the arm carries
+-- recorded_seq/armed_seq for emit→dispatch latency.
+CREATE TABLE IF NOT EXISTS review_arm_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    arm_id TEXT NOT NULL REFERENCES review_arms(arm_id),
+    seq INTEGER NOT NULL,
     decision TEXT NOT NULL,
     reason TEXT,
-    delivery_scope TEXT,
-    delivery_host TEXT,
-    delivery_source TEXT,
-    delivery_event_id TEXT
+    source TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS review_arm_events_dedupe
-    ON review_arm_events (delivery_scope, delivery_host, delivery_source,
-                          delivery_event_id)
-    WHERE delivery_event_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS review_arm_events_change
-    ON review_arm_events (host, repository, change_request);
+CREATE INDEX IF NOT EXISTS review_arm_decisions_arm
+    ON review_arm_decisions (arm_id);
 
 -- Per-head coverage evidence (`docs/review-arming.md` §6): the scan's
 -- classification of one (repository, change, head) plus the decision
