@@ -160,7 +160,7 @@ pub fn missing_store(kind: CommandKind, actor_label: &str, db: &Path) -> i32 {
         Some(command(kind, actor_label)),
         ErrorCode::StoreUnavailable,
         format!(
-            "the store file {} does not exist; evidence queries never create one",
+            "the --db path {} names no regular file; evidence queries never create a store",
             db.display()
         ),
     )

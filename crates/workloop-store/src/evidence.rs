@@ -1291,10 +1291,20 @@ fn emit_round(
     }
 }
 
+/// The body text a finding exports: the sealed claim's `summary`
+/// verbatim. A blank summary records no text, so it reads as absent —
+/// the record carries `body: null` and the required body-class gap
+/// rather than a `body` of whitespace. The wire binds `body` only by
+/// the page byte limit, so no length gate applies.
+fn finding_body(occ: &FindingOccurrence) -> Option<String> {
+    let summary = occ.summary.as_deref()?;
+    (!summary.trim().is_empty()).then(|| summary.to_string())
+}
+
 /// The classification a finding exports: the sealed claim's
 /// `severity`, the only classification the domain model records. A
 /// severity that cannot satisfy the wire token bound (blank, or over
-/// the validator's 1024-character limit) is unrecorded, not clamped —
+/// the validator's 1024-byte token limit) is unrecorded, not clamped —
 /// the record then carries the explicit gap `finding_gaps` declares
 /// rather than a shaped value.
 fn finding_category(occ: &FindingOccurrence) -> Option<String> {
@@ -1303,37 +1313,42 @@ fn finding_category(occ: &FindingOccurrence) -> Option<String> {
 }
 
 /// The gaps one finding revision declares, scoped to the revision
-/// `rep` mints next for the occurrence: the sealed claim's body text
-/// when absent, the missing severity classification, and the
-/// finding→invariant binding the domain model never records — named
-/// explicitly so an empty `invariants` reads as unknown evidence, not
-/// as "no violated invariant".
+/// `rep` mints next for the occurrence. The body-class gap is per
+/// revision — the frozen validator requires it on every revision with
+/// `body: null`. The missing-severity and missing invariant-binding
+/// gaps are occurrence-level facts (the sealed claim and the domain
+/// model record neither again on later revisions), so the occurrence's
+/// first revision declares them once — declaring the binding per
+/// revision would amplify gap volume without adding evidence.
 fn finding_gaps(rep: &Replay, occ: &FindingOccurrence) -> Vec<Gap> {
     let sid = finding_sid(&occ.id);
     let n = *rep.next_seq.get(&sid).unwrap_or(&1);
-    let scope = || GapScope::Revision {
-        record: rref(&sid, &format!("r{n}")),
+    let scope = |rev: &str| GapScope::Revision {
+        record: rref(&sid, rev),
     };
     let mut gaps = Vec::new();
-    if occ.summary.is_none() {
+    if finding_body(occ).is_none() {
         gaps.push(Gap {
             code: GapCode::NotRecorded,
-            scope: scope(),
+            scope: scope(&format!("r{n}")),
             evidence_class: EvidenceClass::Body,
             reason: "the sealed occurrence records no finding body text".into(),
         });
     }
+    if n > 1 {
+        return gaps;
+    }
     if finding_category(occ).is_none() {
         gaps.push(Gap {
             code: GapCode::NotRecorded,
-            scope: scope(),
+            scope: scope("r1"),
             evidence_class: EvidenceClass::Body,
             reason: "the sealed occurrence records no severity classification".into(),
         });
     }
     gaps.push(Gap {
         code: GapCode::NotRecorded,
-        scope: scope(),
+        scope: scope("r1"),
         evidence_class: EvidenceClass::Relation,
         reason: "no invariant binding is recorded for finding occurrences; \
                  a finding_violates_invariant link is never inferred"
@@ -1397,7 +1412,7 @@ fn emit_finding_body(
                 source_finding_key: occ.source_key.clone(),
                 round: round_ref.clone(),
                 reviewed_head: Some(round.target.head.object.clone()),
-                body: occ.summary.clone(),
+                body: finding_body(occ),
                 disposition,
                 category: finding_category(occ),
                 invariants: vec![],
@@ -1465,7 +1480,7 @@ fn emit_judgment(
                     source_finding_key: occ.source_key.clone(),
                     round: round_ref.clone(),
                     reviewed_head: Some(round.target.head.object.clone()),
-                    body: occ.summary.clone(),
+                    body: finding_body(occ),
                     disposition,
                     category: finding_category(occ),
                     invariants: vec![],
