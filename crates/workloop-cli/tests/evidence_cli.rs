@@ -1086,6 +1086,13 @@ fn missing_db_fails_closed_without_creating_a_store() {
     let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(env["status"], "error");
     assert_eq!(env["reason"]["code"], "store_unavailable");
+    // Diagnostics name the flag, never the resolved host path
+    // (proposal T3: codes, counts and safe identifiers only).
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
     assert!(
         !db.exists(),
         "the evidence query must not mint a store file"
@@ -1108,6 +1115,11 @@ fn missing_db_fails_closed_without_creating_a_store() {
     assert_eq!(output.status.code(), Some(4));
     let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(env["reason"]["code"], "store_unavailable");
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
     assert!(!db.exists());
     assert!(!out.exists());
 }

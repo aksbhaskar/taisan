@@ -582,7 +582,7 @@ fn run(cli: Cli) -> i32 {
             EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,
             EvidenceCommands::Artifact { .. } => CommandKind::EvidenceArtifact,
         };
-        return evidence::missing_store(kind, &envelope::actor_label(&actor), &db_abs);
+        return evidence::missing_store(kind, &envelope::actor_label(&actor));
     }
     let store = match SqliteStore::open(&db_abs, installation.capacity) {
         Ok(s) => s,

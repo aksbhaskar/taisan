@@ -154,15 +154,14 @@ fn usage(kind: CommandKind, actor: &str, message: &str) -> i32 {
 /// store at a missing path, which would mint a fresh
 /// `store_id`/`history_epoch` and answer with a successful empty
 /// export from a nonexistent installation — the caller checks before
-/// open and fails closed instead.
-pub fn missing_store(kind: CommandKind, actor_label: &str, db: &Path) -> i32 {
+/// open and fails closed instead. Diagnostics name the flag, never
+/// the resolved host path: the contract bars host paths from
+/// reason messages on this surface.
+pub fn missing_store(kind: CommandKind, actor_label: &str) -> i32 {
     error(
         Some(command(kind, actor_label)),
         ErrorCode::StoreUnavailable,
-        format!(
-            "the --db path {} names no regular file; evidence queries never create a store",
-            db.display()
-        ),
+        "the --db path names no regular file; evidence queries never create a store",
     )
 }
 

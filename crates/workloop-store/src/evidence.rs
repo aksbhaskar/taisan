@@ -10,14 +10,17 @@
 //!
 //! Where recorded data cannot supply a wire fact the export emits an
 //! explicit gap instead of fabricating one: a finding body is the
-//! sealed claim's `summary` verbatim, absent only on rounds sealed
-//! before the text was recorded — an exact body gap names the revision
-//! then, never the claim that the text was never retained. The sealed
-//! `severity` is the only recorded finding classification and exports
-//! as `category`; no finding→invariant binding exists in the domain
-//! model, so `invariants` stays empty and each finding revision
-//! declares the missing binding as a relation gap rather than infer a
-//! `finding_violates_invariant` link the contract forbids. Review
+//! sealed claim's `summary` verbatim, absent whenever the record
+//! carries `body: null` — on rounds sealed before the text was
+//! recorded, and on a sealed summary that records no text — and the
+//! body-class gap the wire requires is declared on each such
+//! revision. The sealed `severity` is the only recorded finding
+//! classification and exports as `category`. A sealed claim recording
+//! no severity — or one the wire token bound rejects — and the absent
+//! finding→invariant binding are occurrence-level facts: each is
+//! declared once, as a gap on the occurrence's first revision, while
+//! `invariants` stays empty and a `finding_violates_invariant` link
+//! the contract forbids is never inferred. Review
 //! rounds carry no execution column (the execution is derived from
 //! the produced-head handoff binding), and endpoint revisions missing
 //! from retained history are named by a relation gap while the link
