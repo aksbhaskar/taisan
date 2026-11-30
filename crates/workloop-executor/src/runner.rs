@@ -912,68 +912,52 @@ impl Runner {
 
         // Only a torn earlier start can leave a tree here — the
         // one-start slot keeps worker-modified trees out of this
-        // path. A tree that verifies against the same pin is reused;
-        // anything else is rebuilt: the workspace is managed, never
-        // preserved.
-        if workspace.exists() {
-            if Self::workspace_is_pinned(workspace, &head) {
-                return Ok(());
-            }
+        // path. A tree that verifies against the same pin is reused —
+        // the staged overlays below still apply, the same files a
+        // clean build lays — anything else is rebuilt: the workspace
+        // is managed, never preserved.
+        let reused = workspace.exists() && Self::workspace_is_pinned(workspace, &head);
+        if workspace.exists() && !reused {
             std::fs::remove_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
         }
-        std::fs::create_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
+        if !reused {
+            std::fs::create_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
 
-        let branch = format!("work/{}", sanitize_branch_component(&record.work_id));
-        run_git(&["init"], workspace).map_err(|e| format!("git init: {e}"))?;
-        workloop_exec::workspace::seed_residue_excludes(&workspace.join(".git"))
-            .map_err(|e| format!("seed residue excludes: {e}"))?;
+            let branch = format!("work/{}", sanitize_branch_component(&record.work_id));
+            run_git(&["init"], workspace).map_err(|e| format!("git init: {e}"))?;
+            workloop_exec::workspace::seed_residue_excludes(&workspace.join(".git"))
+                .map_err(|e| format!("seed residue excludes: {e}"))?;
 
-        // The bundle must verify and its recorded tips must name the
-        // exact commits the request pins — a closure for different
-        // commits is refused, never imported. `git bundle` needs a
-        // repository context; the fresh init supplies it.
-        run_git(&["bundle", "verify", &bundle.to_string_lossy()], workspace)
-            .map_err(|e| format!("source bundle fails verification: {e}"))?;
-        let heads = run_git_out(
-            &["bundle", "list-heads", &bundle.to_string_lossy()],
-            workspace,
-        )
-        .map_err(|e| format!("source bundle: {e}"))?;
-        let expect_base = format!(
-            "{} {}base",
-            request.base.object,
-            workloop_exec::remote_export::EXPORT_REF_PREFIX
-        );
-        if !heads.lines().any(|l| l.trim() == expect_base) {
-            return Err("source bundle does not pin the request base".into());
-        }
-        if head != request.base.object {
-            let expect_head = format!(
-                "{head} {}{head_ref}",
+            // The bundle must verify and its recorded tips must name the
+            // exact commits the request pins — a closure for different
+            // commits is refused, never imported. `git bundle` needs a
+            // repository context; the fresh init supplies it.
+            run_git(&["bundle", "verify", &bundle.to_string_lossy()], workspace)
+                .map_err(|e| format!("source bundle fails verification: {e}"))?;
+            let heads = run_git_out(
+                &["bundle", "list-heads", &bundle.to_string_lossy()],
+                workspace,
+            )
+            .map_err(|e| format!("source bundle: {e}"))?;
+            let expect_base = format!(
+                "{} {}base",
+                request.base.object,
                 workloop_exec::remote_export::EXPORT_REF_PREFIX
             );
-            if !heads.lines().any(|l| l.trim() == expect_head) {
-                return Err("source bundle does not pin the request head".into());
+            if !heads.lines().any(|l| l.trim() == expect_base) {
+                return Err("source bundle does not pin the request base".into());
             }
-        }
-
-        let src = bundle.to_string_lossy().into_owned();
-        run_git(
-            &[
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--",
-                &src,
-                &format!(
-                    "+{}base:refs/heads/taisan-base",
+            if head != request.base.object {
+                let expect_head = format!(
+                    "{head} {}{head_ref}",
                     workloop_exec::remote_export::EXPORT_REF_PREFIX
-                ),
-            ],
-            workspace,
-        )
-        .map_err(|_| "base objects could not be imported from the bundle".to_string())?;
-        if head != request.base.object {
+                );
+                if !heads.lines().any(|l| l.trim() == expect_head) {
+                    return Err("source bundle does not pin the request head".into());
+                }
+            }
+
+            let src = bundle.to_string_lossy().into_owned();
             run_git(
                 &[
                     "fetch",
@@ -982,33 +966,52 @@ impl Runner {
                     "--",
                     &src,
                     &format!(
-                        "+{}{head_ref}:refs/heads/taisan-head",
+                        "+{}base:refs/heads/taisan-base",
                         workloop_exec::remote_export::EXPORT_REF_PREFIX
                     ),
                 ],
                 workspace,
             )
-            .map_err(|_| "head objects could not be imported from the bundle".to_string())?;
-        }
-        run_git(&["checkout", "-b", &branch, &head], workspace)
-            .map_err(|e| format!("checkout: {e}"))?;
-        if run_git_out(&["rev-parse", "--verify", "HEAD"], workspace)? != head {
-            return Err("checkout did not land on the pinned head".into());
-        }
-        if !run_git_out(&["status", "--porcelain"], workspace)?.is_empty() {
-            return Err("workspace is not clean after checkout".into());
-        }
-        if workspace.join(".git/objects/info/alternates").exists() {
-            return Err("workspace carries object alternates".into());
-        }
-        if !run_git_out(&["remote"], workspace)?.is_empty() {
-            return Err("workspace carries remotes".into());
+            .map_err(|_| "base objects could not be imported from the bundle".to_string())?;
+            if head != request.base.object {
+                run_git(
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--",
+                        &src,
+                        &format!(
+                            "+{}{head_ref}:refs/heads/taisan-head",
+                            workloop_exec::remote_export::EXPORT_REF_PREFIX
+                        ),
+                    ],
+                    workspace,
+                )
+                .map_err(|_| "head objects could not be imported from the bundle".to_string())?;
+            }
+            run_git(&["checkout", "-b", &branch, &head], workspace)
+                .map_err(|e| format!("checkout: {e}"))?;
+            if run_git_out(&["rev-parse", "--verify", "HEAD"], workspace)? != head {
+                return Err("checkout did not land on the pinned head".into());
+            }
+            if !run_git_out(&["status", "--porcelain"], workspace)?.is_empty() {
+                return Err("workspace is not clean after checkout".into());
+            }
+            if workspace.join(".git/objects/info/alternates").exists() {
+                return Err("workspace carries object alternates".into());
+            }
+            if !run_git_out(&["remote"], workspace)?.is_empty() {
+                return Err("workspace carries remotes".into());
+            }
         }
 
         // Overlay any remaining workspace items after the checkout —
         // the source bundle itself is the object source, never
         // workspace content: a runtime `git add -A` would commit it
-        // into produced.
+        // into produced. A reused tree gets the same application: a
+        // start torn between checkout and overlay left a pinned,
+        // clean tree whose staged inputs were never laid.
         if items.is_dir() {
             for entry in walk(&items) {
                 let rel = entry

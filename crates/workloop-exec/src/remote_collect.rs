@@ -317,6 +317,29 @@ fn blob_at(repo: &Path, produced: &str, path: &str) -> Result<Option<Vec<u8>>, C
     Ok(Some(output.stdout))
 }
 
+/// Whether `produced` carries no runtime work over `branch_start`:
+/// no delta at all, or only the workspace-root `artifact.json` add
+/// the worker shim commits mechanically — the remote equivalent of
+/// the local `produced == branch_start` no-op check. A runtime change
+/// to a tracked `artifact.json` (status `M`, `D`, `T`) is real work.
+/// A diff that cannot be read proves nothing — the run is not a
+/// no-op.
+fn produced_is_manifest_only_delta(repo: &Path, branch_start: &str, produced: &str) -> bool {
+    let Ok(changed) = git(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            branch_start,
+            produced,
+        ],
+    ) else {
+        return false;
+    };
+    changed.lines().all(|line| line == "A\tartifact.json")
+}
+
 /// Validate and commit one remote collection.
 ///
 /// `transfer_dir` is the receiver's finalized `complete/<id>`;
@@ -755,20 +778,38 @@ fn validate_produced(
     // handoff's `branch_start` check. A Fix branch starts at its
     // predecessor's produced commit, not the request's fork base, so
     // the comparison reads the role's expected head rather than
-    // `base_commit` (which stays the ancestry pin above).
+    // `base_commit` (which stays the ancestry pin above). The worker
+    // shim commits the artifact manifest itself, so the no-op test
+    // reads the produced diff rather than commit identity: a branch
+    // whose only delta against its start is the manifest add moved
+    // nothing the runtime made.
     let branch_start = crate::remote_prepare::expected_head(request);
-    if produced == branch_start && !invocation.required_artifacts.is_empty() {
+    if !invocation.required_artifacts.is_empty()
+        && produced_is_manifest_only_delta(&layout.repository, &branch_start, &produced)
+    {
         return Err(invalid("nothing_produced"));
     }
 
     // Per-artifact verification: size and content digest from the
-    // exact produced commit — the claim is checked, never trusted.
+    // exact produced commit — the claim is checked, never trusted. On
+    // top of the digest rule the manifest slot binds its producer the
+    // same way the local `artifact_fact` does: a produced-commit blob
+    // is repository content by definition, so an `artifact.json` that
+    // is not this invocation's bound manifest is the structural
+    // `Unfulfillable` — it can never become `Present` for this
+    // collection.
     for required in &invocation.required_artifacts {
+        // The slot test reads the same normalized porcelain name the
+        // local path uses: `./artifact.json` is the slot, never a
+        // separate path.
+        let artifact_slot = crate::workspace::declared_porcelain_path(&required.path).as_deref()
+            == Some("artifact.json");
         let fact = match handoff.artifacts.iter().find(|d| d.path == required.path) {
             None => ArtifactFact::Missing,
             Some(descriptor) => match blob_at(&layout.repository, &produced, &descriptor.path) {
                 Ok(Some(blob)) => {
                     let digest = sha256_hex(ARTIFACT_DIGEST_TAG, &blob);
+                    let binding = crate::supervisor::manifest_binding(&blob, invocation);
                     if blob.len() as u64 != descriptor.bytes {
                         ArtifactFact::Corrupt {
                             reason: Some("declared size disagrees with the produced blob".into()),
@@ -786,6 +827,29 @@ fn validate_produced(
                         // inconsistent descriptor was already decided
                         // `Corrupt` above, so this never downgrades a
                         // rejected claim.
+                        ArtifactFact::Missing
+                    } else if artifact_slot
+                        && !matches!(binding, crate::supervisor::ManifestBinding::Bound)
+                    {
+                        // The produced-commit blob is tracked content
+                        // the shim never rewrites — the same structural
+                        // `Unfulfillable` the local path reports for a
+                        // tracked non-bound `artifact.json`.
+                        ArtifactFact::Unfulfillable {
+                            reason: format!(
+                                "produced {} is not this invocation's bound \
+                                 taisan.worker.artifact/1 manifest; the worker \
+                                 shim never rewrites repository content, so it \
+                                 cannot become Present",
+                                required.path
+                            ),
+                        }
+                    } else if !artifact_slot
+                        && matches!(binding, crate::supervisor::ManifestBinding::Foreign)
+                    {
+                        // A manifest naming another producer is stale
+                        // evidence, never `Present` — the local rule
+                        // applied to every declared path.
                         ArtifactFact::Missing
                     } else if required
                         .expected_digest

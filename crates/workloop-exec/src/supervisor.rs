@@ -5894,7 +5894,7 @@ fn path_has_symlink_component(root: &Path, rel_path: &Path) -> bool {
 /// a file in that format is only ever evidence for the producer it
 /// binds — a previous round's manifest a reused workspace kept is
 /// `Foreign` to every other invocation that finds it.
-enum ManifestBinding {
+pub(crate) enum ManifestBinding {
     /// `taisan.worker.artifact/1` naming this invocation and request.
     Bound,
     /// The manifest format naming another producer.
@@ -5903,7 +5903,7 @@ enum ManifestBinding {
     Opaque,
 }
 
-fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> ManifestBinding {
+pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> ManifestBinding {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return ManifestBinding::Opaque;
     };

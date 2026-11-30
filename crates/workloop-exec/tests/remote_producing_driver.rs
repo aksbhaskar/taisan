@@ -546,17 +546,36 @@ struct EndpointProduct {
     handoff: Vec<u8>,
 }
 
+/// The bound `taisan.worker.artifact/1` manifest bytes the worker
+/// shim writes — the only `artifact.json` content the collection's
+/// binding rule accepts as `Present`.
+fn bound_manifest(wire: &WorkerRequestV2) -> Vec<u8> {
+    serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "fixture",
+        "request_id": wire.request_id,
+        "invocation_id": wire.invocation_id,
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// Build what a real remote run leaves behind: a workspace rebuilt at
 /// the request's pinned head (objects fetched from the source mirror
 /// and the artifact store, exactly as the endpoint's rebuild fetches
-/// them from `source.bundle`), the produced commit carrying every
-/// declared output on the managed `work/<work_id>` branch, the
-/// full-branch object bundle, and the `RemoteHandoffV1` manifest the
-/// shim writes.
+/// them from `source.bundle`), the produced commit carrying the
+/// runtime's `work` files plus every declared `output` on the managed
+/// `work/<work_id>` branch, the full-branch object bundle, and the
+/// `RemoteHandoffV1` manifest the shim writes.
 fn endpoint_produce(
     rig: &Rig,
     tag: &str,
     wire: &WorkerRequestV2,
+    work: &[(&str, &[u8])],
     outputs: &[(&str, &[u8])],
 ) -> EndpointProduct {
     let ws = rig.root.join(format!("endpoint-ws-{tag}"));
@@ -588,6 +607,13 @@ fn endpoint_produce(
     let head = workloop_exec::remote_prepare::expected_head(wire);
     let branch = format!("work/{}", wire.work_id);
     git(&ws, &["checkout", "-b", &branch, &head]);
+    for (path, bytes) in work {
+        let target = ws.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&target, bytes).unwrap();
+    }
     let mut descriptors = Vec::with_capacity(outputs.len());
     for (path, bytes) in outputs {
         let target = ws.join(path);
@@ -1194,14 +1220,16 @@ fn a_remote_coding_run_collects_artifacts_and_emits_the_local_facts() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
 
-    // The endpoint-side run: artifact.json committed inside the
-    // produced commit, the full-branch bundle, and the shim's
-    // handoff manifest.
+    // The endpoint-side run: the runtime's own work plus the bound
+    // artifact.json manifest committed inside the produced commit,
+    // the full-branch bundle, and the shim's handoff manifest.
+    let manifest = bound_manifest(&wire);
     let product = endpoint_produce(
         &rig,
         "c1",
         &wire,
-        &[("artifact.json", b"{\"result\": 42}\n")],
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
     );
     let report = worker_report(
         &seeded.request_id,
@@ -1294,7 +1322,7 @@ fn a_remote_coding_run_collects_artifacts_and_emits_the_local_facts() {
     assert_eq!(
         artifact_facts(&rig.store, &seeded.execution_id),
         vec![ArtifactFact::Present {
-            digest: sha256_hex("artifact-v1", b"{\"result\": 42}\n"),
+            digest: sha256_hex("artifact-v1", &manifest),
         }],
     );
     assert_eq!(
@@ -1346,11 +1374,13 @@ fn a_remote_fix_run_collects_the_repaired_artifact() {
         predecessor.produced,
     );
 
+    let manifest = bound_manifest(&wire);
     let product = endpoint_produce(
         &rig,
         "f1",
         &wire,
-        &[("artifact.json", b"{\"result\": \"repaired\"}\n")],
+        &[("src/repair.txt", b"repaired\n")],
+        &[("artifact.json", &manifest)],
     );
     assert_ne!(product.produced, predecessor.produced);
     let report = worker_report(
@@ -1418,7 +1448,7 @@ fn a_remote_fix_run_collects_the_repaired_artifact() {
     assert_eq!(
         artifact_facts(&rig.store, &seeded.execution_id),
         vec![ArtifactFact::Present {
-            digest: sha256_hex("artifact-v1", b"{\"result\": \"repaired\"}\n"),
+            digest: sha256_hex("artifact-v1", &manifest),
         }],
     );
 }
@@ -1766,7 +1796,14 @@ fn a_replayed_collection_repairs_lost_artifact_facts() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
 
-    let product = endpoint_produce(&rig, "r1", &wire, &[("artifact.json", b"body\n")]);
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "r1",
+        &wire,
+        &[("src/change.txt", b"body\n")],
+        &[("artifact.json", &manifest)],
+    );
     let report = worker_report(
         &seeded.request_id,
         &invocation.id.0,
@@ -1851,7 +1888,7 @@ fn a_replayed_collection_repairs_lost_artifact_facts() {
     assert_eq!(
         artifact_facts(&rig.store, &seeded.execution_id),
         vec![ArtifactFact::Present {
-            digest: sha256_hex("artifact-v1", b"body\n"),
+            digest: sha256_hex("artifact-v1", &manifest),
         }],
         "the replayed collection re-emitted the lost verdict"
     );
@@ -1892,7 +1929,14 @@ fn the_remote_handoff_drives_the_claim_check_and_republishes() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
 
-    let product = endpoint_produce(&rig, "cc1", &wire, &[("artifact.json", b"payload\n")]);
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "cc1",
+        &wire,
+        &[("src/change.txt", b"payload\n")],
+        &[("artifact.json", &manifest)],
+    );
     let report = worker_report(
         &seeded.request_id,
         &invocation.id.0,

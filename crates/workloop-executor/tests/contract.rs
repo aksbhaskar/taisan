@@ -1932,6 +1932,126 @@ fn a_git_workspace_rebuilds_at_the_pinned_head_from_the_bundle() {
     );
 }
 
+/// A start torn after the managed checkout but before the staged
+/// overlay applied leaves a pinned, clean tree — the retry reuses the
+/// checkout but must still lay the staged workspace items, the same
+/// files a clean build produces.
+#[test]
+fn a_reused_torn_start_workspace_reapplies_staged_overlays() {
+    let dir = test_dir("git-torn-reuse");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+        {
+            "item_id": "overlay",
+            "dest": "workspace",
+            "path": "notes/extra.txt",
+            "digest": item_content_digest(b"extra"),
+            "bytes": 5,
+            "data_b64": workloop_executor::auth::base64_nopad_encode(b"extra"),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let prepared_id = receipt.result["prepared_id"].clone();
+
+    // The first start builds the workspace and then dies at spawn —
+    // `known_not_started` returns the record to `prepared`, so the
+    // retry walks the workspace build again.
+    port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start-1",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "known_not_started",
+        "start outcome: {}",
+        receipt.result
+    );
+
+    // The torn state the reuse path exists for: a pinned, clean
+    // checkout whose staged overlay never ran — indistinguishable
+    // from a start torn between checkout and overlay.
+    let ws = request_dir.join("workspace");
+    std::fs::remove_file(ws.join("notes/extra.txt")).unwrap();
+    assert!(
+        git(&ws, &["status", "--porcelain"]).is_empty(),
+        "the torn tree still verifies pinned and clean"
+    );
+
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+    assert!(
+        ws.join("notes/extra.txt").is_file(),
+        "a reused torn tree re-applies the staged overlay"
+    );
+}
+
 /// A staged bundle whose recorded tips do not pin the request's base
 /// is refused at the workspace build — `known_not_started`, never a
 /// workspace rebuilt at a foreign head.
