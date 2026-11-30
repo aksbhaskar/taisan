@@ -1069,3 +1069,45 @@ fn export_sweep_unlinks_a_symlinked_artifacts_dir() {
     assert!(metadata.is_dir());
     assert!(out_dir.join("manifest.json").is_file());
 }
+
+/// A read-only evidence query against a `--db` path that does not
+/// exist must fail closed: `SqliteStore::open` would otherwise mint a
+/// fresh store — a new `store_id`/`history_epoch` answering with a
+/// successful empty export from a nonexistent installation (#546).
+#[test]
+fn missing_db_fails_closed_without_creating_a_store() {
+    let root = root("missing-db");
+    let db = root.join("workloop.db");
+    // No populate: the path names no store.
+
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    // store_unavailable maps to exit class 4 per the frozen table.
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["status"], "error");
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert!(
+        !db.exists(),
+        "the evidence query must not mint a store file"
+    );
+
+    let out = root.join("retrieved.json");
+    let output = output_at(
+        &root,
+        &[
+            "evidence",
+            "artifact",
+            "--id",
+            "event:1",
+            "--sha256",
+            &"0".repeat(64),
+            "--output",
+            &out.to_string_lossy(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert!(!db.exists());
+    assert!(!out.exists());
+}

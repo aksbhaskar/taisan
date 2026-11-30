@@ -28,6 +28,7 @@ use workloop_core::identity::{
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
 use workloop_core::store::Store;
 use workloop_core::work::{WorkloopConfig, handle_command};
+use workloop_evidence_protocol::CommandKind;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 #[cfg(test)]
 use workloop_github::fixture::FixtureGithub;
@@ -569,6 +570,20 @@ fn run(cli: Cli) -> i32 {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Read-only evidence queries must never mint a store: `open` at a
+    // missing `--db` would bootstrap a fresh `store_id`/`history_epoch`
+    // and return a successful empty export from a nonexistent
+    // installation, so a missing path fails closed with the store
+    // class before `open` runs.
+    if let Commands::Evidence { command } = &cli.command
+        && !db_abs.is_file()
+    {
+        let kind = match command {
+            EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,
+            EvidenceCommands::Artifact { .. } => CommandKind::EvidenceArtifact,
+        };
+        return evidence::missing_store(kind, &envelope::actor_label(&actor), &db_abs);
+    }
     let store = match SqliteStore::open(&db_abs, installation.capacity) {
         Ok(s) => s,
         Err(e) => return emit(envelope::store_error(&e)),

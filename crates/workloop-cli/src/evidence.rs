@@ -149,6 +149,23 @@ fn usage(kind: CommandKind, actor: &str, message: &str) -> i32 {
     )
 }
 
+/// Emit a store-class refusal for a read-only evidence query whose
+/// resolved `--db` names no regular file. `SqliteStore::open` mints a
+/// store at a missing path, which would mint a fresh
+/// `store_id`/`history_epoch` and answer with a successful empty
+/// export from a nonexistent installation — the caller checks before
+/// open and fails closed instead.
+pub fn missing_store(kind: CommandKind, actor_label: &str, db: &Path) -> i32 {
+    error(
+        Some(command(kind, actor_label)),
+        ErrorCode::StoreUnavailable,
+        format!(
+            "the store file {} does not exist; evidence queries never create one",
+            db.display()
+        ),
+    )
+}
+
 fn export_error(e: &ExportError, cmd: QueryCommand) -> i32 {
     error(Some(cmd), e.code, e.message.clone())
 }
