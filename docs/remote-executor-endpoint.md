@@ -147,7 +147,25 @@ runs negative preflight (`containment::gate`), probes the Worker's v2
 `describe` declaration and checks the pinned binding (adapter,
 adapter version, runtime version, capability digest), builds the mount
 plan masking the state root, and spawns through `ProcessControlPort`.
-Uncontained placement (`sandbox_primitive: none`) honestly degrades:
+When the launch config declares `workspace_git`, the managed
+`workspace/` is rebuilt rather than copied: the staged
+`source.bundle` item verifies (`git bundle verify`), its recorded
+tips must pin the request base (`<base sha> refs/taisan/export/base`)
+and — when the request's expected head differs from base — the head
+under the task-role ref (`refs/taisan/export/predecessor` for Fix,
+`artifact` for InvariantCheck, `review-head` for CodeReview; a Coding
+request's head is the base pin itself, so it carries no separate
+head ref), the objects fetch in, and the managed branch
+`work/<work_id>` checks out at exactly that head — a bundle whose
+tips do not carry the pins is refused `known_not_started` before any
+spawn. The bundle itself never
+lands in the workspace; overlay items apply after checkout as
+untracked files. The spawned Worker's scrubbed environment carries
+`TAISAN_REMOTE_INVOCATION=1`, the marker under which the Worker
+adapter applies the remote custody contract (produced-commit sweep
+plus `out/handoff.json`) — see
+[handoff manifest custody](handoff-manifest-custody.md). Uncontained
+placement (`sandbox_primitive: none`) honestly degrades:
 `workspace_read_only` and other containment-dependent enforcement is
 refused at prepare, and the hello capability set reports only what the
 configured profile enforces.
@@ -157,6 +175,10 @@ state, not presence — and answers `running`, `stopped` (with durable
 proof), or `unknown`. A bound request answered by a new incarnation can
 no longer inspect its process tree, so it answers `unknown` with
 `incarnation_mismatch`; a durable stop proof still answers `stopped`.
+The stopped receipt's `proof` member carries `leader_exit_code` — the
+leader's proven exit status, absent for a signal death or an
+unprovable status — the recorded evidence the coordinator's `Exited`
+process fact reads.
 
 `request_stop` persists the stop intent first — a late `start` is
 refused — then escalates TERM→KILL over the verified group within the

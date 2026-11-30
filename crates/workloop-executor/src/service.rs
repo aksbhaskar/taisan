@@ -405,7 +405,7 @@ impl ExecutorService {
                 match self.state.stop_proof(&command.request_id).ok().flatten() {
                     Some(proof) => {
                         let sequence = self.next_sequence(&command.request_id);
-                        self.stopped_result_with_seq(&proof, sequence)
+                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
                     }
                     None => self.dispatch(command),
                 }
@@ -952,7 +952,7 @@ impl ExecutorService {
                     record.state = "stopped".into();
                     let _ = self.state.put_request(&record);
                 }
-                self.stopped_result_with_seq(&proof, sequence)
+                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
             }
             ObserveOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
@@ -965,7 +965,23 @@ impl ExecutorService {
         result
     }
 
-    fn stopped_result_with_seq(&self, proof: &StopProof, sequence: u64) -> serde_json::Value {
+    fn stopped_result_with_seq(
+        &self,
+        request_id: &str,
+        proof: &StopProof,
+        sequence: u64,
+    ) -> serde_json::Value {
+        // The proven leader exit travels beside the stop proof: the
+        // durable process record holds it once inspect proved the
+        // exit, and the coordinator's `Exited` fact cannot satisfy a
+        // status-zero gate without it. Absent stays absent — the
+        // manner already says whether an exit was proven at all.
+        let leader_exit_code = self
+            .state
+            .process(request_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.leader_exit_code);
         json!({
             "status": "stopped",
             "sequence": sequence,
@@ -975,6 +991,7 @@ impl ExecutorService {
                 "incarnation_id": proof.incarnation_id,
                 "manner": proof.manner,
                 "proven_at_unix_seconds": proof.proven_at_unix_seconds,
+                "leader_exit_code": leader_exit_code,
             },
         })
     }
@@ -1014,7 +1031,7 @@ impl ExecutorService {
                 record.state = "stopped".into();
                 let _ = self.state.put_request(&record);
                 let sequence = self.next_sequence(&record.request_id);
-                self.stopped_result_with_seq(&proof, sequence)
+                self.stopped_result_with_seq(&record.request_id, &proof, sequence)
             }
             StopOutcome::StopRequested => json!({"status": "stop_requested"}),
             StopOutcome::Unknown { code, detail } => json!({

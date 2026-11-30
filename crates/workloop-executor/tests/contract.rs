@@ -1676,6 +1676,541 @@ fn a_fifo_out_member_is_refused_before_it_can_block() {
 }
 
 // ---------------------------------------------------------------------
+// #381: git-managed workspaces and the exit-code wire field
+// ---------------------------------------------------------------------
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A digest-bound `taisan.worker.request/2` Coding request pinned at
+/// `base` — the staged `request.json` the workspace rebuild parses
+/// for its pin, exactly what `dispatch_remote` materializes.
+fn v2_request_body(base: &str) -> Vec<u8> {
+    use workloop_core::domain::InvocationRole;
+    use workloop_core::worker_v2::*;
+    let goal = b"build the thing\n";
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: REQUEST_ID.into(),
+        invocation_id: INVOCATION_ID.into(),
+        request_digest: String::new(),
+        store_id: "store-1".into(),
+        work_id: "w-fixture".into(),
+        execution_id: "e-7".into(),
+        role: InvocationRole::Coding,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.into(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "a".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: "ws-w-fixture".into(),
+            mount: "/workspace".into(),
+            read_only: false,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: now_seconds() + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 8,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 20,
+            max_verification_commands: 4,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Coding,
+            protocol_versions: vec![],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::Coding {
+            goal: GoalRef {
+                body_ref: "bodies/goal/g".into(),
+                media_type: "text/markdown".into(),
+                bytes: goal.len() as u64,
+                digest: sha256_hex("goal-v1", goal),
+            },
+            issues: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+        },
+    };
+    request.request_digest = request.digest();
+    request.to_canonical_bytes()
+}
+
+/// Commands bound to the V2 request body: the endpoint binds
+/// `request_digest` at prepare and every later command must carry the
+/// same one, so the fixture identity re-derives it over these bytes.
+fn v2_identity(service: &ExecutorService, body: &[u8]) -> ExecutorIdentity {
+    ExecutorIdentity {
+        installation_id: INSTALLATION.into(),
+        endpoint_id: ENDPOINT.into(),
+        endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+        bound_incarnation_id: service.incarnation().to_string(),
+        request_id: REQUEST_ID.into(),
+        invocation_id: INVOCATION_ID.into(),
+        request_digest: sha256_hex("taisan.test.request", body),
+    }
+}
+
+fn issue_v2(
+    service: &ExecutorService,
+    body: &[u8],
+    op_id: &str,
+    kind: OperationKind,
+    payload: serde_json::Value,
+) -> Result<ExecutorReceiptV1, EnvelopeError> {
+    let command =
+        ExecutorCommandV1::new(v2_identity(service, body), op_id, kind, payload).expect("seal");
+    issue_command(service, &command)
+}
+
+/// The coordinator-exported object closure: one commit under
+/// `refs/taisan/export/base`, shipped as a full (non-thin) bundle —
+/// the bytes a real `source.bundle` item carries.
+fn source_bundle(dir: &Path, name: &str) -> (String, Vec<u8>) {
+    let src = dir.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["config", "user.email", "fixture@example"]);
+    git(&src, &["config", "user.name", "fixture"]);
+    std::fs::write(src.join("seed.txt"), "base").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "base"]);
+    let base = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["update-ref", "refs/taisan/export/base", &base]);
+    let bundle_path = dir.join(format!("{name}.bundle"));
+    git(
+        &src,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            "refs/taisan/export/base",
+        ],
+    );
+    (base, std::fs::read(&bundle_path).unwrap())
+}
+
+/// A `workspace_git` start rebuilds the managed tree from the
+/// `source.bundle` item at the request's pinned head: the bundle
+/// verifies, its recorded tip is the request base, the managed branch
+/// checks out clean there, the bundle itself never lands in the
+/// workspace, and overlay items apply after checkout. The launch env
+/// carries the remote marker the shim reads for the remote handoff.
+#[test]
+fn a_git_workspace_rebuilds_at_the_pinned_head_from_the_bundle() {
+    let dir = test_dir("git-workspace");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+        {
+            "item_id": "overlay",
+            "dest": "workspace",
+            "path": "notes/extra.txt",
+            "digest": item_content_digest(b"extra"),
+            "bytes": 5,
+            "data_b64": workloop_executor::auth::base64_nopad_encode(b"extra"),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+
+    // The managed tree: git-managed, checked out clean at the exact
+    // pinned head, the bundle excluded, overlay items applied.
+    let ws = request_dir.join("workspace");
+    assert!(ws.join(".git").is_dir(), "the workspace is git-managed");
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD"]),
+        base,
+        "HEAD is the request's pinned base"
+    );
+    assert!(
+        git(&ws, &["status", "--porcelain", "--untracked-files=no"]).is_empty(),
+        "the managed checkout's tracked tree is clean"
+    );
+    assert!(ws.join("seed.txt").is_file(), "the base tree materialized");
+    assert!(
+        !ws.join("source.bundle").exists(),
+        "the object transport never lands in the workspace"
+    );
+    assert!(
+        ws.join("notes/extra.txt").is_file(),
+        "overlay items apply after checkout"
+    );
+    assert!(
+        git(&ws, &["remote"]).is_empty() && git(&ws, &["rev-parse", "HEAD"]) == base,
+        "no remotes ride the managed tree"
+    );
+
+    // The remote marker reaches the Worker's scrubbed environment —
+    // the shim keys the remote handoff off it.
+    let envs = port.spawn_envs();
+    assert_eq!(envs.len(), 1);
+    assert!(
+        envs[0]
+            .vars
+            .iter()
+            .any(|(k, v)| k == "TAISAN_REMOTE_INVOCATION" && v == "1"),
+        "the remote marker reaches the worker env"
+    );
+}
+
+/// A start torn after the managed checkout but before the staged
+/// overlay applied leaves a pinned, clean tree — the retry reuses the
+/// checkout but must still lay the staged workspace items, the same
+/// files a clean build produces.
+#[test]
+fn a_reused_torn_start_workspace_reapplies_staged_overlays() {
+    let dir = test_dir("git-torn-reuse");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+        {
+            "item_id": "overlay",
+            "dest": "workspace",
+            "path": "notes/extra.txt",
+            "digest": item_content_digest(b"extra"),
+            "bytes": 5,
+            "data_b64": workloop_executor::auth::base64_nopad_encode(b"extra"),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let prepared_id = receipt.result["prepared_id"].clone();
+
+    // The first start builds the workspace and then dies at spawn —
+    // `known_not_started` returns the record to `prepared`, so the
+    // retry walks the workspace build again.
+    port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start-1",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "known_not_started",
+        "start outcome: {}",
+        receipt.result
+    );
+
+    // The torn state the reuse path exists for: a pinned, clean
+    // checkout whose staged overlay never ran — indistinguishable
+    // from a start torn between checkout and overlay.
+    let ws = request_dir.join("workspace");
+    std::fs::remove_file(ws.join("notes/extra.txt")).unwrap();
+    assert!(
+        git(&ws, &["status", "--porcelain"]).is_empty(),
+        "the torn tree still verifies pinned and clean"
+    );
+
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+    assert!(
+        ws.join("notes/extra.txt").is_file(),
+        "a reused torn tree re-applies the staged overlay"
+    );
+}
+
+/// A staged bundle whose recorded tips do not pin the request's base
+/// is refused at the workspace build — `known_not_started`, never a
+/// workspace rebuilt at a foreign head.
+#[test]
+fn a_bundle_without_the_pinned_base_is_refused() {
+    let dir = test_dir("git-wrong-pin");
+    write_credentials(&dir);
+    let (_base, bundle) = source_bundle(&dir, "source");
+    // The bundle pins *some* commit, but the request names a base the
+    // recorded tips do not carry.
+    let body = v2_request_body(&"0".repeat(40));
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    let service =
+        ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port)).expect("service");
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(receipt.result["status"], "known_not_started");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// The stopped proof carries the leader's proven exit status in the
+/// `proof` member — the coordinator's `Exited` fact reads it, and a
+/// status-zero gate can only count what was recorded.
+#[test]
+fn the_stopped_proof_carries_the_leader_exit_code() {
+    let fx = fixture("exit-code");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    fx.port.exit_all(7);
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(7));
+}
+
+/// A stop proven by `request_stop` carries the leader's proven exit
+/// status just like the observe path — the coordinator's `Exited`
+/// fact reads the durable record, not which operation proved the
+/// stop, and the escalation's inspection may be the first terminal
+/// evidence (a natural exit before any observe ran).
+#[test]
+fn a_request_stop_proof_carries_the_exited_leader_code() {
+    let fx = fixture("exit-code-stop");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    fx.port.exit_all(7);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(7));
+}
+
+/// A leader the escalation ended by signal carries no proven exit
+/// status — absent stays absent, and a status-zero gate can never
+/// count a fabricated code.
+#[test]
+fn a_signaled_leader_proof_records_no_exit_code() {
+    let fx = fixture("exit-code-signaled");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(null));
+}
+
+/// A stop proven by deadline enforcement — not the observe arm —
+/// carries the leader's proven exit status too: a worker that exited
+/// normally before its bound elapsed earns its code on the sweep
+/// path. `manner: signaled` proves the proof came from the
+/// escalation, never the observe arm's `exit`.
+#[test]
+fn a_deadline_enforced_stop_carries_the_exited_leader_code() {
+    let fx = fixture("exit-code-deadline");
+    // Far enough out to start, close enough to expire in-test.
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    // The worker exits normally before the bound elapses; no observe
+    // ran, so the sweep's escalation is the first terminal evidence.
+    fx.port.exit_all(0);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "signaled");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(0));
+}
+
+// ---------------------------------------------------------------------
 // Checkpoint flush self-effect gate
 // ---------------------------------------------------------------------
 

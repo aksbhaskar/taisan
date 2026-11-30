@@ -211,6 +211,36 @@ manifest is separate transfer metadata in a per-Invocation out
 directory. See [handoff manifest custody](handoff-manifest-custody.md)
 for its identity, collection, and acknowledgement rules.
 
+The remote endpoint marks every Worker it launches with
+`TAISAN_REMOTE_INVOCATION=1` in the scrubbed launch environment; only
+under that marker does the remote custody contract apply. The shim
+then sweeps the workspace `artifact.json` manifest and whatever the
+runtime left behind into one produced commit, and rewrites the
+report's `claimed_head` and `continuation.workspace_commit` to that
+commit — the report's head claim names the commit collection
+promotes, so the claim check compares like-for-like, while the
+manifest's embedded `claimed_head` stays the runtime's own head.
+Beside `report.json` the shim writes `out/handoff.json`, the
+`taisan.remote.handoff/1` manifest naming the produced commit and the
+descriptor set the produced tree carries. A local launch never sees
+the marker and keeps the workspace-manifest evidence path; a
+read-only grant sweeps no commit and writes no handoff manifest.
+
+Because the produced commit carries the manifest, a successor run's
+checkout holds the predecessor's bound manifest as tracked content.
+Under the remote marker the shim treats a tracked `artifact.json`
+whose bytes parse as `taisan.worker.artifact/1` as superseded shim
+evidence — the new produced commit carries the current invocation's
+own bound manifest — while any other tracked bytes remain repository
+content it never rewrites (the local `Unfulfillable` collision
+applies unchanged). A produced commit whose only delta over the
+run's expected head is that manifest slot — its add or its
+supersede, still carrying the invocation's own bound manifest — is
+the remote `nothing_produced`, matching the local
+`produced == branch_start` verdict on an empty run; a slot write
+leaving any other bytes is real work the per-artifact verdicts
+judge.
+
 ### Ownership
 
 | Step | Producer | Consumer | Durable record |

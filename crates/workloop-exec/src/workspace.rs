@@ -461,7 +461,7 @@ const RESIDUE_EXCLUDE_PATTERNS: &[&str] = &["__pycache__/", "*.pyc", "*.pyo"];
 /// tmp file, rename, dir fsync. Callers run it only where the `.git`
 /// tree is known safe — after `verify_git_dir_safe` on a reused tree,
 /// or on a staging tree `git init` just produced.
-pub(crate) fn seed_residue_excludes(git_dir: &Path) -> std::io::Result<()> {
+pub fn seed_residue_excludes(git_dir: &Path) -> std::io::Result<()> {
     use std::io::{Read, Write};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let info = git_dir.join("info");
