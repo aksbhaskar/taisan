@@ -59,7 +59,7 @@ use workloop_core::executor::{
     VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1, executor_canonical_json,
     launch_config_digest, verify_command_set_digest,
 };
-use workloop_core::placement::BoundEndpoint;
+use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::worker_v2::WorkerRequestV2;
 
@@ -173,14 +173,16 @@ struct RunMaterial {
 }
 
 /// The material build's two outcomes: the sealed staging inputs, or a
-/// bounded refusal — the staged bundle exceeded the inline-item bound
-/// before a single byte was read or encoded.
+/// deterministic refusal — a task the validator declines (a spent
+/// bound zeroes the per-command timeout) or a bundle over the
+/// inline-item bound re-derives identically on every attempt, so the
+/// refusal mints terminal rather than faulting the pass.
 enum Material {
     Ready(RunMaterial),
-    Oversize {
+    Refused {
         task: VerifyTaskV1,
         launch_config: Value,
-        bundle_bytes: u64,
+        reason: String,
     },
 }
 
@@ -210,11 +212,25 @@ pub fn drive(
         return Ok(());
     };
     let argv_set = &seed.verification_argv;
-    // The run binds the whole declared set index-for-index — a set
-    // containing an empty argv cannot travel (the task validator
-    // refuses it), so a malformed declaration stays pending rather
-    // than silently re-indexing the honest entries.
-    if argv_set.is_empty() || argv_set.iter().any(|a| a.is_empty()) {
+    // An empty declared set settles nothing — no requirement exists
+    // to refuse. A non-empty declaration the wire schema can never
+    // validate (an argv over the element bound, an element over the
+    // string bound, a set over the command bound) fails
+    // `VerifyTaskV1::validate` at mint and lands as a deterministic
+    // terminal refusal — never a silent re-index of honest entries,
+    // never a requirement left pending forever.
+    if argv_set.is_empty() {
+        return Ok(());
+    }
+    // The drive answers to the executor the handoff row pinned —
+    // never the live configuration. A config reload naming a
+    // different endpoint leaves every run pending: the live-run check
+    // below already refuses resumption, and the same pin gates the
+    // mint path so a fresh attempt can never bind the reloaded
+    // endpoint (and terminated markers keep naming the pinned one).
+    if handoff.verification_placement.as_ref().is_some_and(|pin| {
+        pin.target != PlacementTarget::Remote || pin.executor != remote.endpoint.endpoint_id
+    }) {
         return Ok(());
     }
     // Every requirement already carrying terminal evidence for this
@@ -416,17 +432,11 @@ fn mint_run(
     )?;
     let (task, launch_config, refusal) = match material {
         Material::Ready(m) => (m.task, m.launch_config, None),
-        Material::Oversize {
+        Material::Refused {
             task,
             launch_config,
-            bundle_bytes,
-        } => (
-            task,
-            launch_config,
-            Some(format!(
-                "source bundle {bundle_bytes} bytes exceeds the staged-item bound {MAX_VERIFY_BUNDLE_BYTES}"
-            )),
-        ),
+            reason,
+        } => (task, launch_config, Some(reason)),
     };
     let canonical_config = executor_canonical_json(&launch_config)
         .map_err(|e| HandoffError::Transport(format!("launch config: {e}")))?;
@@ -437,7 +447,7 @@ fn mint_run(
         timeout_ms: task.bounds.per_command_timeout_ms,
         output_cap: task.bounds.output_cap_bytes,
         note: refusal.clone(),
-        // An oversize bundle derives identically on every attempt —
+        // A material refusal derives identically on every attempt —
         // the refusal is durable knowledge, not a retryable fault.
         deterministic_refusal: refusal.is_some(),
         ..RunDetail::default()
@@ -526,8 +536,6 @@ fn build_material(
             output_cap_bytes: bounds.1,
         },
     };
-    task.validate()
-        .map_err(|e| HandoffError::PlacementConflict(format!("verify task refused: {e}")))?;
 
     let launch_config = json!({
         "profile_id": remote.profile_id,
@@ -550,6 +558,21 @@ fn build_material(
         "runtime_auth_mount": false,
     });
 
+    // A task the validator declines is a deterministic refusal — a
+    // spent request deadline zeroes the per-command bound, and any
+    // declaration outside the wire bounds (an over-long element or
+    // identity, an over-sized argv or command set, a malformed egress
+    // host) lands here too. The refusal mints terminal instead of
+    // faulting the pass: no retry repairs a bound that can only
+    // shrink further.
+    if let Err(e) = task.validate() {
+        return Ok(Material::Refused {
+            task,
+            launch_config,
+            reason: format!("verify task refused: {e}"),
+        });
+    }
+
     // The produced object closure: one bundle pinning the artifact
     // ref the produced commit is acknowledged under — the endpoint
     // verifies the bundle, imports the pinned commit, and checks it
@@ -559,10 +582,12 @@ fn build_material(
     let bundle_path = stage_source_bundle(layout, handoff, produced, verification_id)?;
     let bundle_bytes = std::fs::metadata(&bundle_path)?.len();
     if bundle_bytes > MAX_VERIFY_BUNDLE_BYTES {
-        return Ok(Material::Oversize {
+        return Ok(Material::Refused {
             task,
             launch_config,
-            bundle_bytes,
+            reason: format!(
+                "source bundle {bundle_bytes} bytes exceeds the staged-item bound {MAX_VERIFY_BUNDLE_BYTES}"
+            ),
         });
     }
     let bundle = std::fs::read(&bundle_path)?;
@@ -832,7 +857,7 @@ fn drive_run(
                 )?;
                 let material = match material {
                     Material::Ready(m) => m,
-                    Material::Oversize { bundle_bytes, .. } => {
+                    Material::Refused { reason, .. } => {
                         return terminal_refused(
                             store,
                             remote,
@@ -841,9 +866,7 @@ fn drive_run(
                             handoff,
                             &seed.verification_argv,
                             recorded,
-                            &format!(
-                                "source bundle {bundle_bytes} bytes exceeds the staged-item bound {MAX_VERIFY_BUNDLE_BYTES}"
-                            ),
+                            &reason,
                         );
                     }
                 };

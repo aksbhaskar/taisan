@@ -30,6 +30,10 @@ use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID;
+use workloop_core::worker_v2::{
+    GoalRef, RequestBase, RequestBudget, RequiredCapabilities, SpecRef, TaskBody,
+    WORKER_REQUEST_V2_FORMAT, WireRepository, WorkerRequestBody, WorkerRequestV2, WorkspaceGrant,
+};
 use workloop_exec::handoff::{self, HandoffLayout, HandoffSeed, artifact_ref};
 use workloop_exec::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use workloop_exec::remote_driver::{ProtocolDriver, RemoteSessionFactory};
@@ -321,9 +325,19 @@ fn limits() -> ExecutorLimits {
 }
 
 fn drive_with(fixture: &Fixture, driver: Arc<ProtocolDriver>) -> RemoteVerifyDrive {
+    drive_with_endpoint(fixture, driver, EXECUTOR)
+}
+
+/// The same drive bound to a caller-named endpoint — a config reload
+/// pointing verification at another executor.
+fn drive_with_endpoint(
+    fixture: &Fixture,
+    driver: Arc<ProtocolDriver>,
+    endpoint_id: &str,
+) -> RemoteVerifyDrive {
     RemoteVerifyDrive {
         port: driver as Arc<dyn RemoteDispatch>,
-        endpoint: bound_endpoint(EXECUTOR),
+        endpoint: bound_endpoint(endpoint_id),
         limits: limits(),
         scratch_root: fixture.root.join("io"),
         profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
@@ -366,6 +380,7 @@ fn result_for(fixture: &Fixture, requirement: &str) -> Option<VerificationResult
 struct Shared {
     script: VecDeque<Value>,
     sent: Vec<ExecutorCommandV1>,
+    opens: usize,
     down: bool,
 }
 
@@ -390,6 +405,7 @@ impl ScriptedFactory {
             shared: Arc::new(Mutex::new(Shared {
                 script: script.into(),
                 sent: Vec::new(),
+                opens: 0,
                 down,
             })),
         };
@@ -410,6 +426,10 @@ impl ScriptedFactory {
     fn sent(&self) -> Vec<ExecutorCommandV1> {
         self.shared.lock().unwrap().sent.clone()
     }
+
+    fn opens(&self) -> usize {
+        self.shared.lock().unwrap().opens
+    }
 }
 
 impl RemoteSessionFactory for ScriptedFactory {
@@ -418,11 +438,13 @@ impl RemoteSessionFactory for ScriptedFactory {
         _endpoint: &BoundEndpoint,
         _now_unix_ms: i64,
     ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError> {
-        if self.shared.lock().unwrap().down {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.down {
             return Err(RemoteDispatchError::Unavailable {
                 detail: "endpoint session refused".into(),
             });
         }
+        shared.opens += 1;
         Ok(Box::new(ScriptedTransport {
             incarnation: self.incarnation.lock().unwrap().clone(),
             capabilities: vec!["artifact_verification".to_string()],
@@ -667,6 +689,86 @@ fn drive(fixture: &Fixture, remote: &RemoteVerifyDrive) {
         NOW,
     )
     .unwrap();
+}
+
+/// A stored v2 request body for the fixture's request — the wire
+/// deadline `verification_bounds` clamps the per-command timeout to.
+fn save_v2_body(fixture: &Fixture, deadline_unix_seconds: i64) {
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut wire = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: fixture.handoff.request_id.clone(),
+        invocation_id: fixture.handoff.invocation_id.0.clone(),
+        request_digest: String::new(),
+        store_id: fixture.store.transact(|tx| tx.store_id()).unwrap().0,
+        work_id: fixture.seed.work_id.0.clone(),
+        execution_id: fixture.handoff.execution_id.0.clone(),
+        role: InvocationRole::Coding,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: fixture.base.clone(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: fixture
+                .store
+                .transact(|tx| tx.spec(&fixture.seed.work_id, Some(1)))
+                .unwrap()
+                .unwrap()
+                .digest,
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", fixture.seed.work_id.0),
+            mount: "/workspace".into(),
+            read_only: false,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Coding,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::Coding {
+            goal: GoalRef {
+                body_ref: "goal-1".into(),
+                media_type: "text/markdown".into(),
+                bytes: 4,
+                digest: "0".repeat(64),
+            },
+            issues: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+        },
+    };
+    wire.request_digest = wire.digest();
+    fixture
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: fixture.handoff.request_id.clone(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: wire.to_canonical_bytes(),
+                    body_digest: wire.digest(),
+                },
+            })
+        })
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------
@@ -1341,5 +1443,159 @@ fn a_retried_acknowledge_does_not_duplicate_evidence() {
         "a retried record lands no duplicate evidence rows"
     );
     assert!(matches!(rows[0].result, VerificationOutcome::Inconclusive));
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
+// Placement pin on the mint path (INV-010, shadow verdict F1): the
+// drive answers to the executor the row pinned — a config reload
+// naming another endpoint leaves every run pending, never mints under
+// the reloaded one.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_reloaded_endpoint_never_retargets_the_pin() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("reloaded", argv_set.clone(), vec![]);
+
+    // Fresh artifact, executor-b drive: the pin never lets the
+    // reloaded endpoint open a session, let alone mint an attempt.
+    let (driver_b, factory_b) = ScriptedFactory::up(vec![prepared()]);
+    drive(
+        &fixture,
+        &drive_with_endpoint(&fixture, driver_b, "executor-b"),
+    );
+    assert!(
+        runs(&fixture).is_empty(),
+        "no attempt mints under a foreign endpoint"
+    );
+    assert_eq!(
+        factory_b.opens(),
+        0,
+        "no session opens toward the foreign endpoint"
+    );
+
+    // The pinned executor runs to a refused terminal on executor-a.
+    let (driver_a, factory_a) = ScriptedFactory::up(vec![json!({
+        "status": "refused",
+        "reason": "capability_missing",
+    })]);
+    drive(&fixture, &drive_with(&fixture, driver_a));
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused");
+    assert_eq!(run.endpoint_id, EXECUTOR);
+    assert_eq!(factory_a.opens(), 1);
+
+    // A reload to executor-b leaves even the terminal row untouched —
+    // no fresh attempt binds the reloaded endpoint.
+    let (driver_b2, factory_b2) = ScriptedFactory::up(vec![]);
+    drive(
+        &fixture,
+        &drive_with_endpoint(&fixture, driver_b2, "executor-b"),
+    );
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "no second attempt mints under the reloaded endpoint"
+    );
+    assert_eq!(factory_b2.opens(), 0);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
+// Bounded material (INV-006, shadow verdict F2): a declaration the
+// wire schema can never validate stays pending — no session, no run —
+// and a spent request deadline mints a terminal refused run with
+// bounded markers instead of faulting the pass.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_declaration_outside_the_wire_bounds_is_refused() {
+    let assert_refused = |fixture: &Fixture| {
+        let run = runs(fixture).pop().expect("a run row exists");
+        assert_eq!(run.phase, "refused");
+        let detail = run.detail.as_deref().unwrap();
+        assert!(
+            detail.contains("\"deterministic_refusal\":true"),
+            "an unvalidatable declaration is durable knowledge: {detail}"
+        );
+        let marker = handoff::placement_bound_marker(EXECUTOR);
+        let result = result_for(fixture, "verification_argv[0]").unwrap();
+        assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+        assert_eq!(result.environment_digest, marker);
+        assert!(
+            result.output.contains("terminated unproven"),
+            "the bounded marker output: {}",
+            result.output
+        );
+    };
+
+    // An argv element over the string bound.
+    let fixture_long = fixture("decl-long", vec![vec!["x".repeat(4097)]], vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    drive(&fixture_long, &drive_with(&fixture_long, driver.clone()));
+    assert_refused(&fixture_long);
+    // The refusal is deterministic — a second pass mints nothing,
+    // opens no session, and duplicates no evidence row.
+    drive(&fixture_long, &drive_with(&fixture_long, driver.clone()));
+    assert_eq!(runs(&fixture_long).len(), 1);
+    assert_eq!(factory.opens(), 1);
+    let rows = fixture_long
+        .store
+        .transact(|tx| tx.verification_results(&fixture_long.handoff.artifact_id))
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no duplicate marker rows");
+    let _ = std::fs::remove_dir_all(&fixture_long.root);
+
+    // An argv over the element bound.
+    let fixture_many = fixture(
+        "decl-many",
+        vec![(0..65).map(|i| format!("arg{i}")).collect()],
+        vec![],
+    );
+    let (driver2, _factory2) = ScriptedFactory::up(vec![prepared()]);
+    drive(&fixture_many, &drive_with(&fixture_many, driver2));
+    assert_refused(&fixture_many);
+    let _ = std::fs::remove_dir_all(&fixture_many.root);
+}
+
+#[test]
+fn a_spent_deadline_records_a_bounded_refusal() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("spent-deadline", argv_set.clone(), vec![]);
+    // The wire deadline already passed: the per-command bound clamps
+    // to zero and no validator accepts the task — the drive records
+    // the bounded refusal instead of faulting the sweep pass.
+    save_v2_body(&fixture, NOW - 10);
+
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused");
+    let detail = run.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("\"deterministic_refusal\":true"),
+        "a spent deadline is durable knowledge, not a retryable fault: {detail}"
+    );
+    let marker = handoff::placement_bound_marker(EXECUTOR);
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    assert_eq!(result.environment_digest, marker);
+    assert!(
+        result.output.contains("terminated unproven"),
+        "the bounded marker output: {}",
+        result.output
+    );
+
+    // The refusal is deterministic — a second pass mints no attempt,
+    // opens no session, and duplicates no evidence row.
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    assert_eq!(runs(&fixture).len(), 1);
+    assert_eq!(factory.opens(), 1, "only the first pass's session exists");
+    let rows = fixture
+        .store
+        .transact(|tx| tx.verification_results(&fixture.handoff.artifact_id))
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no duplicate marker rows");
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
