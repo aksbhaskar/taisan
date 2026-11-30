@@ -150,10 +150,15 @@ plan masking the state root, and spawns through `ProcessControlPort`.
 When the launch config declares `workspace_git`, the managed
 `workspace/` is rebuilt rather than copied: the staged
 `source.bundle` item verifies (`git bundle verify`), its recorded
-tips must pin the request's expected head (`<sha> refs/taisan/export/base`),
-the objects fetch in, and the managed branch `work/<work_id>` checks
-out at exactly that head — a bundle whose tips do not carry the pin is
-refused `known_not_started` before any spawn. The bundle itself never
+tips must pin the request base (`<base sha> refs/taisan/export/base`)
+and — when the request's expected head differs from base — the head
+under the task-role ref (`refs/taisan/export/predecessor` for Fix,
+`artifact` for InvariantCheck, `review-head` for CodeReview; a Coding
+request's head is the base pin itself, so it carries no separate
+head ref), the objects fetch in, and the managed branch
+`work/<work_id>` checks out at exactly that head — a bundle whose
+tips do not carry the pins is refused `known_not_started` before any
+spawn. The bundle itself never
 lands in the workspace; overlay items apply after checkout as
 untracked files. The spawned Worker's scrubbed environment carries
 `TAISAN_REMOTE_INVOCATION=1`, the marker under which the Worker
