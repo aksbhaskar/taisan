@@ -2360,6 +2360,7 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
+            review_arm: Default::default(),
         }
     }
 

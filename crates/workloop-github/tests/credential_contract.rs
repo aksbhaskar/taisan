@@ -82,6 +82,7 @@ fn config_with(actors: Vec<RoleBinding>) -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

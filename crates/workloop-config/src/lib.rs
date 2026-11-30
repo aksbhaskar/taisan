@@ -24,6 +24,7 @@ use workloop_core::identity::{
 use workloop_core::placement::{
     BoundEndpoint, PLACEMENT_SCHEMA_VERSION, PlacementPolicy, PlacementTarget, TRANSPORT_KINDS,
 };
+use workloop_core::review_arm::ReviewArmConfig;
 use workloop_core::work::{HostTemplate, WorkloopConfig};
 use workloop_selector::SelectionPolicy;
 
@@ -213,6 +214,11 @@ pub struct Installation {
     /// Retention sweep policy; absent means the approved defaults.
     #[serde(default)]
     pub retention: Option<RetentionConfig>,
+    /// Review-arming knobs (`docs/review-arming.md` D6/D7, #310): the
+    /// dispatch-side debounce window, the deferred-arm revisit cadence,
+    /// and the per-change arm bound. Absent means the approved defaults.
+    #[serde(default)]
+    pub review_arm: Option<ReviewArmConfig>,
     /// Alternate admission: the selector policy the `propose` path is
     /// bound to, held as the raw JSON it was written as. The shape is
     /// parsed at the selector boundary (`selection_policy`), never
@@ -744,6 +750,7 @@ fn load_or_create_with(
         policy: None,
         loop_config: None,
         retention: None,
+        review_arm: None,
         selector: None,
         placement: None,
     };
@@ -1274,6 +1281,7 @@ impl Installation {
             budget: self.budget.clone().unwrap_or_default(),
             policy: self.policy.clone().unwrap_or_default(),
             placement: self.executor_placement(),
+            review_arm: self.review_arm.clone().unwrap_or_default(),
         })
     }
 

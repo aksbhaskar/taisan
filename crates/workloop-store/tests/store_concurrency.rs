@@ -193,6 +193,7 @@ fn preview_fails_fast_under_held_write_lock() {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     };
     // `Submit` allocates sequence and IDs inside the pass — the first
     // write the deferred transaction attempts cannot upgrade while A

@@ -67,6 +67,7 @@ fn config() -> WorkloopConfig {
         },
         budget: workloop_core::domain::ExecutionBudget::default(),
         policy: workloop_core::domain::WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

@@ -16,13 +16,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use workloop_core::domain::{ProcessIdentity, sha256_hex};
+use workloop_core::domain::{ExecutionId, InvocationId, ProcessIdentity, sha256_hex};
 use workloop_core::executor::{
     CollectionEntry, MAX_RECEIPT_BYTES, RemoteHandoffV1, collection_digest, item_content_digest,
 };
+use workloop_core::identity::HostInstanceId;
 use workloop_core::ports::{ProcessControlPort, ProcessEvidence, SpawnError};
+use workloop_core::provenance::{
+    ClassificationContext, EffectClass, ObservedMutation, WriterAssertions,
+    checkpoint_effect_digest, classify_mutation,
+};
 use workloop_core::worker::IsolationProfile;
-use workloop_exec::{adapter, bounded, containment, isolation};
+use workloop_core::worker_v2::WorkerRequestV2;
+use workloop_exec::{adapter, bounded, containment, isolation, self_effect};
 
 use crate::state::{
     CollectionItemRecord, CollectionRecord, EndpointState, ProcessRecord, RequestRecord,
@@ -1724,6 +1730,61 @@ impl Runner {
                 detail: format!("object bundle: {e}"),
             };
         }
+        // The settle-path checkpoint flush is the lane's own write into
+        // the durable collection — stamp it under the request dir (lane
+        // state, never Worker-writable) so an adopting provenance
+        // consumer proves the flush `own` rather than failing closed
+        // `unverifiable` into the hold the stamp exists to prevent.
+        // A replayed collect re-stamps the same subject and digest.
+        if let Some((_, checkpoint)) = items.iter().find(|(i, _)| i.item_id == "checkpoint.json") {
+            let request_bytes = match std::fs::read(self.prepared_request(record)) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return CollectOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("staged request body: {e}"),
+                    };
+                }
+            };
+            let request: WorkerRequestV2 = match serde_json::from_slice(&request_bytes) {
+                Ok(request) => request,
+                Err(e) => {
+                    return CollectOutcome::Invalid {
+                        code: "collection_invalid",
+                        detail: format!("staged request body refused: {e}"),
+                    };
+                }
+            };
+            if request.invocation_id != record.invocation_id {
+                return CollectOutcome::Invalid {
+                    code: "collection_invalid",
+                    detail: "staged request body names a foreign Invocation".into(),
+                };
+            }
+            let stamp_dir = dir.join(self_effect::SELF_EFFECT_DIR);
+            let stamp_authority = match self_effect::load_or_create_authority(self.state.root()) {
+                Ok(authority) => authority,
+                Err(e) => {
+                    return CollectOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("self-effect authority: {e}"),
+                    };
+                }
+            };
+            if let Err(e) = self_effect::stamp_checkpoint(
+                &stamp_dir,
+                &stamp_authority,
+                &ExecutionId(request.execution_id.clone()),
+                &InvocationId(request.invocation_id.clone()),
+                &record.invocation_id,
+                checkpoint,
+            ) {
+                return CollectOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("self-effect stamp: {e}"),
+                };
+            }
+        }
         if let Err(e) = self.state.put_collection(&record.request_id, &collection) {
             return CollectOutcome::Unknown {
                 code: "unavailable",
@@ -1754,6 +1815,11 @@ impl Runner {
             // an over-budget body is refused before it is buffered.
             match read_bounded_file(&path, INLINE_COLLECT_BUDGET.saturating_sub(total)) {
                 Ok(body) => {
+                    if item.item_id == "checkpoint.json"
+                        && let Err(outcome) = self.checkpoint_flush_gate(record, &dir, &body)
+                    {
+                        return outcome;
+                    }
                     total += body.len() as u64;
                     with_bodies.push((item.clone(), body));
                 }
@@ -1783,6 +1849,86 @@ impl Runner {
             collection_digest: collection.collection_digest.clone(),
             items: with_bodies,
         }
+    }
+
+    /// Serve-time adoption gate for the checkpoint flush: the retained
+    /// body is classified against the lane's self-effect stamp. Only an
+    /// `own` classification serves the checkpoint — a missing, corrupt,
+    /// or non-binding stamp fails closed `collection_invalid`, the hold
+    /// the stamp exists to prevent, rather than serving unverifiable
+    /// bytes under the recorded digest.
+    fn checkpoint_flush_gate(
+        &self,
+        record: &RequestRecord,
+        dir: &Path,
+        body: &[u8],
+    ) -> Result<(), CollectOutcome> {
+        let stamp_dir = dir.join(self_effect::SELF_EFFECT_DIR);
+        let subject = format!("checkpoint:{}", record.invocation_id);
+        // A stamp directory only ever exists where collect wrote one —
+        // a legacy record predating stamps has none. The endpoint's key
+        // lives at the state root, shared by every request's stamps;
+        // when either is absent the placeholder authority the stamp
+        // can never verify against keeps the outcome fail-closed.
+        let (authority, stamp) = if stamp_dir.is_dir() {
+            let authority = self_effect::load_authority(self.state.root())
+                .map_err(|e| CollectOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("self-effect authority: {e}"),
+                })?
+                .unwrap_or_else(self_effect::placeholder_authority);
+            let stamp = self_effect::read_stamp(&stamp_dir, &subject).map_err(|e| {
+                CollectOutcome::Invalid {
+                    code: "collection_invalid",
+                    detail: format!("checkpoint flush stamp refused: {e}"),
+                }
+            })?;
+            (authority, stamp)
+        } else {
+            (self_effect::placeholder_authority(), None)
+        };
+        let request_bytes =
+            std::fs::read(self.prepared_request(record)).map_err(|e| CollectOutcome::Unknown {
+                code: "unavailable",
+                detail: format!("staged request body: {e}"),
+            })?;
+        let request: WorkerRequestV2 =
+            serde_json::from_slice(&request_bytes).map_err(|e| CollectOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!("staged request body refused: {e}"),
+            })?;
+        if request.invocation_id != record.invocation_id {
+            return Err(CollectOutcome::Invalid {
+                code: "collection_invalid",
+                detail: "staged request body names a foreign Invocation".into(),
+            });
+        }
+        let installation = HostInstanceId::trusted(record.installation_id.clone());
+        let execution_id = ExecutionId(request.execution_id.clone());
+        let invocation_id = InvocationId(request.invocation_id.clone());
+        let classified = classify_mutation(
+            &ClassificationContext {
+                installation: &installation,
+                execution_id: &execution_id,
+                invocation_id: &invocation_id,
+                self_effects: &authority,
+                lane_runs: &[],
+            },
+            &ObservedMutation {
+                subject: subject.clone(),
+                effect_digest: checkpoint_effect_digest(body),
+                self_effect: stamp,
+                authenticated_writer: None,
+                assertions: WriterAssertions::default(),
+            },
+        );
+        if classified.class != EffectClass::Own {
+            return Err(CollectOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!("checkpoint flush is unverifiable: {}", classified.reason),
+            });
+        }
+        Ok(())
     }
 
     /// `git bundle create` of the managed work branch — the produced

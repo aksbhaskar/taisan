@@ -94,6 +94,7 @@ fn config(adapter: &str) -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

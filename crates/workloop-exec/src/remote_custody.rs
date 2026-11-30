@@ -21,6 +21,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use workloop_core::domain::{ExecutionId, InvocationId};
 use workloop_core::executor::{
     CollectionEntry, ExecutorTransferV1, TransferItemV1, collection_digest, item_content_digest,
     transfer_id_is_valid,
@@ -91,6 +92,10 @@ pub struct CustodyLayout {
     pub custody_root: PathBuf,
     /// The transfer area holding this executor's staged bodies.
     pub transfers: TransferStore,
+    /// The endpoint's self-effects directory — the same installation-held
+    /// key directory `RemotePrepareLayout::self_effects` points at, so
+    /// prepare receipts and checkpoint flushes mint under one authority.
+    pub self_effects: PathBuf,
 }
 
 /// Why a custody step refused.
@@ -259,6 +264,27 @@ pub fn assemble_collection(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+    }
+
+    // The settle-path checkpoint flush is the lane's own write into the
+    // durable collection — stamp it in the endpoint's self-effects
+    // directory so an adopting provenance consumer proves the flush
+    // `own` rather than failing closed `unverifiable` into the hold the
+    // stamp exists to prevent. Re-assembly re-stamps the same subject
+    // and digest.
+    if let Some(checkpoint) = items.iter().find(|i| i.item_id == "checkpoint") {
+        let stamp_dir = &layout.self_effects;
+        let stamp_authority = crate::self_effect::load_or_create_authority(stamp_dir)
+            .map_err(|e| fault(format!("self-effect authority: {e}")))?;
+        crate::self_effect::stamp_checkpoint(
+            stamp_dir,
+            &stamp_authority,
+            &ExecutionId(request.execution_id.clone()),
+            &InvocationId(request.invocation_id.clone()),
+            &request.invocation_id,
+            &checkpoint.body,
+        )
+        .map_err(|e| fault(format!("self-effect stamp: {e}")))?;
     }
 
     let entries: Vec<CollectionEntry> = items
@@ -446,10 +472,15 @@ pub const MAX_CLEANUP_ATTEMPTS: u32 = 5;
 /// collection's custody pinned — the workspace, the io tree, staged
 /// transfer bodies, scratch — and only those paths are ever removed.
 /// Each pass attempts every pending path; a crash resumes the
-/// journal; `MAX_CLEANUP_ATTEMPTS` bounds total passes.
+/// journal; `MAX_CLEANUP_ATTEMPTS` bounds total passes. On
+/// completion the checkpoint self-effect stamp binding
+/// `invocation_id` is released — the remote counterpart of
+/// `release_receipt`'s stamp removal on the local path — so a
+/// stamp never outlives the checkpoint body it binds.
 pub fn cleanup_after_ack(
     layout: &CustodyLayout,
     request_id: &str,
+    invocation_id: &str,
     collection_id: &str,
     paths: &[PathBuf],
 ) -> Result<CleanupOutcome, CustodyError> {
@@ -526,6 +557,14 @@ pub fn cleanup_after_ack(
     }
     journal.pending = still_pending;
     if journal.pending.is_empty() {
+        // Release the stamp before the journal: a crash here leaves a
+        // recorded cleanup that a replay still completes, while a
+        // stamp removed after the journal could linger orphaned.
+        // `remove_stamp` is idempotent — a replayed pass is a no-op.
+        crate::self_effect::remove_stamp(
+            &layout.self_effects,
+            &format!("checkpoint:{invocation_id}"),
+        );
         let _ = std::fs::remove_file(&journal_file);
         // A first-pass completion never wrote the journal — the
         // cleanup dir may not exist to fsync; the fsync matters only

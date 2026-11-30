@@ -236,6 +236,7 @@ fn config_with(declared: BTreeSet<HostCapability>, host_write: bool) -> Workloop
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

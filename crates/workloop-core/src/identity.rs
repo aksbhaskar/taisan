@@ -21,7 +21,7 @@ use std::fmt;
 
 const MAX_ID_LEN: usize = 512;
 
-fn check_opaque(kind: &str, value: &str) -> Result<(), String> {
+pub(crate) fn check_opaque(kind: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{kind}: must not be empty"));
     }

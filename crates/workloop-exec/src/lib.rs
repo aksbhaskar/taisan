@@ -25,5 +25,6 @@ pub mod remote_transfer;
 pub mod report_v2;
 pub mod request_v2;
 pub mod scripted;
+pub mod self_effect;
 pub mod supervisor;
 pub mod workspace;

@@ -120,6 +120,7 @@ fn config_with(host_write: bool) -> WorkloopConfig {
             ..ExecutionBudget::default()
         },
         policy: WorkPolicy::default(),
+        review_arm: Default::default(),
     }
 }
 

@@ -18,6 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use workloop_core::domain::{ExecutionId, InvocationId, sha256_hex};
 use workloop_core::executor::{
     ExecutorIdentity, ExecutorLimits, ExecutorTransferV1, RemoteHandoffV1, TransferItemV1,
 };
@@ -115,6 +116,13 @@ pub struct RemotePrepareLayout {
     pub io_root: PathBuf,
     /// Bounded scratch for the workspace staging build.
     pub scratch: PathBuf,
+    /// The endpoint's self-effects directory: the installation-held key
+    /// plus every lane self-effect stamp this endpoint writes. Every
+    /// remote write path is configured with the same directory, so a
+    /// stamp minted at prepare verifies under the same authority an
+    /// adopting consumer loads anywhere on this endpoint — never a
+    /// worker-writable path.
+    pub self_effects: PathBuf,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, PrepareError> {
@@ -586,16 +594,18 @@ pub fn prepare_remote(
     let receipt_path = layout
         .scratch
         .join(format!("prepared-{}.json", request.work_id));
+    let stamp_subject = format!("remote-workspace:ws-{}/receipt", request.work_id);
     let receipt = PrepareReceipt {
         request_digest: request.request_digest.clone(),
         work_id: request.work_id.clone(),
         head: head.clone(),
         branch: branch.clone(),
     };
-    let existing = match std::fs::read(&receipt_path) {
-        Ok(raw) => serde_json::from_slice::<PrepareReceipt>(&raw).ok(),
-        Err(_) => None,
-    };
+    let receipt_bytes = serde_json::to_vec(&receipt).expect("receipt serializes");
+    let existing_raw = std::fs::read(&receipt_path).ok();
+    let existing = existing_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_slice::<PrepareReceipt>(raw).ok());
     let reuse = existing.as_ref().is_some_and(|r| {
         r.request_digest == receipt.request_digest
             && r.work_id == receipt.work_id
@@ -636,15 +646,49 @@ pub fn prepare_remote(
         std::fs::rename(&staging, &final_ws)
             .map_err(|e| fault(format!("publish workspace: {e}")))?;
         fsync_dir(&layout.workspace_root)?;
+        // A stamp only ever binds the receipt bytes durable at the
+        // receipt path: drop the stamp asserting earlier bytes before
+        // the new receipt commits, then stamp what is on disk — a
+        // crash in this window leaves an honest unverifiable hold,
+        // never a false binding.
+        crate::self_effect::remove_stamp(&layout.self_effects, &stamp_subject);
         let tmp = receipt_path.with_extension("tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec(&receipt).expect("receipt serializes"),
-        )
-        .map_err(|e| fault(format!("write receipt: {e}")))?;
+        std::fs::write(&tmp, &receipt_bytes).map_err(|e| fault(format!("write receipt: {e}")))?;
         std::fs::rename(&tmp, &receipt_path).map_err(|e| fault(format!("rename receipt: {e}")))?;
         fsync_dir(&layout.scratch)?;
     }
+
+    // The executor's own prepare receipt carries a verifiable
+    // self-effect stamp — the remote-side counterpart of the local
+    // workspace receipt's stamp — so an adopting provenance consumer
+    // proves this lane write `own` instead of failing closed
+    // `unverifiable`. Stamping is idempotent: a replayed prepare
+    // re-binds the same receipt bytes under the same request identity.
+    // The remote receipt is its own schema: the `remote-workspace:`
+    // subject and `self-effect-remote-prepare-receipt-v1` tag can never
+    // collide with the local `workspace:` receipt's stamp in a shared
+    // self-effects directory or mislead a verifier about which encoding
+    // the stamp binds. A reused receipt stamps the durable bytes on
+    // disk, not the re-serialized copy — the stamp never claims bytes
+    // other than the durable effect.
+    let stamped_receipt_bytes = match existing_raw {
+        Some(raw) if reuse => raw,
+        _ => receipt_bytes,
+    };
+    let stamp_authority = crate::self_effect::load_or_create_authority(&layout.self_effects)
+        .map_err(|e| fault(format!("self-effect authority: {e}")))?;
+    crate::self_effect::stamp_effect(
+        &layout.self_effects,
+        &stamp_authority,
+        &ExecutionId(request.execution_id.clone()),
+        &InvocationId(request.invocation_id.clone()),
+        &stamp_subject,
+        &sha256_hex(
+            "self-effect-remote-prepare-receipt-v1",
+            &stamped_receipt_bytes,
+        ),
+    )
+    .map_err(|e| fault(format!("self-effect stamp: {e}")))?;
 
     // The io tree: request.json read-only, input bodies materialized
     // read-only under their declared names, out/ fresh and writable.
