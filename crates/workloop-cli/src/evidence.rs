@@ -151,18 +151,34 @@ fn usage(kind: CommandKind, actor: &str, message: &str) -> i32 {
 
 /// Emit a store-class refusal for a read-only evidence query whose
 /// resolved `--db` names no existing store — a missing path, a
-/// non-regular file, a non-database file, or an unversioned
-/// database, all of which `SqliteStore::open` would bootstrap into a
-/// fresh `store_id`/`history_epoch` answering with a successful empty
-/// export from a nonexistent installation. The caller checks before
-/// open and fails closed instead. Diagnostics name the flag, never
-/// the resolved host path: the contract bars host paths from
-/// reason messages on this surface.
+/// non-regular file, or a bootstrap-eligible file (version-0 with no
+/// user tables), all of which `SqliteStore::open` would bootstrap
+/// into a fresh `store_id`/`history_epoch` answering with a
+/// successful empty export from a nonexistent installation. The
+/// caller checks before open and fails closed instead. Diagnostics
+/// name the flag, never the resolved host path: the contract bars
+/// host paths from reason messages on this surface.
 pub fn missing_store(kind: CommandKind, actor_label: &str) -> i32 {
     error(
         Some(command(kind, actor_label)),
         ErrorCode::StoreUnavailable,
         "the --db path names no existing store; evidence queries never create a store",
+    )
+}
+
+/// Emit a store-class refusal for a read-only evidence query whose
+/// resolved `--db` names a file the probe cannot read — a
+/// non-database, a permission failure, or a store whose lock cannot
+/// be waited out. The refusal reports the file as unreadable without
+/// claiming whether a store exists; routing it to `open` would
+/// either fail the same way or, for a bootstrap-eligible file held
+/// behind a transient lock, mint a store. Diagnostics name the flag,
+/// never the resolved host path.
+pub fn unreadable_store(kind: CommandKind, actor_label: &str) -> i32 {
+    error(
+        Some(command(kind, actor_label)),
+        ErrorCode::StoreUnavailable,
+        "the --db path cannot be read as an existing store; evidence queries never create a store",
     )
 }
 

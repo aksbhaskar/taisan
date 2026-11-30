@@ -304,6 +304,26 @@ pub enum RunLeaseGrant {
     Reclaimed { previous_pid: i32 },
 }
 
+/// What the read-only gate probe (`SqliteStore::store_probe`) learns
+/// about a `--db` candidate without mutating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreProbe {
+    /// The file already is (or claims to be) a store: a nonzero
+    /// `user_version` stamp, or a version-0 database still carrying
+    /// user tables — the pre-v1 archive shape `open` refuses as
+    /// unsupported rather than bootstrapping. Route it to `open`,
+    /// whose format gate classifies it before any mutating pragma.
+    Existing,
+    /// `open` would bootstrap this file: a version-0 database with no
+    /// user tables — the exact shape `init`'s gate reads as a fresh
+    /// store candidate (an empty file included). Refuse it.
+    BootstrapEligible,
+    /// The probe could not open the file or read its stamp (a
+    /// non-database, a permission failure, or a lock it could not
+    /// wait out): nothing is proven about it.
+    Unreadable,
+}
+
 impl SqliteStore {
     pub fn open(path: &std::path::Path, capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
@@ -316,27 +336,37 @@ impl SqliteStore {
         Self::init(conn, capacity)
     }
 
-    /// Read-only probe: `Some(version)` when `path` names a SQLite
-    /// database carrying a nonzero `user_version` stamp — the marker
-    /// `init`'s format gate reads to decide whether a file already is
-    /// a store. `None` for a missing path, a non-database file, or an
-    /// unversioned database (an empty file included — every
-    /// bootstrap-eligible shape). No bootstrap, no WAL pragma, no
-    /// schema writes. A stamp outside `1..=FORMAT_VERSION` still
-    /// answers `Some`: the caller routes the file through `open`,
-    /// whose format gate refuses a newer or foreign-stamped file
-    /// before any mutating pragma — never a bootstrap.
-    pub fn stamped_store_version(path: &std::path::Path) -> Option<i64> {
-        let conn = Connection::open_with_flags(
+    /// Read-only probe for the missing-store gate: classify `path` by
+    /// the same markers `init`'s format gate reads — the
+    /// `user_version` stamp and, for a version-0 file, whether any
+    /// user tables remain. No bootstrap, no WAL pragma, no schema
+    /// writes.
+    pub fn store_probe(path: &std::path::Path) -> StoreProbe {
+        let Ok(conn) = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        conn.busy_timeout(BUSY_TIMEOUT).ok()?;
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .ok()?;
-        (version != 0).then_some(version)
+        ) else {
+            return StoreProbe::Unreadable;
+        };
+        if conn.busy_timeout(BUSY_TIMEOUT).is_err() {
+            return StoreProbe::Unreadable;
+        }
+        let Ok(version) = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) else {
+            return StoreProbe::Unreadable;
+        };
+        if version != 0 {
+            return StoreProbe::Existing;
+        }
+        match conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+            [],
+            |r| r.get::<_, bool>(0),
+        ) {
+            Ok(true) => StoreProbe::Existing,
+            Ok(false) => StoreProbe::BootstrapEligible,
+            Err(_) => StoreProbe::Unreadable,
+        }
     }
 
     fn init(conn: Connection, capacity: u32) -> Result<Self, StoreError> {

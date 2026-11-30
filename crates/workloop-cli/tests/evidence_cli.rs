@@ -1160,14 +1160,22 @@ fn missing_db_fails_closed_without_creating_a_store() {
     );
 
     // A file that is not a database at all is refused the same way:
-    // the stamp probe cannot read a version, so the file never
-    // reaches `open` (#546).
+    // the probe cannot read it, so the file never reaches `open` —
+    // but the refusal reports unreadable, not absent (#546).
     std::fs::write(&db, b"this is not a sqlite database").unwrap();
     let bytes_before = std::fs::read(&db).unwrap();
     let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
     assert_eq!(output.status.code(), Some(4));
     let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read"),
+        "an unreadable file is not misreported as absent: {}",
+        env["reason"]["message"]
+    );
     assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
 
     // A file stamped NEWER than this build exists — it must not be
@@ -1235,6 +1243,35 @@ fn missing_db_fails_closed_without_creating_a_store() {
     assert_eq!(output.status.code(), Some(4));
     let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(env["reason"]["code"], "store");
+
+    // A version-0 database still carrying user tables is the pre-v1
+    // archive shape `open` refuses as UnsupportedFormat — an
+    // existing database, not a bootstrap candidate. The gate routes
+    // it to `open`, which reports the real class instead of a false
+    // "no existing store" (#546).
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE archive_t(x);").unwrap();
+    }
+    let bytes_before = std::fs::read(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unversioned"),
+        "a table-bearing version-0 file is a pre-v1 archive, not absent: {}",
+        env["reason"]["message"]
+    );
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes_before,
+        "the format gate refuses before WAL or bootstrap touches the file"
+    );
 }
 
 /// A populated store held open by a live WAL connection is still a
@@ -1268,6 +1305,42 @@ fn live_wal_store_is_not_refused_as_absent() {
     assert_eq!(
         env["reason"]["code"], "store",
         "a store under a blocking writer fails honest, not absent: {env}"
+    );
+}
+
+/// A regular file the probe cannot open at all — mode 000 on a
+/// readable database — is refused as unreadable, not reported as
+/// absent: the store it might hold is never claimed missing, and
+/// `open` is never given a chance to mint into a file it also could
+/// not read (#546).
+#[cfg(unix)]
+#[test]
+fn unreadable_db_fails_closed_without_claiming_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: mode 000 does not deny root");
+        return;
+    }
+    let root = root("unreadable-db");
+    let db = root.join("workloop.db");
+    // A valid database so permission is the only failure mode.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    }
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read"),
+        "an unreadable --db is not misreported as absent: {}",
+        env["reason"]["message"]
     );
 }
 

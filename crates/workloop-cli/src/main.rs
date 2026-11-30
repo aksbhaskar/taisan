@@ -33,7 +33,7 @@ use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 #[cfg(test)]
 use workloop_github::fixture::FixtureGithub;
 use workloop_store::retention::PlanBounds;
-use workloop_store::sqlite::SqliteStore;
+use workloop_store::sqlite::{SqliteStore, StoreProbe};
 
 #[derive(Parser)]
 #[command(
@@ -572,21 +572,31 @@ fn run(cli: Cli) -> i32 {
         .unwrap_or_else(|| PathBuf::from("."));
     // Read-only evidence queries must never mint a store: `open`
     // bootstraps a fresh `store_id`/`history_epoch` into any file
-    // whose stamp reads unversioned — a missing path, an empty file,
-    // or a valid SQLite database whose tables were all dropped — and
-    // would return a successful empty export from a nonexistent
-    // installation. The regular-file check runs first so a FIFO or
-    // device node is refused without ever being opened; only a file
-    // already stamped as a store may reach `open`, which classifies
-    // a foreign or newer stamp before any mutating pragma.
-    if let Commands::Evidence { command } = &cli.command
-        && (!db_abs.is_file() || SqliteStore::stamped_store_version(&db_abs).is_none())
-    {
+    // whose stamp reads version 0 with no user tables — a missing
+    // path, an empty file, or a valid SQLite database whose tables
+    // were all dropped — and would return a successful empty export
+    // from a nonexistent installation. The regular-file check runs
+    // first so a FIFO or device node is refused without ever being
+    // opened; only a file that already is (or claims to be) a store —
+    // a nonzero stamp or a table-bearing version-0 archive — reaches
+    // `open`, which classifies it before any mutating pragma. A file
+    // the probe cannot read is refused as unreadable, never reported
+    // as absent.
+    if let Commands::Evidence { command } = &cli.command {
         let kind = match command {
             EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,
             EvidenceCommands::Artifact { .. } => CommandKind::EvidenceArtifact,
         };
-        return evidence::missing_store(kind, &envelope::actor_label(&actor));
+        let probe = db_abs.is_file().then(|| SqliteStore::store_probe(&db_abs));
+        match probe {
+            None | Some(StoreProbe::BootstrapEligible) => {
+                return evidence::missing_store(kind, &envelope::actor_label(&actor));
+            }
+            Some(StoreProbe::Unreadable) => {
+                return evidence::unreadable_store(kind, &envelope::actor_label(&actor));
+            }
+            Some(StoreProbe::Existing) => {}
+        }
     }
     let store = match SqliteStore::open(&db_abs, installation.capacity) {
         Ok(s) => s,
