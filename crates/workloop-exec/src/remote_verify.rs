@@ -83,6 +83,14 @@ const VERIFY_STOP_GRACE_MS: u64 = 5_000;
 const VERIFY_RUN_MARGIN_SECONDS: i64 = 120;
 /// The staged `verification.json` collection item id.
 const VERIFICATION_JSON_ITEM: &str = "verification.json";
+/// The byte bound the staged source bundle must fit before it is read
+/// or encoded: the prepare payload carries the bundle base64-inline
+/// beside the task item inside one `MAX_COMMAND_BYTES` frame, so the
+/// raw bundle stays under ~4/3 inflation plus the task item and the
+/// envelope. An artifact closure larger than this refuses before any
+/// byte is staged — the same bounded verdict worker dispatch gives an
+/// oversized transfer, never an unbounded read.
+const MAX_VERIFY_BUNDLE_BYTES: u64 = 448 * 1024;
 
 /// The wired remote-verification drive carried on the handoff layout:
 /// present exactly when the placement policy pins verification remote
@@ -142,6 +150,11 @@ struct RunDetail {
     timeout_ms: u64,
     output_cap: u64,
     note: Option<String>,
+    /// The recorded refusal is deterministic — a retried attempt
+    /// derives the identical task and refuses identically, so the
+    /// drive never spends another attempt identity on it.
+    #[serde(default)]
+    deterministic_refusal: bool,
 }
 
 impl RunDetail {
@@ -157,6 +170,18 @@ struct RunMaterial {
     task: VerifyTaskV1,
     launch_config: Value,
     items: Vec<Value>,
+}
+
+/// The material build's two outcomes: the sealed staging inputs, or a
+/// bounded refusal — the staged bundle exceeded the inline-item bound
+/// before a single byte was read or encoded.
+enum Material {
+    Ready(RunMaterial),
+    Oversize {
+        task: VerifyTaskV1,
+        launch_config: Value,
+        bundle_bytes: u64,
+    },
 }
 
 /// Drive remote verification for one remote-pinned acknowledged
@@ -223,6 +248,17 @@ pub fn drive(
         return Ok(());
     }
     if live.is_none() && runs.len() >= MAX_VERIFY_ATTEMPTS {
+        return Ok(());
+    }
+    // A deterministic refusal (the staged bundle can never fit the
+    // inline bound) is durable knowledge — a fresh attempt mints the
+    // identical task and refuses identically, so no further attempt
+    // identity is spent on it.
+    if live.is_none()
+        && runs.last().is_some_and(|r| {
+            r.phase == "refused" && RunDetail::decode(r.detail.as_deref()).deterministic_refusal
+        })
+    {
         return Ok(());
     }
 
@@ -297,6 +333,23 @@ pub fn drive(
         },
     };
 
+    // A bounded refusal at mint (an oversized source bundle) leaves a
+    // terminal row and no wire traffic — land the terminated-unproven
+    // evidence over the pending markers and stop.
+    if is_terminal(&run.phase) {
+        let detail = RunDetail::decode(run.detail.as_deref());
+        record_terminal_inconclusive(
+            store,
+            remote,
+            handoff,
+            argv_set,
+            &produced,
+            recorded,
+            detail.note.as_deref().unwrap_or("remote run refused"),
+        )?;
+        return Ok(());
+    }
+
     drive_run(
         store,
         remote,
@@ -361,14 +414,32 @@ fn mint_run(
         (timeout, output_cap),
         deadline,
     )?;
-    let canonical_config = executor_canonical_json(&material.launch_config)
+    let (task, launch_config, refusal) = match material {
+        Material::Ready(m) => (m.task, m.launch_config, None),
+        Material::Oversize {
+            task,
+            launch_config,
+            bundle_bytes,
+        } => (
+            task,
+            launch_config,
+            Some(format!(
+                "source bundle {bundle_bytes} bytes exceeds the staged-item bound {MAX_VERIFY_BUNDLE_BYTES}"
+            )),
+        ),
+    };
+    let canonical_config = executor_canonical_json(&launch_config)
         .map_err(|e| HandoffError::Transport(format!("launch config: {e}")))?;
     let capabilities_digest =
         ExecutorHelloReplyV1::capabilities_digest_of(transport.capabilities())
             .map_err(|e| HandoffError::Transport(format!("capabilities digest: {e}")))?;
     let detail = RunDetail {
-        timeout_ms: material.task.bounds.per_command_timeout_ms,
-        output_cap: material.task.bounds.output_cap_bytes,
+        timeout_ms: task.bounds.per_command_timeout_ms,
+        output_cap: task.bounds.output_cap_bytes,
+        note: refusal.clone(),
+        // An oversize bundle derives identically on every attempt —
+        // the refusal is durable knowledge, not a retryable fault.
+        deterministic_refusal: refusal.is_some(),
         ..RunDetail::default()
     };
     let mut run = VerificationRunRecord {
@@ -380,12 +451,18 @@ fn mint_run(
         protocol_version: transport.protocol_version().to_string(),
         capabilities_digest,
         launch_config_digest: launch_config_digest(&canonical_config),
-        request_digest: material
-            .task
+        request_digest: task
             .digest()
             .map_err(|e| HandoffError::Transport(format!("task digest: {e}")))?,
         deadline_unix_seconds: deadline,
-        phase: "bound".into(),
+        // A bounded refusal mints terminal: no operation is ever
+        // issued, the durable row records why, and the caller lands
+        // the terminated-unproven evidence.
+        phase: if refusal.is_some() {
+            "refused".into()
+        } else {
+            "bound".into()
+        },
         stop_intent: false,
         collection_body: None,
         collection_digest: None,
@@ -430,14 +507,8 @@ fn build_material(
     repository: HandoffRepository,
     bounds: (Duration, u64),
     deadline_unix_seconds: i64,
-) -> Result<RunMaterial, HandoffError> {
-    let egress_hosts: Vec<String> = seed
-        .verification_egress_hosts
-        .iter()
-        .map(|h| h.to_lowercase())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+) -> Result<Material, HandoffError> {
+    let egress_hosts = declared_egress(seed);
     let task = VerifyTaskV1 {
         format_version: workloop_core::executor::VERIFY_TASK_V1_FORMAT.into(),
         verification_id: verification_id.to_string(),
@@ -482,8 +553,19 @@ fn build_material(
     // The produced object closure: one bundle pinning the artifact
     // ref the produced commit is acknowledged under — the endpoint
     // verifies the bundle, imports the pinned commit, and checks it
-    // out detached.
-    let bundle = build_source_bundle(layout, handoff, produced, verification_id)?;
+    // out detached. The byte bound is checked on the staged file
+    // before a single byte is read or encoded: the bundle travels
+    // base64-inline inside one command frame.
+    let bundle_path = stage_source_bundle(layout, handoff, produced, verification_id)?;
+    let bundle_bytes = std::fs::metadata(&bundle_path)?.len();
+    if bundle_bytes > MAX_VERIFY_BUNDLE_BYTES {
+        return Ok(Material::Oversize {
+            task,
+            launch_config,
+            bundle_bytes,
+        });
+    }
+    let bundle = std::fs::read(&bundle_path)?;
     let task_bytes = task
         .to_canonical_bytes()
         .map_err(|e| HandoffError::Transport(format!("verify task: {e}")))?;
@@ -505,11 +587,23 @@ fn build_material(
             "data_b64": base64_encode(&bundle),
         }),
     ];
-    Ok(RunMaterial {
+    Ok(Material::Ready(RunMaterial {
         task,
         launch_config,
         items,
-    })
+    }))
+}
+
+/// The normalized egress host set the task declares — lowercased and
+/// deduplicated, the same set `record_evidence` re-binds the reported
+/// environment against.
+fn declared_egress(seed: &HandoffSeed) -> Vec<String> {
+    seed.verification_egress_hosts
+        .iter()
+        .map(|h| h.to_lowercase())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The v2 request body's wire deadline and repository identity — the
@@ -543,13 +637,14 @@ fn request_anchor(
 /// `git bundle create` over the artifact ref inside the installation
 /// repository — the produced commit's full reachable history under
 /// the ref name the endpoint resolves. Staged under a deterministic
-/// per-attempt path so a crashed mint reuses the exact bytes.
-fn build_source_bundle(
+/// per-attempt path so a crashed mint reuses the exact bytes; the
+/// caller bounds and reads the file itself.
+fn stage_source_bundle(
     layout: &HandoffLayout,
     handoff: &ArtifactHandoff,
     produced: &str,
     verification_id: &str,
-) -> Result<Vec<u8>, HandoffError> {
+) -> Result<PathBuf, HandoffError> {
     let reference = artifact_ref(&handoff.artifact_id);
     let resolved = handoff::git(&layout.repository, &["rev-parse", "--verify", &reference])?;
     if resolved != produced {
@@ -574,7 +669,7 @@ fn build_source_bundle(
             ],
         )?;
     }
-    Ok(std::fs::read(&bundle)?)
+    Ok(bundle)
 }
 
 /// The `ExecutorBindingFields` shape a mint derives from — the run
@@ -701,6 +796,22 @@ fn drive_run(
     // mint per pass keeps a long verifier's polling bounded.
     for _ in 0..16 {
         match run.phase.as_str() {
+            // A run whose deadline elapsed before the remote run ever
+            // started refuses outright — a persistently faulting
+            // endpoint can hold `bound`/`prepared` no longer than the
+            // authorized window.
+            "bound" | "prepared" if now_unix_seconds >= run.deadline_unix_seconds => {
+                return terminal_refused(
+                    store,
+                    remote,
+                    run,
+                    &mut detail,
+                    handoff,
+                    &seed.verification_argv,
+                    recorded,
+                    "verification deadline elapsed before the remote run started",
+                );
+            }
             "bound" => {
                 // Rebuild the staged material byte-identically: the
                 // sealed bounds live in the run's detail and the
@@ -719,6 +830,23 @@ fn drive_run(
                     (Duration::from_millis(detail.timeout_ms), detail.output_cap),
                     run.deadline_unix_seconds,
                 )?;
+                let material = match material {
+                    Material::Ready(m) => m,
+                    Material::Oversize { bundle_bytes, .. } => {
+                        return terminal_refused(
+                            store,
+                            remote,
+                            run,
+                            &mut detail,
+                            handoff,
+                            &seed.verification_argv,
+                            recorded,
+                            &format!(
+                                "source bundle {bundle_bytes} bytes exceeds the staged-item bound {MAX_VERIFY_BUNDLE_BYTES}"
+                            ),
+                        );
+                    }
+                };
                 if material
                     .task
                     .digest()
@@ -921,6 +1049,7 @@ fn drive_run(
                     run,
                     &mut detail,
                     handoff,
+                    seed,
                     &seed.verification_argv,
                     recorded,
                 )? {
@@ -984,6 +1113,7 @@ fn record_evidence(
     run: &mut VerificationRunRecord,
     detail: &mut RunDetail,
     handoff: &ArtifactHandoff,
+    seed: &HandoffSeed,
     argv_set: &[Vec<String>],
     recorded: &HashMap<String, VerificationResult>,
 ) -> Result<bool, HandoffError> {
@@ -994,16 +1124,26 @@ fn record_evidence(
         HandoffError::Transport(format!("recorded verify evidence unreadable: {e}"))
     })?;
     let produced = handoff.produced.clone().unwrap_or_default();
+    let (_, repository) = request_anchor(store, handoff)?;
+    let egress_hosts = declared_egress(seed);
     // The whole-task binding: identity, artifact, produced commit,
-    // the sealed command set, and the declared environment — a
-    // forged or drifted field binds nothing.
+    // the exact repository, the sealed command set, and the declared
+    // environment — profile id, the enforced egress set, and an
+    // honest enforcement label. A forged or drifted field binds
+    // nothing.
     let command_set = verify_command_set_digest(argv_set)
         .map_err(|e| HandoffError::Transport(format!("command set digest: {e}")))?;
     if parsed.verification_id != run.verification_id
         || parsed.artifact_id != run.artifact_id
+        || parsed.repository != repository
         || parsed.produced_commit != produced
         || parsed.command_set_digest != command_set
         || parsed.environment.profile_id != remote.profile_id
+        || parsed.environment.egress_hosts != egress_hosts
+        || !matches!(
+            parsed.environment.enforcement.as_str(),
+            "contained" | "hygiene"
+        )
         || parsed.results.len() > argv_set.len()
         || parsed
             .results
@@ -1027,17 +1167,6 @@ fn record_evidence(
     }
     for (i, evidence) in parsed.results.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
-        // A recorded terminal result for this argv and produced is
-        // final — remote evidence never rewrites it.
-        if recorded.get(&requirement).is_some_and(|r| {
-            matches!(
-                r.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            ) && r.argv == argv_set[i]
-                && r.produced == produced
-        }) {
-            continue;
-        }
         let (outcome, output) = match evidence.outcome.as_str() {
             "pass" => (VerificationOutcome::Pass, evidence.output_tail.clone()),
             "fail" => (VerificationOutcome::Fail, evidence.output_tail.clone()),
@@ -1050,6 +1179,22 @@ fn record_evidence(
                 },
             ),
         };
+        // A recorded terminal result for this argv and produced is
+        // final — remote evidence never rewrites it — and an
+        // identical row already landed by a faulted pass is a replay,
+        // never a second evidence record.
+        if recorded.get(&requirement).is_some_and(|r| {
+            r.argv == argv_set[i]
+                && r.produced == produced
+                && (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) || (r.environment_digest == parsed.environment_digest
+                    && r.result == outcome
+                    && r.output == output))
+        }) {
+            continue;
+        }
         let mut result = VerificationResult {
             id: String::new(),
             artifact_id: run.artifact_id.clone(),
@@ -1117,12 +1262,22 @@ fn record_terminal_inconclusive(
     let marker = placement_bound_marker(&remote.endpoint.endpoint_id);
     for (i, argv) in argv_set.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
+        let output = format!(
+            "remote verification on executor '{}' terminated unproven: {reason}",
+            remote.endpoint.endpoint_id
+        );
+        // A recorded terminal result for this argv and produced is
+        // final, and an identical terminated row already landed by a
+        // faulted pass is a replay, never a second evidence record.
         if recorded.get(&requirement).is_some_and(|r| {
-            matches!(
-                r.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            ) && r.argv == *argv
+            r.argv == *argv
                 && r.produced == produced
+                && (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) || (r.environment_digest == marker
+                    && r.result == VerificationOutcome::Inconclusive
+                    && r.output == output))
         }) {
             continue;
         }
@@ -1134,10 +1289,7 @@ fn record_terminal_inconclusive(
             produced: produced.to_string(),
             environment_digest: marker.clone(),
             result: VerificationOutcome::Inconclusive,
-            output: format!(
-                "remote verification on executor '{}' terminated unproven: {reason}",
-                remote.endpoint.endpoint_id
-            ),
+            output,
             recorded_seq: 0,
         };
         store.transact(|tx| {

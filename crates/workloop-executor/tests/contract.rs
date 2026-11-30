@@ -2528,6 +2528,19 @@ fn verify_task_body(
     argv_set: Vec<Vec<String>>,
     egress_hosts: Vec<String>,
 ) -> Vec<u8> {
+    verify_task_body_with_profile(artifact_id, base, produced, argv_set, egress_hosts, PROFILE)
+}
+
+/// The same body under a caller-chosen environment profile — the
+/// profile-coupling tests' foreign descriptor.
+fn verify_task_body_with_profile(
+    artifact_id: &str,
+    base: &str,
+    produced: &str,
+    argv_set: Vec<Vec<String>>,
+    egress_hosts: Vec<String>,
+    profile_id: &str,
+) -> Vec<u8> {
     let task = workloop_core::executor::VerifyTaskV1 {
         format_version: workloop_core::executor::VERIFY_TASK_V1_FORMAT.into(),
         verification_id: format!("verify/{artifact_id}"),
@@ -2540,7 +2553,7 @@ fn verify_task_body(
         produced_commit: produced.into(),
         argv: argv_set,
         environment: workloop_core::executor::VerifyTaskEnvironment {
-            profile_id: PROFILE.into(),
+            profile_id: profile_id.into(),
             egress_hosts,
         },
         bounds: workloop_core::executor::VerifyBounds {
@@ -2874,6 +2887,37 @@ fn a_verify_task_refuses_a_mismatched_verification_identity() {
     assert!(state.request(VERIFY_ID).unwrap().is_none());
 }
 
+/// The profile couple: the coordinator declares the profile the run
+/// must answer to, and an endpoint configured for another profile
+/// refuses the task at prepare — remote verification needs both
+/// installations configured with the same approved profile.
+#[test]
+fn a_verify_task_naming_another_profile_is_refused() {
+    let dir = test_dir("verify-profile");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body_with_profile(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+        "foreign-profile-v0.1",
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert!(state.request(VERIFY_ID).unwrap().is_none());
+}
+
 /// Egress is separately governed: a declared host outside the
 /// endpoint's configured allowlist refuses the whole task.
 #[test]
@@ -2950,8 +2994,14 @@ fn an_identical_verify_prepare_replays_the_staged_request() {
     let config = verify_launch_config(now_seconds() + 3600);
     let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
     let payload = verify_prepare_payload(&task_bytes, &bundle, &config);
-    let first = issue_verify(&service, &task_bytes, "op-prepare", OperationKind::Prepare, payload.clone())
-        .expect("prepare");
+    let first = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload.clone(),
+    )
+    .expect("prepare");
     let second = issue_verify(
         &service,
         &task_bytes,

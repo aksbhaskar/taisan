@@ -583,14 +583,33 @@ fn verify_result(
     argv_set: &[Vec<String>],
     outcome: &str,
 ) -> Vec<u8> {
+    verify_result_with_env(
+        verification_id,
+        artifact_id,
+        produced,
+        argv_set,
+        outcome,
+        VerifyEnvironmentReport {
+            profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+        },
+    )
+}
+
+/// The same evidence body under a caller-chosen environment report —
+/// the re-binding tests' forged/drifted descriptor.
+fn verify_result_with_env(
+    verification_id: &str,
+    artifact_id: &str,
+    produced: &str,
+    argv_set: &[Vec<String>],
+    outcome: &str,
+    environment: VerifyEnvironmentReport,
+) -> Vec<u8> {
     let command_set_digest = verify_command_set_digest(argv_set).unwrap();
-    let environment = VerifyEnvironmentReport {
-        profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
-        enforcement: "hygiene".into(),
-        egress_hosts: vec![],
-        toolchain_digest: None,
-        cache_digests: vec![],
-    };
     let environment_digest = verify_environment_digest(
         &environment,
         artifact_id,
@@ -780,13 +799,7 @@ fn settled_requirements_are_never_re_driven() {
     let fixture = fixture("settled", argv_set.clone(), vec![]);
     let aid = &fixture.handoff.artifact_id;
     let verification_id = format!("verify/{aid}");
-    let evidence = verify_result(
-        &verification_id,
-        aid,
-        &fixture.produced,
-        &argv_set,
-        "pass",
-    );
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
     let (driver, factory) = ScriptedFactory::up(vec![
         prepared(),
         started(),
@@ -1077,5 +1090,256 @@ fn the_attempt_bound_leaves_pending_markers() {
     drive(&fixture, &drive_with(&fixture, driver));
     assert!(factory.sent().is_empty());
     assert_eq!(runs(&fixture).len(), 3, "no fourth attempt is minted");
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
+// The staged bundle bound: an artifact closure larger than the
+// inline-item bound refuses before a byte is staged — no prepare is
+// minted, no memory-bound read happens, and the deterministic refusal
+// never spends a second attempt identity.
+// ---------------------------------------------------------------------
+
+#[test]
+fn an_oversized_source_bundle_is_refused_before_staging() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("oversize", argv_set, vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+
+    // Re-anchor the artifact ref at a produced commit whose object
+    // closure exceeds the 448 KiB staged-item bound.
+    let ws_dir = fixture
+        .root
+        .join("ws")
+        .join(format!("ws-{}", fixture.handoff.work_id.0));
+    // Incompressible content — a compressible blob would shrink the
+    // bundle back under the bound.
+    let mut state = 0x9e3779b9u64;
+    let big: Vec<u8> = (0..600 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect();
+    std::fs::write(ws_dir.join("big.bin"), big).unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-qm", "big"]);
+    let produced = git(&ws_dir, &["rev-parse", "HEAD"]);
+    git(
+        &ws_dir,
+        &[
+            "push",
+            "-f",
+            fixture.layout.repository.to_str().unwrap(),
+            &format!("{produced}:{}", artifact_ref(&aid)),
+        ],
+    );
+    let current = fixture
+        .store
+        .transact(|tx| tx.artifact_handoff(&aid))
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = current.clone();
+            row.produced = Some(produced.clone());
+            row.recorded_seq = seq;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: row,
+                expected_seq: current.recorded_seq,
+            })
+        })
+        .unwrap();
+    let mut handoff = fixture.handoff.clone();
+    handoff.produced = Some(produced);
+    let fixture = Fixture { handoff, ..fixture };
+
+    let (driver, factory) = ScriptedFactory::up(Vec::new());
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    // The run refused before any prepare minted — nothing reached the
+    // wire.
+    assert!(factory.sent().is_empty(), "no operation was issued");
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    let note = detail["note"].as_str().unwrap();
+    assert!(
+        note.contains("exceeds the staged-item bound"),
+        "the refusal names the bound: {note}"
+    );
+    let marker = handoff::placement_bound_marker(EXECUTOR);
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    assert_eq!(result.environment_digest, marker);
+
+    // The deterministic refusal never mints a second attempt — the
+    // identical task would refuse identically.
+    drive(
+        &fixture,
+        &drive_with(&fixture, ScriptedFactory::up(Vec::new()).0),
+    );
+    assert_eq!(runs(&fixture).len(), 1, "no second attempt is minted");
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
+// Environment re-binding (review FIND-002): evidence reporting an
+// egress set other than the task's declared set is a refused run, not
+// evidence.
+// ---------------------------------------------------------------------
+
+#[test]
+fn evidence_reporting_foreign_egress_invalidates_the_record() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("foreign-egress", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // The evidence reports an egress host the task never declared.
+    let evidence = verify_result_with_env(
+        &verification_id,
+        aid,
+        &fixture.produced,
+        &argv_set,
+        "pass",
+        VerifyEnvironmentReport {
+            profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec!["unlisted.example".into()],
+            toolchain_digest: None,
+            cache_digests: vec![],
+        },
+    );
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    assert_eq!(
+        result.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
+// The pre-start deadline guard (review FIND-006): a run the endpoint
+// never starts — a persistently faulting prepare — refuses once its
+// authorized window elapses instead of retrying forever.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_stuck_prepare_does_not_retry_forever() {
+    let argv_set = vec![vec!["make".to_string(), "check".to_string()]];
+    let fixture = fixture("stuck", argv_set, vec![]);
+
+    // Pass 1: the wire is silent — the prepare mint persists but no
+    // receipt ever lands, so the run stays `bound`.
+    let (driver, factory) = ScriptedFactory::up(Vec::new());
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "bound");
+
+    // The deadline elapses: the next pass refuses the run rather than
+    // minting another prepare.
+    let deadline = runs(&fixture).pop().unwrap().deadline_unix_seconds;
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &drive_with(&fixture, driver),
+        &fixture.handoff,
+        &fixture.seed,
+        &recorded(&fixture),
+        deadline + 1,
+    )
+    .unwrap();
+
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["note"]
+            .as_str()
+            .unwrap()
+            .contains("deadline elapsed"),
+        "the refusal names the elapsed window"
+    );
+    // Exactly one prepare mint ever reached the wire — the retry loop
+    // is bounded by the deadline, not by the attempt counter.
+    let prepares = factory
+        .sent()
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare)
+        .count();
+    assert_eq!(prepares, 1);
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
+// Evidence replay (review FIND-005): a faulted acknowledge leaves the
+// run `collected` — the next pass re-derives the same evidence rows
+// and must not duplicate them.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_retried_acknowledge_does_not_duplicate_evidence() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("ack-retry", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // An inconclusive outcome: Pass/Fail rows were already dedup
+    // keys, this exercises the identical-row replay path.
+    let evidence = verify_result(
+        &verification_id,
+        aid,
+        &fixture.produced,
+        &argv_set,
+        "inconclusive",
+    );
+
+    // Pass 1: collection lands, the acknowledge mint faults — the run
+    // holds durable evidence but never tombstoned.
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "collected");
+    let rows_after_collect = fixture
+        .store
+        .transact(|tx| tx.verification_results(aid))
+        .unwrap()
+        .len();
+    assert_eq!(rows_after_collect, 1);
+
+    // Pass 2: evidence re-derives — the identical row is a replay,
+    // not a second record — then the acknowledge lands.
+    factory.feed(vec![acknowledged()]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "acknowledged");
+    let rows = fixture
+        .store
+        .transact(|tx| tx.verification_results(aid))
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a retried record lands no duplicate evidence rows"
+    );
+    assert!(matches!(rows[0].result, VerificationOutcome::Inconclusive));
     let _ = std::fs::remove_dir_all(&fixture.root);
 }

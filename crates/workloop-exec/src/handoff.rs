@@ -580,8 +580,15 @@ fn run_verifications(
         }
         // The wired drive (#383): markers stand for whatever is still
         // unsettled; the drive resumes or mints the bounded remote run
-        // and lands real evidence over them as it completes.
+        // and lands real evidence over them as it completes. The map
+        // is re-read so the drive's dedup sees the markers this pass
+        // just wrote, not the pre-marker snapshot.
         if let Some(remote) = &layout.remote_verify {
+            let recorded: std::collections::HashMap<String, VerificationResult> = store
+                .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+                .into_iter()
+                .map(|r| (r.requirement.clone(), r))
+                .collect();
             crate::remote_verify::drive(store, layout, remote, handoff, seed, &recorded, clock())?;
         }
         return Ok(());

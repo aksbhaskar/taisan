@@ -207,7 +207,11 @@ staged request item's `format_version`: a
 `taisan.executor.verify-task/1` body parses and validates against the
 wire request identity (`verification_id == request_id`), the endpoint's
 configured profile, the `[verification]` egress allowlist, and the
-no-credential rule (`runtime_auth_mount` refuses). `start` launches the
+no-credential rule (`runtime_auth_mount` refuses). The profile is a
+couple: the task declares the profile the run must answer to, and an
+endpoint configured for a different profile refuses at prepare — remote
+verification needs both installations configured with the same approved
+profile. `start` launches the
 endpoint-configured `verification.verifier_argv` — never the Worker
 adapter — over a workspace rebuilt from the staged `source.bundle`
 object closure: the bundle verifies, the exact produced commit the task
