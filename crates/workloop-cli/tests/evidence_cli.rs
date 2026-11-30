@@ -1069,3 +1069,375 @@ fn export_sweep_unlinks_a_symlinked_artifacts_dir() {
     assert!(metadata.is_dir());
     assert!(out_dir.join("manifest.json").is_file());
 }
+
+/// A read-only evidence query against a `--db` path that does not
+/// exist must fail closed: `SqliteStore::open` would otherwise mint a
+/// fresh store — a new `store_id`/`history_epoch` answering with a
+/// successful empty export from a nonexistent installation (#546).
+#[test]
+fn missing_db_fails_closed_without_creating_a_store() {
+    let root = root("missing-db");
+    let db = root.join("workloop.db");
+    // No populate: the path names no store.
+
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    // store_unavailable maps to exit class 4 per the frozen table.
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["status"], "error");
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    // Diagnostics name the flag, never the resolved host path
+    // (proposal T3: codes, counts and safe identifiers only).
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
+    assert!(
+        !db.exists(),
+        "the evidence query must not mint a store file"
+    );
+
+    let out = root.join("retrieved.json");
+    let output = output_at(
+        &root,
+        &[
+            "evidence",
+            "artifact",
+            "--id",
+            "event:1",
+            "--sha256",
+            &"0".repeat(64),
+            "--output",
+            &out.to_string_lossy(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
+    assert!(!db.exists());
+    assert!(!out.exists());
+
+    // A touched zero-byte file passes `is_file()` but is bootstrap-
+    // eligible: `open` reads user_version 0 on a table-less file and
+    // mints the schema plus a fresh store_id/history_epoch into it.
+    // The gate refuses it the same way as a missing path (#546).
+    std::fs::File::create(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert_eq!(
+        std::fs::metadata(&db).unwrap().len(),
+        0,
+        "a bootstrap would leave schema bytes behind"
+    );
+
+    // File size is not the bootstrap boundary: a valid SQLite file
+    // whose tables were all dropped is non-empty yet still unversioned
+    // and table-less, so `open` would mint the schema into it. The
+    // gate refuses by the version stamp, not the byte length (#546).
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); DROP TABLE t;")
+            .unwrap();
+    }
+    let bytes_before = std::fs::read(&db).unwrap();
+    assert!(!bytes_before.is_empty());
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes_before,
+        "a bootstrap would mutate the unversioned database"
+    );
+
+    // A file that is not a database at all is refused the same way:
+    // the probe cannot read it, so the file never reaches `open` —
+    // but the refusal reports unreadable, not absent (#546).
+    std::fs::write(&db, b"this is not a sqlite database").unwrap();
+    let bytes_before = std::fs::read(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read"),
+        "an unreadable file is not misreported as absent: {}",
+        env["reason"]["message"]
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
+
+    // A file stamped NEWER than this build exists — it must not be
+    // misreported as absent. The gate routes it to `open`, whose
+    // format gate refuses with the unsupported-format store error
+    // before any mutating pragma (#546).
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", 999_i64).unwrap();
+    }
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("newer than supported"),
+        "a newer stamp is unsupported, not absent: {}",
+        env["reason"]["message"]
+    );
+
+    // A stamp inside the supported range is not proof of identity:
+    // a foreign file claiming v1 without the v1 schema passes the
+    // probe but is refused by `open`'s per-version schema gate
+    // before any mutating pragma — never migrated or WAL-flipped.
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE foreign_t(x);").unwrap();
+        conn.pragma_update(None, "user_version", 1_i64).unwrap();
+    }
+    let bytes_before = std::fs::read(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("recognized schema"),
+        "a foreign stamped file is refused as unsupported, not absent: {}",
+        env["reason"]["message"]
+    );
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes_before,
+        "the format gate refuses before WAL or migration touches the file"
+    );
+
+    // A negative stamp is existing-but-unsupported too: `open`'s
+    // format gate refuses it as `store` (exit 4). Its detail text
+    // inherits the store-side "newer than supported" wording — a
+    // pre-existing inaccuracy in `open`, not this surface's
+    // diagnostic, so only the typed class is pinned here.
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", -5_i64).unwrap();
+    }
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+
+    // A version-0 database still carrying user tables is the pre-v1
+    // archive shape `open` refuses as UnsupportedFormat — an
+    // existing database, not a bootstrap candidate. The gate routes
+    // it to `open`, which reports the real class instead of a false
+    // "no existing store" (#546).
+    {
+        std::fs::remove_file(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE archive_t(x);").unwrap();
+    }
+    let bytes_before = std::fs::read(&db).unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unversioned"),
+        "a table-bearing version-0 file is a pre-v1 archive, not absent: {}",
+        env["reason"]["message"]
+    );
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes_before,
+        "the format gate refuses before WAL or bootstrap touches the file"
+    );
+}
+
+/// A populated store held open by a live WAL connection is still a
+/// store: the probe's read-only open reads the stamp from the WAL
+/// snapshot, so evidence queries are not misreported as absent. A
+/// writer holding the write lock does not fool the probe either —
+/// the file reaches `open` and fails with the honest `store` class
+/// (database is locked), never a false store_unavailable (#546).
+#[test]
+fn live_wal_store_is_not_refused_as_absent() {
+    let root = root("live-wal");
+    let db = root.join("workloop.db");
+    populate(&db);
+    let held = rusqlite::Connection::open(&db).unwrap();
+    held.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert!(
+        output.status.success(),
+        "a live WAL store answers the read-only query: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let env = export_envelope(&output);
+    assert_eq!(env.status, QueryStatus::Accepted);
+
+    held.execute_batch("BEGIN IMMEDIATE; CREATE TABLE held_writer(x);")
+        .unwrap();
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    held.execute_batch("ROLLBACK").unwrap();
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        env["reason"]["code"], "store",
+        "a store under a blocking writer fails honest, not absent: {env}"
+    );
+}
+
+/// A regular file the probe cannot open at all — mode 000 on a
+/// readable database — is refused as unreadable, not reported as
+/// absent: the store it might hold is never claimed missing, and
+/// `open` is never given a chance to mint into a file it also could
+/// not read (#546).
+#[cfg(unix)]
+#[test]
+fn unreadable_db_fails_closed_without_claiming_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: mode 000 does not deny root");
+        return;
+    }
+    let root = root("unreadable-db");
+    let db = root.join("workloop.db");
+    // A valid database so permission is the only failure mode.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    }
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = output_at(&root, &["evidence", "export", "--limit", "100"]);
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("cannot be read"),
+        "an unreadable --db is not misreported as absent: {message}"
+    );
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
+}
+
+/// A `--db` under a directory the process cannot stat is refused as
+/// unreadable, not reported as absent: `Path::is_file` collapses the
+/// EACCES metadata failure to false, so the gate inspects the
+/// metadata result itself (#546).
+#[cfg(unix)]
+#[test]
+fn unstatable_db_fails_closed_without_claiming_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: mode 000 does not deny root");
+        return;
+    }
+    let root = root("unstatable-db");
+    let sealed = root.join("sealed");
+    std::fs::create_dir(&sealed).unwrap();
+    let db = sealed.join("workloop.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    }
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let config = root.join("config.json");
+    let output = Command::new(bin())
+        .args([
+            "--db",
+            &*db.to_string_lossy(),
+            "--config",
+            &*config.to_string_lossy(),
+            "evidence",
+            "export",
+            "--limit",
+            "100",
+        ])
+        .output()
+        .expect("taisan runs");
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("cannot be read"),
+        "an unstatable --db is not misreported as absent: {message}"
+    );
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
+}
+
+/// A `--db` naming a FIFO (or any non-regular file) must be refused
+/// without ever being opened — `open(O_RDONLY)` on a FIFO blocks
+/// until a writer appears, so the gate checks `is_file` before the
+/// stamp probe (#546).
+#[cfg(unix)]
+#[test]
+fn fifo_db_fails_closed_without_blocking() {
+    let root = root("fifo-db");
+    let db = root.join("workloop.db");
+    let config = root.join("config.json");
+    let c_path = std::ffi::CString::new(db.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let mut child = Command::new(bin())
+        .args([
+            "--db",
+            &*db.to_string_lossy(),
+            "--config",
+            &*config.to_string_lossy(),
+            "evidence",
+            "export",
+            "--limit",
+            "100",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("taisan spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(
+                status.code(),
+                Some(4),
+                "a FIFO --db is refused with the store class"
+            );
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the evidence query must not block opening a FIFO --db"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

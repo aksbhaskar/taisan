@@ -9,12 +9,23 @@
 //! after the watermark can never perturb an open sequence.
 //!
 //! Where recorded data cannot supply a wire fact the export emits an
-//! explicit gap instead of fabricating one: finding bodies were never
-//! retained as text, review rounds carry no execution column (the
-//! execution is derived from the produced-head handoff binding), and
-//! endpoint revisions missing from retained history are named by a
-//! relation gap while the link is still exported as unsupported
-//! evidence — matching `docs/proposal-rui-evidence-export.md` T2.
+//! explicit gap instead of fabricating one: a finding body is the
+//! sealed claim's `summary` verbatim, absent whenever the record
+//! carries `body: null` — on rounds sealed before the text was
+//! recorded, and on a sealed summary that records no text — and the
+//! body-class gap the wire requires is declared on each such
+//! revision. The sealed `severity` is the only recorded finding
+//! classification and exports as `category`. A sealed claim recording
+//! no severity — or one the wire token bound rejects — and the absent
+//! finding→invariant binding are occurrence-level facts: each is
+//! declared once, as a gap on the occurrence's first revision, while
+//! `invariants` stays empty and a `finding_violates_invariant` link
+//! the contract forbids is never inferred. Review
+//! rounds carry no execution column (the execution is derived from
+//! the produced-head handoff binding), and endpoint revisions missing
+//! from retained history are named by a relation gap while the link
+//! is still exported as unsupported evidence — matching
+//! `docs/proposal-rui-evidence-export.md` T2.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1283,12 +1294,76 @@ fn emit_round(
     }
 }
 
+/// The body text a finding exports: the sealed claim's `summary`
+/// verbatim. A blank summary records no text, so it reads as absent —
+/// the record carries `body: null` and the required body-class gap
+/// rather than a `body` of whitespace. The wire binds `body` only by
+/// the page byte limit, so no length gate applies.
+fn finding_body(occ: &FindingOccurrence) -> Option<String> {
+    let summary = occ.summary.as_deref()?;
+    (!summary.trim().is_empty()).then(|| summary.to_string())
+}
+
+/// The classification a finding exports: the sealed claim's
+/// `severity`, the only classification the domain model records. A
+/// severity that cannot satisfy the wire token bound (blank, or over
+/// the validator's 1024-byte token limit) is unrecorded, not clamped —
+/// the record then carries the explicit gap `finding_gaps` declares
+/// rather than a shaped value.
+fn finding_category(occ: &FindingOccurrence) -> Option<String> {
+    let severity = occ.severity.as_deref()?;
+    (!severity.trim().is_empty() && severity.len() <= 1024).then(|| severity.to_string())
+}
+
+/// The gaps one finding revision declares, scoped to the revision
+/// `rep` mints next for the occurrence. The body-class gap is per
+/// revision — the frozen validator requires it on every revision with
+/// `body: null`. The missing-severity and missing invariant-binding
+/// gaps are occurrence-level facts (the sealed claim and the domain
+/// model record neither again on later revisions), so the occurrence's
+/// first revision declares them once — declaring the binding per
+/// revision would amplify gap volume without adding evidence.
+fn finding_gaps(rep: &Replay, occ: &FindingOccurrence) -> Vec<Gap> {
+    let sid = finding_sid(&occ.id);
+    let n = *rep.next_seq.get(&sid).unwrap_or(&1);
+    let scope = |rev: &str| GapScope::Revision {
+        record: rref(&sid, rev),
+    };
+    let mut gaps = Vec::new();
+    if finding_body(occ).is_none() {
+        gaps.push(Gap {
+            code: GapCode::NotRecorded,
+            scope: scope(&format!("r{n}")),
+            evidence_class: EvidenceClass::Body,
+            reason: "the sealed occurrence records no finding body text".into(),
+        });
+    }
+    if n > 1 {
+        return gaps;
+    }
+    if finding_category(occ).is_none() {
+        gaps.push(Gap {
+            code: GapCode::NotRecorded,
+            scope: scope("r1"),
+            evidence_class: EvidenceClass::Body,
+            reason: "the sealed occurrence records no severity classification".into(),
+        });
+    }
+    gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: scope("r1"),
+        evidence_class: EvidenceClass::Relation,
+        reason: "no invariant binding is recorded for finding occurrences; \
+                 a finding_violates_invariant link is never inferred"
+            .into(),
+    });
+    gaps
+}
+
 /// Emit one finding occurrence revision. `round_ref` is the round
 /// revision when emitted or `r1` when the round itself was skipped.
-/// The recorded facts are the occurrence identity, its source key, and
-/// the sealing round — the finding body text is never retained, so the
-/// record carries `body: null` and the body-class gap the contract
-/// requires.
+/// The recorded facts are the occurrence identity, its source key, the
+/// sealed body text and severity, and the sealing round.
 fn emit_finding(
     rep: &mut Replay,
     items: &mut Vec<StreamItem>,
@@ -1298,19 +1373,6 @@ fn emit_finding(
     occ: &FindingOccurrence,
     round_ref: Option<&RevisionRef>,
 ) {
-    let sid = finding_sid(&occ.id);
-    let n = *rep.next_seq.get(&sid).unwrap_or(&1);
-    let pending_rev = format!("r{n}");
-    let body_gap = Gap {
-        code: GapCode::NotRecorded,
-        scope: GapScope::Revision {
-            record: rref(&sid, &pending_rev),
-        },
-        evidence_class: EvidenceClass::Body,
-        reason: "finding body text is not retained; the occurrence \
-                 identity and recorded disposition carry the evidence"
-            .into(),
-    };
     let round_ref = round_ref.cloned().unwrap_or_else(|| {
         rep.any_ref(&round_sid(&occ.round_id))
             .unwrap_or_else(|| rref(&round_sid(&occ.round_id), "r1"))
@@ -1324,7 +1386,6 @@ fn emit_finding(
         occ,
         round_ref,
         Disposition::Unknown,
-        body_gap,
     );
 }
 
@@ -1338,9 +1399,9 @@ fn emit_finding_body(
     occ: &FindingOccurrence,
     round_ref: RevisionRef,
     disposition: Disposition,
-    body_gap: Gap,
 ) {
     let sid = finding_sid(&occ.id);
+    let gaps = finding_gaps(rep, occ);
     let finding_ref = rep.emit(
         items,
         snap,
@@ -1354,15 +1415,15 @@ fn emit_finding_body(
                 source_finding_key: occ.source_key.clone(),
                 round: round_ref.clone(),
                 reviewed_head: Some(round.target.head.object.clone()),
-                body: None,
+                body: finding_body(occ),
                 disposition,
-                category: None,
+                category: finding_category(occ),
                 invariants: vec![],
             },
         },
         RecordKind::Entity,
         vec![round_ref.clone()],
-        vec![body_gap],
+        gaps,
     );
     rep.finding_revs
         .entry(occ.id.clone())
@@ -1404,19 +1465,11 @@ fn emit_judgment(
             FindingChoice::Accept => Disposition::Accepted,
             FindingChoice::Dismiss => Disposition::Dismissed,
         };
-        let Some(occ) = by_id.get(d.occurrence_id.as_str()) else {
+        let Some(&occ) = by_id.get(d.occurrence_id.as_str()) else {
             continue;
         };
         let sid = finding_sid(&occ.id);
-        let n = *rep.next_seq.get(&sid).unwrap_or(&1);
-        let body_gap = Gap {
-            code: GapCode::NotRecorded,
-            scope: GapScope::Revision {
-                record: rref(&sid, &format!("r{n}")),
-            },
-            evidence_class: EvidenceClass::Body,
-            reason: "finding body text is not retained".into(),
-        };
+        let gaps = finding_gaps(rep, occ);
         let finding_ref = rep.emit(
             items,
             snap,
@@ -1430,15 +1483,15 @@ fn emit_judgment(
                     source_finding_key: occ.source_key.clone(),
                     round: round_ref.clone(),
                     reviewed_head: Some(round.target.head.object.clone()),
-                    body: None,
+                    body: finding_body(occ),
                     disposition,
-                    category: None,
+                    category: finding_category(occ),
                     invariants: vec![],
                 },
             },
             RecordKind::Entity,
             vec![round_ref.clone()],
-            vec![body_gap],
+            gaps,
         );
         rep.finding_revs
             .entry(occ.id.clone())

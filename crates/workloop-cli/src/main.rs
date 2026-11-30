@@ -28,11 +28,12 @@ use workloop_core::identity::{
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
 use workloop_core::store::Store;
 use workloop_core::work::{WorkloopConfig, handle_command};
+use workloop_evidence_protocol::CommandKind;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 #[cfg(test)]
 use workloop_github::fixture::FixtureGithub;
 use workloop_store::retention::PlanBounds;
-use workloop_store::sqlite::SqliteStore;
+use workloop_store::sqlite::{SqliteStore, StoreProbe};
 
 #[derive(Parser)]
 #[command(
@@ -569,6 +570,42 @@ fn run(cli: Cli) -> i32 {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Read-only evidence queries must never mint a store: `open`
+    // bootstraps a fresh `store_id`/`history_epoch` into any file
+    // whose stamp reads version 0 with no user tables — a missing
+    // path, an empty file, or a valid SQLite database whose tables
+    // were all dropped — and would return a successful empty export
+    // from a nonexistent installation. The regular-file check runs
+    // first so a FIFO or device node is refused without ever being
+    // opened; only a file that already is (or claims to be) a store —
+    // a nonzero stamp or a table-bearing version-0 archive — reaches
+    // `open`, which classifies it before any mutating pragma. A file
+    // the probe cannot read is refused as unreadable, never reported
+    // as absent.
+    if let Commands::Evidence { command } = &cli.command {
+        let kind = match command {
+            EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,
+            EvidenceCommands::Artifact { .. } => CommandKind::EvidenceArtifact,
+        };
+        // `is_file` collapses a metadata failure to false; read the
+        // result explicitly so a path under an unstatable directory
+        // (EACCES, ELOOP, EIO) is refused as unreadable — present or
+        // absent cannot be proven, so it is never reported absent.
+        let probe = match std::fs::metadata(&db_abs) {
+            Ok(meta) if meta.is_file() => Some(SqliteStore::store_probe(&db_abs)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(StoreProbe::Unreadable),
+            _ => None,
+        };
+        match probe {
+            None | Some(StoreProbe::BootstrapEligible) => {
+                return evidence::missing_store(kind, &envelope::actor_label(&actor));
+            }
+            Some(StoreProbe::Unreadable) => {
+                return evidence::unreadable_store(kind, &envelope::actor_label(&actor));
+            }
+            Some(StoreProbe::Existing) => {}
+        }
+    }
     let store = match SqliteStore::open(&db_abs, installation.capacity) {
         Ok(s) => s,
         Err(e) => return emit(envelope::store_error(&e)),
