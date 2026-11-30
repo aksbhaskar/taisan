@@ -478,6 +478,150 @@ fn two_findings_are_immutable_revisions() {
 }
 
 #[test]
+fn finding_exports_sealed_summary_severity_and_declared_gaps() {
+    let store = SqliteStore::open(&db_path("fbody"), 2).unwrap();
+    // occ-1 carries the sealed claim's summary and severity; occ-2
+    // records neither. A judgment mints a second revision of occ-1 so
+    // both emission paths are exercised.
+    let mut round = round("round-1", "w-1", "head-1", &["occ-1", "occ-2"]);
+    let Effect::InsertReviewRound { occurrences, .. } = &mut round else {
+        unreachable!()
+    };
+    occurrences[0].summary = Some("The ledger entry was duplicated.".into());
+    occurrences[0].severity = Some("critical".into());
+    occurrences[1].summary = None;
+    occurrences[1].severity = None;
+    append(
+        &store,
+        &[
+            insert_work("w-1"),
+            Effect::InsertExecution {
+                execution: execution("e-1", "w-1", ExecutionState::Running),
+            },
+            request("req-c1", "w-1", "e-1", InvocationRole::Coding),
+            handoff(
+                "art-c1",
+                "req-c1",
+                "w-1",
+                "e-1",
+                Some("head-1"),
+                HandoffState::Acknowledged,
+            ),
+            round,
+            judgment("j-1", "round-1", "w-1", &[("occ-1", FindingChoice::Fix)]),
+        ],
+    );
+    let (pages, _snapshot) = drain(&store, 500);
+    let page = &pages[0].1;
+    let mut revisions: BTreeMap<String, Vec<RecordBody>> = BTreeMap::new();
+    for record in &page.entities {
+        let body = parse_record(record, RecordKind::Entity).unwrap();
+        if matches!(
+            &body.data,
+            RecordData::Entity {
+                entity: EntityPayload::FindingOccurrence { .. }
+            }
+        ) {
+            revisions
+                .entry(body.source_id.clone())
+                .or_default()
+                .push(body);
+        }
+    }
+    // Every revision — the round's and each judgment's — carries the
+    // sealed body text verbatim and the recorded severity as category.
+    let occ1 = revisions.get("finding:occ-1").expect("occ-1 exports");
+    assert_eq!(occ1.len(), 2, "the judgment mints a second revision");
+    for body in occ1 {
+        let RecordData::Entity {
+            entity:
+                EntityPayload::FindingOccurrence {
+                    body,
+                    category,
+                    invariants,
+                    ..
+                },
+        } = &body.data
+        else {
+            unreachable!()
+        };
+        assert_eq!(body.as_deref(), Some("The ledger entry was duplicated."));
+        assert_eq!(category.as_deref(), Some("critical"));
+        assert!(invariants.is_empty());
+    }
+    // An occurrence that recorded neither emits bare nulls — but each
+    // absence is declared by an exact gap, not presented as a fact.
+    let occ2 = revisions.get("finding:occ-2").expect("occ-2 exports");
+    assert_eq!(occ2.len(), 1);
+    let RecordData::Entity {
+        entity: EntityPayload::FindingOccurrence { body, category, .. },
+    } = &occ2[0].data
+    else {
+        unreachable!()
+    };
+    assert!(body.is_none());
+    assert!(category.is_none());
+    let gaps_for = |sid: &str, class: EvidenceClass, needle: &str| {
+        page.gaps
+            .iter()
+            .filter(|g| {
+                g.code == GapCode::NotRecorded
+                    && g.evidence_class == class
+                    && g.reason.contains(needle)
+                    && matches!(
+                        &g.scope,
+                        GapScope::Revision { record } if record.source_id == sid
+                    )
+            })
+            .count()
+    };
+    // A finding with a body and a classification carries no body-class
+    // gap at all; one without declares each missing facet exactly.
+    assert_eq!(gaps_for("finding:occ-1", EvidenceClass::Body, ""), 0);
+    assert_eq!(
+        gaps_for("finding:occ-2", EvidenceClass::Body, "body text"),
+        1
+    );
+    assert_eq!(
+        gaps_for("finding:occ-2", EvidenceClass::Body, "severity"),
+        1
+    );
+    // The finding→invariant binding is never recorded, so every
+    // revision declares it — twice for occ-1's two revisions.
+    assert_eq!(
+        gaps_for(
+            "finding:occ-1",
+            EvidenceClass::Relation,
+            "invariant binding"
+        ),
+        2
+    );
+    assert_eq!(
+        gaps_for(
+            "finding:occ-2",
+            EvidenceClass::Relation,
+            "invariant binding"
+        ),
+        1
+    );
+    // The binding can never be inferred either: no violates link is
+    // emitted for any finding.
+    for record in &page.links {
+        let body = parse_record(record, RecordKind::Link).unwrap();
+        assert!(
+            !matches!(
+                &body.data,
+                RecordData::Link {
+                    relation: Relation::FindingViolatesInvariant,
+                    ..
+                }
+            ),
+            "a finding_violates_invariant link cannot be inferred"
+        );
+    }
+}
+
+#[test]
 fn writes_between_pages_do_not_perturb_an_open_sequence() {
     let store = SqliteStore::open(&db_path("iso"), 2).unwrap();
     append(&store, &full_history());
