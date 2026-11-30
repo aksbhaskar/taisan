@@ -587,7 +587,15 @@ fn run(cli: Cli) -> i32 {
             EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,
             EvidenceCommands::Artifact { .. } => CommandKind::EvidenceArtifact,
         };
-        let probe = db_abs.is_file().then(|| SqliteStore::store_probe(&db_abs));
+        // `is_file` collapses a metadata failure to false; read the
+        // result explicitly so a path under an unstatable directory
+        // (EACCES, ELOOP, EIO) is refused as unreadable — present or
+        // absent cannot be proven, so it is never reported absent.
+        let probe = match std::fs::metadata(&db_abs) {
+            Ok(meta) if meta.is_file() => Some(SqliteStore::store_probe(&db_abs)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(StoreProbe::Unreadable),
+            _ => None,
+        };
         match probe {
             None | Some(StoreProbe::BootstrapEligible) => {
                 return evidence::missing_store(kind, &envelope::actor_label(&actor));

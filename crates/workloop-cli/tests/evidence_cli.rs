@@ -1334,13 +1334,65 @@ fn unreadable_db_fails_closed_without_claiming_absence() {
     assert_eq!(output.status.code(), Some(4));
     let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(env["reason"]["code"], "store_unavailable");
+    let message = env["reason"]["message"].as_str().unwrap();
     assert!(
-        env["reason"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("cannot be read"),
-        "an unreadable --db is not misreported as absent: {}",
-        env["reason"]["message"]
+        message.contains("cannot be read"),
+        "an unreadable --db is not misreported as absent: {message}"
+    );
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
+    );
+}
+
+/// A `--db` under a directory the process cannot stat is refused as
+/// unreadable, not reported as absent: `Path::is_file` collapses the
+/// EACCES metadata failure to false, so the gate inspects the
+/// metadata result itself (#546).
+#[cfg(unix)]
+#[test]
+fn unstatable_db_fails_closed_without_claiming_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: mode 000 does not deny root");
+        return;
+    }
+    let root = root("unstatable-db");
+    let sealed = root.join("sealed");
+    std::fs::create_dir(&sealed).unwrap();
+    let db = sealed.join("workloop.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    }
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let config = root.join("config.json");
+    let output = Command::new(bin())
+        .args([
+            "--db",
+            &*db.to_string_lossy(),
+            "--config",
+            &*config.to_string_lossy(),
+            "evidence",
+            "export",
+            "--limit",
+            "100",
+        ])
+        .output()
+        .expect("taisan runs");
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(env["reason"]["code"], "store_unavailable");
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("cannot be read"),
+        "an unstatable --db is not misreported as absent: {message}"
+    );
+    assert!(
+        !message.contains(&*db.to_string_lossy()),
+        "the refusal must not echo the --db host path: {message}"
     );
 }
 
