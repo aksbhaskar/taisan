@@ -226,6 +226,21 @@ descriptor set the produced tree carries. A local launch never sees
 the marker and keeps the workspace-manifest evidence path; a
 read-only grant sweeps no commit and writes no handoff manifest.
 
+Because the produced commit carries the manifest, a successor run's
+checkout holds the predecessor's bound manifest as tracked content.
+Under the remote marker the shim treats a tracked `artifact.json`
+whose bytes parse as `taisan.worker.artifact/1` as superseded shim
+evidence — the new produced commit carries the current invocation's
+own bound manifest — while any other tracked bytes remain repository
+content it never rewrites (the local `Unfulfillable` collision
+applies unchanged). A produced commit whose only delta over the
+run's expected head is that manifest slot — its add or its
+supersede, still carrying the invocation's own bound manifest — is
+the remote `nothing_produced`, matching the local
+`produced == branch_start` verdict on an empty run; a slot write
+leaving any other bytes is real work the per-artifact verdicts
+judge.
+
 ### Ownership
 
 | Step | Producer | Consumer | Durable record |

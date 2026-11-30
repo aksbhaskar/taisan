@@ -773,9 +773,23 @@ fn done_writer_with_handoff(
 /// its artifact ref in the coordinator's store — the objects a Fix or
 /// InvariantCheck request's `source.bundle` carries as the
 /// `predecessor`/`artifact` head.
-fn predecessor_produced(rig: &Rig, artifact_id: &str) -> String {
+fn predecessor_produced(rig: &Rig, artifact_id: &str, request_id: &str) -> String {
     git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
-    std::fs::write(rig.source.join("artifact.json"), b"predecessor artifact\n").unwrap();
+    // A real remote predecessor's produced commit carries its bound
+    // manifest as tracked content — the shape the successor's
+    // checkout actually receives, foreign to every later invocation.
+    let manifest = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "fixture",
+        "request_id": request_id,
+        "invocation_id": "inv-prev",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    })
+    .to_string();
+    std::fs::write(rig.source.join("artifact.json"), manifest).unwrap();
     git(&rig.source, &["add", "."]);
     git(&rig.source, &["commit", "-qm", "predecessor produced"]);
     let produced = git(&rig.source, &["rev-parse", "HEAD"]);
@@ -858,7 +872,7 @@ fn seed_remote_coding(rig: &Rig, tag: &str) -> Seeded {
 /// a merge conflict against that produced head.
 fn seed_remote_fix(rig: &Rig, tag: &str) -> (Seeded, String) {
     let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
-    let produced = predecessor_produced(rig, "inv-prev/artifact.json");
+    let produced = predecessor_produced(rig, "inv-prev/artifact.json", &coding_request_id);
     done_writer_with_handoff(
         &rig.store,
         &work_id,
@@ -895,7 +909,7 @@ fn seed_remote_fix(rig: &Rig, tag: &str) -> (Seeded, String) {
 /// InvariantCheck request — read-only, declaring no required artifact.
 fn seed_remote_invariant_check(rig: &Rig, tag: &str) -> Seeded {
     let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
-    let produced = predecessor_produced(rig, "inv-prev/artifact.json");
+    let produced = predecessor_produced(rig, "inv-prev/artifact.json", &coding_request_id);
     done_writer_with_handoff(
         &rig.store,
         &work_id,
@@ -1450,6 +1464,153 @@ fn a_remote_fix_run_collects_the_repaired_artifact() {
         vec![ArtifactFact::Present {
             digest: sha256_hex("artifact-v1", &manifest),
         }],
+    );
+}
+
+/// A remote Fix whose produced commit carries only the manifest
+/// supersede — the runtime repaired nothing — records the same
+/// `nothing_produced` verdict the local `produced == branch_start`
+/// check gives an empty run.
+#[test]
+fn a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced() {
+    let rig = rig("fix-manifest-only");
+    let (seeded, _predecessor) = seed_remote_fix(&rig, "remote-fix-manifest-only");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The endpoint produced only the shim's own manifest write over
+    // the predecessor's tracked manifest — `M artifact.json`, no
+    // runtime work.
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(&rig, "fm1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("objects.bundle", &product.bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("nothing_produced"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// The manifest-only classification requires the produced blob to be
+/// *this* invocation's bound manifest: a runtime that overwrote the
+/// predecessor's tracked manifest with non-manifest bytes — and did
+/// nothing else — is real work, so the delta falls through to the
+/// per-artifact verdicts and the slot records the same
+/// `Unfulfillable` the local tracked-collision rule reports.
+#[test]
+fn a_remote_fix_delta_of_only_a_non_manifest_slot_write_is_unfulfillable() {
+    let rig = rig("fix-nonmanifest-slot");
+    let (seeded, _predecessor) = seed_remote_fix(&rig, "remote-fix-nonmanifest");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let bogus = b"{\"format_version\":\"other/9\",\"staged\":true}";
+    let product = endpoint_produce(&rig, "fn1", &wire, &[], &[("artifact.json", bogus)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(
+        row.invalid_reason.as_deref(),
+        None,
+        "a non-Bound produced slot is real work, never nothing_produced"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "the slot records Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
     );
 }
 

@@ -318,13 +318,26 @@ fn blob_at(repo: &Path, produced: &str, path: &str) -> Result<Option<Vec<u8>>, C
 }
 
 /// Whether `produced` carries no runtime work over `branch_start`:
-/// no delta at all, or only the workspace-root `artifact.json` add
+/// no delta at all, or only the workspace-root `artifact.json` write
 /// the worker shim commits mechanically — the remote equivalent of
-/// the local `produced == branch_start` no-op check. A runtime change
-/// to a tracked `artifact.json` (status `M`, `D`, `T`) is real work.
-/// A diff that cannot be read proves nothing — the run is not a
+/// the local `produced == branch_start` no-op check. The shim's
+/// writes are the add on a base that lacks the slot and the supersede
+/// of a predecessor's tracked manifest — both surface as `A`/`M` in
+/// the name-status, and both leave this invocation's bound manifest
+/// in the produced tree. A produced `artifact.json` that is *not*
+/// Bound — a runtime-modified slot the shim refused, or a shim write
+/// that failed — is real work: the delta falls through to the
+/// per-artifact `Unfulfillable`/`Missing` verdicts, the same
+/// tracked-collision rule the local path applies. A delete or
+/// typechange of the slot, and any other path, is real work. A diff
+/// or blob that cannot be read proves nothing — the run is not a
 /// no-op.
-fn produced_is_manifest_only_delta(repo: &Path, branch_start: &str, produced: &str) -> bool {
+fn produced_is_manifest_only_delta(
+    repo: &Path,
+    invocation: &workloop_core::domain::Invocation,
+    branch_start: &str,
+    produced: &str,
+) -> bool {
     let Ok(changed) = git(
         repo,
         &[
@@ -337,7 +350,20 @@ fn produced_is_manifest_only_delta(repo: &Path, branch_start: &str, produced: &s
     ) else {
         return false;
     };
-    changed.lines().all(|line| line == "A\tartifact.json")
+    let mut manifest_slot_only = changed.lines().peekable();
+    if manifest_slot_only.peek().is_none() {
+        return true;
+    }
+    if !manifest_slot_only.all(|line| line == "A\tartifact.json" || line == "M\tartifact.json") {
+        return false;
+    }
+    match blob_at(repo, produced, "artifact.json") {
+        Ok(Some(blob)) => matches!(
+            crate::supervisor::manifest_binding(&blob, invocation),
+            crate::supervisor::ManifestBinding::Bound
+        ),
+        _ => false,
+    }
 }
 
 /// Validate and commit one remote collection.
@@ -781,11 +807,12 @@ fn validate_produced(
     // `base_commit` (which stays the ancestry pin above). The worker
     // shim commits the artifact manifest itself, so the no-op test
     // reads the produced diff rather than commit identity: a branch
-    // whose only delta against its start is the manifest add moved
-    // nothing the runtime made.
+    // whose only delta against its start is the manifest add or
+    // supersede — still carrying this invocation's bound manifest —
+    // moved nothing the runtime made.
     let branch_start = crate::remote_prepare::expected_head(request);
     if !invocation.required_artifacts.is_empty()
-        && produced_is_manifest_only_delta(&layout.repository, &branch_start, &produced)
+        && produced_is_manifest_only_delta(&layout.repository, invocation, &branch_start, &produced)
     {
         return Err(invalid("nothing_produced"));
     }

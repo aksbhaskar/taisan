@@ -1,7 +1,7 @@
 # Per-change security review — PR #533 (remote Coding/Fix/InvariantCheck run)
 
-- **Reviewed head**: `c394570d62d5f4e5f668ed275b657a28bc50d0cc` (plus
-  this round's doc fix; no code changed since).
+- **Reviewed head**: `47f8ee546afe3c0a75ac82ea9cf049f58d06b989` (plus
+  this round's manifest-supersede fix; the new code is covered below).
 - **Reviewer**: shadow-verdict-fix converge run (agent), 2026-11-30.
 - **Scope**: branch `issue-381-agent`. Production surfaces touched:
   `crates/workloop-executor/src/runner.rs` (workspace rebuild from a
@@ -52,12 +52,12 @@
   (`runner.rs:991-1000`).
 - **Worker-visible trees keep the plain-file gate**: overlay items
   walk staging through the same `path_is_safe` + `symlink_metadata`
-  refusal as `copy_tree` (`runner.rs:1003-1028`, `1968-1990`), with
+  refusal as `copy_tree` (`runner.rs:1009-1037`, `1971-1993`), with
   `source.bundle` itself excluded from workspace content; `walk` does
-  not descend into symlinks (`runner.rs:1992-2007`). `handoff.json` is
+  not descend into symlinks (`runner.rs:1995-2010`). `handoff.json` is
   read only through `read_bounded_file` — `symlink_metadata` plus
-  regular-file check plus byte cap (`runner.rs:1534-1580`,
-  `1917-1923`) — then strictly parsed and bound to the recorded
+  regular-file check plus byte cap (`runner.rs:1536-1580`,
+  `1912-1954`) — then strictly parsed and bound to the recorded
   request/Invocation identity (`runner.rs:1611-1627`).
 - **Produced bundle claims are proven before transport**: the managed
   branch tip must equal `manifest.produced_commit` before
@@ -81,12 +81,28 @@
   `Acknowledged` handoff rows and skips uncollected artifacts
   (`supervisor.rs:1893-1932`), so minting an export still requires the
   bound terminal receipt collection already proved.
+- **The manifest supersede stays inside the remote contract**: under
+  `TAISAN_REMOTE_INVOCATION` the shim rewrites a tracked
+  `artifact.json` only when its bytes parse as
+  `taisan.worker.artifact/1` — the format the produced-commit contract
+  itself plants for successors (`main.rs` `tracked_manifest_debris`).
+  Any other tracked bytes (non-manifest payload, symlink leaf, body
+  beyond the probe bound) keep the repository-content refusal, and a
+  local launch keeps the unconditional refusal; collection-side the
+  binding rule is unchanged — only a blob Bound to this invocation is
+  `Present`, and a produced delta of only the manifest slot (`A` or
+  `M` on `artifact.json`) is the remote `nothing_produced` only when
+  the produced blob is Bound — a non-Bound slot write is real work the
+  verdicts judge `Unfulfillable` (`remote_collect.rs:335-367`,
+  `:813-817`).
 
 ## Findings and dispositions
 
 | Finding | Disposition | Evidence |
 | --- | --- | --- |
 | Endpoint-contract text pinned every role's expected head under `refs/taisan/export/base`; only Coding uses `base` — Fix/InvariantCheck/CodeReview pin `predecessor`/`artifact`/`review-head` with `base` separately required | Resolved in-change — §5 now describes the always-required base pin plus the role-ref head pin exactly as `expected_head_ref` and `build_workspace` verify it | `docs/remote-executor-endpoint.md:150-160`; `remote_prepare.rs:150-169`; `runner.rs:942-958`; `remote_export.rs:278-325` |
+| A remote successor producing run could never earn `Present`: the predecessor's produced commit carries the bound manifest as tracked bytes the shim refused to rewrite, leaving a Foreign manifest → `Unfulfillable`; and the masked test seeded a non-manifest predecessor file the real chain never contains | Resolved in-change — remote-custody supersede of manifest-shaped tracked debris, a manifest-only delta (`A`/`M` on `artifact.json` with a Bound produced blob) classified `nothing_produced`, and the predecessor fixture now seeds the real manifest shape | `main.rs` `write_artifact_manifest`/`tracked_manifest_debris`; `remote_collect.rs:335-367`; `remote_producing_driver.rs` `predecessor_produced`, `a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced`, `a_remote_fix_delta_of_only_a_non_manifest_slot_write_is_unfulfillable`; `wire_contract.rs` supersede/tracked-content/local-refusal tests |
+| This record's line locators drifted from the snapshot head (the cited `read_bounded_file` range was the collect item closure; overlay/`copy_tree`/`walk` ranges were off by the same shift), contradicting its "no code changed" claim | Resolved in-change — locators corrected to the recorded head and the reviewed-head note rewritten | `runner.rs:1009-1037`, `1536-1580`, `1912-1954`, `1971-1993`, `1995-2010` |
 | Required-tier change carried no `docs/security/reviews/` record | Resolved in-change — this record | `docs/security/review-policy.md:104-110` |
 | Executor-side `git_env` lacks the `-c core.hooksPath=/dev/null`, `credential.helper=`, and `GIT_CONFIG_COUNT` clearing that `remote_export`'s git invocations and `isolation::prepare` carry, while `rev-parse`/`status`/`bundle create` run in repos a Worker can influence | Waived — pre-existing, not introduced here (`bundle_objects` ran in the Worker-writable workspace before this PR); none of the invoked commands execute hooks or config-designated external helpers, and the one-start slot keeps worker-modified trees out of the `workspace_is_pinned`/`status` path. Recorded as a hardening note for follow-up | `runner.rs:1844-1852`; `remote_export.rs:333-339`; `isolation.rs:86-104`; `runner.rs:913-917` |
 | Worker-side `remote_invocation()` tests marker presence, not the `=1` value the docs name | Waived — the env is an endpoint-built allowlist, so presence is itself the unforgeable signal; value-checking would add nothing | `taisan-worker-claude/src/main.rs:1621-1623`; `runner.rs:597-602` |

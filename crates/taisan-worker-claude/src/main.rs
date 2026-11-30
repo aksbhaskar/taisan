@@ -1568,10 +1568,15 @@ fn write_simple_report(
 /// A tracked `artifact.json` is repository content — possibly one the
 /// runtime itself committed — and is never rewritten: the collision
 /// is a stderr diagnostic and the supervisor's evidence records the
-/// file it finds, never `Present` for this invocation. Any other
-/// failed write is a stderr diagnostic too, not a shim failure: the
-/// supervisor's artifact evidence then records `missing` honestly,
-/// while `report.json` still carries the run's claims.
+/// file it finds, never `Present` for this invocation. Remote custody
+/// is the one exception: the produced commit carries the manifest by
+/// contract, so a successor's checkout holds the *predecessor's*
+/// bound manifest as tracked bytes — shim evidence, not repository
+/// content, which this invocation's own manifest supersedes in the
+/// new produced commit. Any other failed write is a stderr diagnostic
+/// too, not a shim failure: the supervisor's artifact evidence then
+/// records `missing` honestly, while `report.json` still carries the
+/// run's claims.
 fn write_artifact_manifest(
     request: &WorkerRequestV2,
     workspace: &Path,
@@ -1582,7 +1587,7 @@ fn write_artifact_manifest(
         return;
     }
     let path = workspace.join("artifact.json");
-    if artifact_json_tracked(workspace) {
+    if artifact_json_tracked(workspace) && !tracked_manifest_debris(&path) {
         eprintln!("artifact.json: tracked in the workspace repository; manifest write skipped");
         return;
     }
@@ -1714,6 +1719,42 @@ fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &P
         }
         Err(e) => eprintln!("handoff.json: {e}"),
     }
+}
+
+/// Whether a tracked `artifact.json` is superseded shim evidence
+/// rather than repository content — only under remote custody, where
+/// the contract itself puts the produced commit's bound manifest in
+/// the tree. A remote successor's checkout then holds the
+/// *predecessor's* manifest as tracked bytes; the format test, not
+/// the bound identity, decides — a re-run of this invocation over its
+/// own committed manifest must rewrite too, and a manifest the
+/// runtime itself committed is overwritten with the shim's mechanical
+/// claims. Any other tracked bytes — a non-manifest payload, a
+/// symlink leaf, or a body beyond the probe bound — stay untouchable
+/// repository content: the refusal stands and the collection's
+/// `Unfulfillable` verdict applies unchanged. A local launch commits
+/// no manifest, so nothing there is debris.
+fn tracked_manifest_debris(path: &Path) -> bool {
+    if !remote_invocation() {
+        return false;
+    }
+    let regular = fs::symlink_metadata(path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !regular {
+        return false;
+    }
+    // The canonical manifest is a few hundred bytes; a tracked file
+    // larger than the probe bound cannot be one — refuse it as
+    // content without buffering it.
+    let Ok(bytes) = read_bounded(path, 8192) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+        .as_deref()
+        == Some("taisan.worker.artifact/1")
 }
 
 /// Whether the workspace repository tracks `artifact.json` — staged

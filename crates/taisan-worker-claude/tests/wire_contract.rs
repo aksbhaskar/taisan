@@ -2618,6 +2618,219 @@ fn a_remote_invocation_produces_the_handoff_manifest() {
     assert_eq!(artifact.bytes, manifest_bytes.len() as u64);
 }
 
+/// Remote custody puts the produced commit's bound manifest in the
+/// tree, so a successor's checkout holds the *predecessor's* manifest
+/// as tracked bytes. That tracked file is superseded shim evidence,
+/// not repository content: the produced commit must carry this
+/// invocation's own bound manifest — a foreign manifest left in place
+/// could never become `Present` for the collection.
+#[test]
+fn a_remote_invocation_supersedes_a_predecessor_manifest() {
+    let dir = tmp("remote-supersede");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // The predecessor's produced state: a bound
+    // `taisan.worker.artifact/1` manifest naming another invocation,
+    // committed as tracked workspace content.
+    let predecessor = serde_json::to_string(&json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "other-worker",
+        "request_id": "e-0:inv:0",
+        "invocation_id": "inv-prev",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    }))
+    .unwrap();
+    fs::write(ws.join("artifact.json"), &predecessor).unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "predecessor produced"]);
+
+    let events = events_file(
+        &dir,
+        "repaired\n\n```taisan-result\n{\"notes\":\"fixed\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-supersede", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "repair.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit carries this invocation's bound manifest —
+    // never the predecessor's tracked bytes.
+    let produced_blob = git(&ws, &["show", "HEAD:artifact.json"]);
+    let produced_manifest: Value =
+        serde_json::from_str(&produced_blob).expect("produced artifact.json parses");
+    assert_eq!(
+        produced_manifest["format_version"].as_str(),
+        Some("taisan.worker.artifact/1")
+    );
+    assert_eq!(
+        produced_manifest["invocation_id"].as_str(),
+        Some("inv-1"),
+        "the produced manifest binds this invocation: {produced_blob}"
+    );
+    assert_eq!(produced_manifest["request_id"].as_str(), Some("e-1:inv:1"),);
+    assert_eq!(
+        git(&ws, &["diff", "--name-status", "HEAD~2", "HEAD"]),
+        "M\tartifact.json\nA\trepair.txt",
+        "the produced delta is the runtime's repair plus the manifest supersede"
+    );
+
+    // The handoff descriptor digests the produced bytes.
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    let artifact = handoff
+        .artifacts
+        .iter()
+        .find(|a| a.path == "artifact.json")
+        .expect("the manifest descriptor is declared");
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        artifact.claimed_sha256,
+        sha256_hex("artifact-v1", &manifest_bytes)
+    );
+}
+
+/// The remote supersede is scoped to manifest-shaped debris: a
+/// tracked `artifact.json` holding any other bytes is repository
+/// content the shim never rewrites — the same collision the local
+/// path reports `Unfulfillable`.
+#[test]
+fn a_remote_invocation_never_rewrites_tracked_non_manifest_artifact() {
+    let dir = tmp("remote-tracked-content");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join("artifact.json"), "real repository content\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "upstream ships artifact.json"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-tracked", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        "real repository content",
+        "tracked non-manifest content is never rewritten"
+    );
+}
+
+/// Without the remote marker even a manifest-shaped tracked
+/// `artifact.json` is repository content: the supersede is a
+/// remote-custody rule for predecessor produced commits, and a local
+/// launch must keep the unconditional tracked refusal.
+#[test]
+fn a_local_invocation_never_supersedes_a_tracked_manifest() {
+    let dir = tmp("local-tracked-manifest");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let tracked = serde_json::to_string(&json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "other-worker",
+        "request_id": "e-0:inv:0",
+        "invocation_id": "inv-prev",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    }))
+    .unwrap();
+    fs::write(ws.join("artifact.json"), &tracked).unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "repo ships a manifest-shaped file"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("local-tracked", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        tracked.trim_end(),
+        "a local launch never rewrites tracked content"
+    );
+}
+
 #[test]
 fn a_remote_read_only_invocation_writes_no_handoff() {
     let dir = tmp("remote-readonly");
