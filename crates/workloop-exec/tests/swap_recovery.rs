@@ -907,6 +907,7 @@ fn u46c_interrupted_export_import_recovers_under_changed_config_without_duplicat
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let spawns = Rc::new(Cell::new(0usize));
     let prior_argv = vec![fixture_bin(), "clean-exit".into()];
@@ -1295,6 +1296,7 @@ fn u46c_recollection_acknowledges_and_retains_git_objects_under_changed_config()
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let spawns = Rc::new(Cell::new(0usize));
     let prior_argv = vec![fixture_bin(), "clean-exit".into()];

@@ -116,6 +116,7 @@ fn endpoint_config(dir: &Path) -> EndpointConfig {
         max_clock_offset_ms: 0,
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
+        verification: None,
     }
 }
 
@@ -2475,6 +2476,603 @@ fn checkpoint_flush_gate_refuses_a_forged_known_key_stamp() {
     self_effect::write_stamp(&stamp_dir_of(&fx), &forged).unwrap();
 
     let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+// ---------------------------------------------------------------------
+// #383: `verify-task/1` requests — the supervisor-authorized
+// verification boundary. A `verify/*` request stages a verify task
+// body, launches the endpoint-configured verifier binary — never the
+// Worker adapter — and collects `verification.json` evidence that
+// re-binds to the sealed task. Fixtures run the real service with a
+// scripted process table; the verifier is a spawned command line,
+// never a live binary.
+// ---------------------------------------------------------------------
+
+const VERIFY_ARTIFACT: &str = "inv-v/patch";
+const VERIFY_ID: &str = "verify/inv-v/patch";
+
+fn verify_endpoint_config(dir: &Path) -> EndpointConfig {
+    let mut config = endpoint_config(dir);
+    config.verification = Some(workloop_executor::config::VerificationConfig {
+        verifier_argv: vec!["/opt/taisan/taisan-verifier".into()],
+        egress_allowlist: vec!["allowed.example".into()],
+        toolchain: None,
+        caches: vec![],
+    });
+    config
+}
+
+fn verify_fixture(
+    dir: &Path,
+    config: EndpointConfig,
+) -> (ExecutorService, ScriptedProcessControl, EndpointState) {
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    (service, port, state)
+}
+
+/// The staged verify task body — `verify/<artifact>` naming the
+/// produced commit the staged bundle pins.
+fn verify_task_body(
+    artifact_id: &str,
+    base: &str,
+    produced: &str,
+    argv_set: Vec<Vec<String>>,
+    egress_hosts: Vec<String>,
+) -> Vec<u8> {
+    let task = workloop_core::executor::VerifyTaskV1 {
+        format_version: workloop_core::executor::VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: format!("verify/{artifact_id}"),
+        artifact_id: artifact_id.into(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: "local".into(),
+            repository: artifact_id.into(),
+        },
+        base_commit: base.into(),
+        produced_commit: produced.into(),
+        argv: argv_set,
+        environment: workloop_core::executor::VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts,
+        },
+        bounds: workloop_core::executor::VerifyBounds {
+            per_command_timeout_ms: 60_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    task.to_canonical_bytes().expect("task canonicalizes")
+}
+
+fn verify_identity(service: &ExecutorService, task: &[u8]) -> ExecutorIdentity {
+    ExecutorIdentity {
+        installation_id: INSTALLATION.into(),
+        endpoint_id: ENDPOINT.into(),
+        endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+        bound_incarnation_id: service.incarnation().to_string(),
+        request_id: VERIFY_ID.into(),
+        invocation_id: VERIFY_ID.into(),
+        request_digest: sha256_hex("taisan.test.request", task),
+    }
+}
+
+fn issue_verify(
+    service: &ExecutorService,
+    task: &[u8],
+    op_id: &str,
+    kind: OperationKind,
+    payload: serde_json::Value,
+) -> Result<ExecutorReceiptV1, EnvelopeError> {
+    let command =
+        ExecutorCommandV1::new(verify_identity(service, task), op_id, kind, payload).expect("seal");
+    issue_command(service, &command)
+}
+
+fn verify_launch_config(deadline: i64) -> serde_json::Value {
+    json!({
+        "profile_id": PROFILE,
+        "work_id": "w-fixture",
+        "workspace_grant": "writable",
+        "workspace_git": true,
+        "required_capabilities": ["artifact_verification"],
+        "limits": {
+            "max_input_bytes": 1048576,
+            "max_output_bytes": 1048576,
+            "max_item_count": 32,
+            "operation_timeout_ms": 60000
+        },
+        "deadline_unix_seconds": deadline,
+        "stop_grace_ms": 250,
+        "runtime_auth_mount": false
+    })
+}
+
+fn verify_prepare_payload(
+    task: &[u8],
+    bundle: &[u8],
+    config: &serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(config),
+        "items": [
+            {
+                "item_id": "request",
+                "dest": "request",
+                "path": "request.json",
+                "digest": item_content_digest(task),
+                "bytes": task.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(task),
+            },
+            {
+                "item_id": "source-bundle",
+                "dest": "workspace",
+                "path": "source.bundle",
+                "digest": item_content_digest(bundle),
+                "bytes": bundle.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(bundle),
+            },
+        ]
+    })
+}
+
+/// A `verify-result/1` body binding the sealed task — every digest by
+/// the verifier's own recipe.
+fn verify_result_body(task: &workloop_core::executor::VerifyTaskV1, outcome: &str) -> Vec<u8> {
+    use workloop_core::executor::*;
+    let command_set_digest = verify_command_set_digest(&task.argv).unwrap();
+    let environment = VerifyEnvironmentReport {
+        profile_id: task.environment.profile_id.clone(),
+        enforcement: "hygiene".into(),
+        egress_hosts: task.environment.egress_hosts.clone(),
+        toolchain_digest: None,
+        cache_digests: vec![],
+    };
+    let environment_digest = verify_environment_digest(
+        &environment,
+        &task.artifact_id,
+        &task.produced_commit,
+        &command_set_digest,
+        &task.verification_id,
+    )
+    .unwrap();
+    let results: Vec<VerifyCommandEvidence> = task
+        .argv
+        .iter()
+        .map(|argv| {
+            let tail = format!("{outcome} output");
+            VerifyCommandEvidence {
+                argv_digest: verify_argv_digest(argv).unwrap(),
+                argv: argv.clone(),
+                outcome: outcome.into(),
+                detail: String::new(),
+                exit_code: Some(if outcome == "pass" { 0 } else { 1 }),
+                signal: None,
+                elapsed_ms: 3,
+                output_bytes: tail.len() as u64,
+                output_digest: item_content_digest(tail.as_bytes()),
+                output_tail: tail,
+            }
+        })
+        .collect();
+    let result = VerifyResultV1 {
+        format_version: VERIFY_RESULT_V1_FORMAT.into(),
+        verification_id: task.verification_id.clone(),
+        artifact_id: task.artifact_id.clone(),
+        repository: task.repository.clone(),
+        produced_commit: task.produced_commit.clone(),
+        command_set_digest,
+        environment,
+        environment_digest,
+        status: "complete".into(),
+        refusal_reason: None,
+        result_set_digest: verify_result_set_digest(&results).unwrap(),
+        results,
+    };
+    result.to_canonical_bytes().unwrap()
+}
+
+/// The whole bound lifecycle: a verify task prepares, launches the
+/// endpoint's verifier binary (never the Worker adapter), and
+/// collects `verification.json` evidence that re-binds to the sealed
+/// task — plus the durable record carrying `task_kind: verify`.
+#[test]
+fn a_verify_request_lifecycle_collects_bounded_evidence() {
+    let dir = test_dir("verify-lifecycle");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set, vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    assert_eq!(
+        state.request(VERIFY_ID).unwrap().unwrap().task_kind,
+        "verify",
+        "the durable record carries the verify task kind"
+    );
+
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+
+    // The verifier — not the Worker adapter — was spawned over the
+    // rebuilt workspace pinned at the produced commit.
+    let commands = port.spawned_commands();
+    assert_eq!(commands.len(), 1);
+    assert!(
+        commands[0].contains("taisan-verifier") && commands[0].contains(" run "),
+        "the verifier binary runs the verify task: {}",
+        commands[0]
+    );
+    let ws = request_dir.join("workspace");
+    assert!(ws.join(".git").is_dir());
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), produced);
+
+    // The verifier exits having written its evidence.
+    let parsed_task =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/verification.json"),
+        verify_result_body(&parsed_task, "pass"),
+    )
+    .unwrap();
+    std::fs::write(request_dir.join("out/verification.log"), b"verifier log\n").unwrap();
+    port.exit_all(0);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "collected");
+    let items = receipt.result["items"].as_array().unwrap();
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|i| i["item_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"verification.json"));
+    assert!(ids.contains(&"verification.log"));
+    assert!(
+        !ids.contains(&"report.json"),
+        "a verify run carries no worker report"
+    );
+    // The collected evidence re-parses and binds the sealed task.
+    let evidence_item = items
+        .iter()
+        .find(|i| i["item_id"] == "verification.json")
+        .unwrap();
+    let body =
+        workloop_executor::auth::base64_nopad_decode(evidence_item["data_b64"].as_str().unwrap())
+            .unwrap();
+    let evidence = workloop_core::executor::VerifyResultV1::parse(&body, 64).unwrap();
+    assert_eq!(evidence.verification_id, VERIFY_ID);
+    assert_eq!(evidence.produced_commit, produced);
+
+    let collection_id = receipt.result["collection_id"].clone();
+    let collection_digest_value = receipt.result["collection_digest"].clone();
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest_value}),
+    )
+    .expect("acknowledge");
+    assert_eq!(receipt.result["status"], "acknowledged");
+}
+
+/// An endpoint without `[verification]` refuses the task at prepare —
+/// and never declares the capability the coordinator would gate on.
+#[test]
+fn a_verify_task_refuses_an_unprovisioned_endpoint() {
+    let dir = test_dir("verify-unprovisioned");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    // `endpoint_config` carries `verification: None`.
+    let (service, _port, _state) = verify_fixture(&dir, endpoint_config(&dir));
+    assert!(
+        !service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "artifact_verification"),
+        "the capability is never declared without the section"
+    );
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// A task naming a verification identity other than the wire request
+/// is an identity refusal, never a staged request.
+#[test]
+fn a_verify_task_refuses_a_mismatched_verification_identity() {
+    let dir = test_dir("verify-mismatch");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    // The task body names a different artifact's verification id.
+    let task_bytes = verify_task_body(
+        "other-artifact",
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+    assert!(state.request(VERIFY_ID).unwrap().is_none());
+}
+
+/// Egress is separately governed: a declared host outside the
+/// endpoint's configured allowlist refuses the whole task.
+#[test]
+fn a_verify_task_refuses_unlisted_egress_hosts() {
+    let dir = test_dir("verify-egress");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec!["unlisted.example".into()],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// A verification boundary carries no credential: `runtime_auth_mount`
+/// on a verify request is refused at prepare — and a record written
+/// around the gate still cannot launch with it.
+#[test]
+fn a_verify_task_never_mounts_a_runtime_credential() {
+    let dir = test_dir("verify-auth-mount");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let mut config = verify_launch_config(now_seconds() + 3600);
+    config["runtime_auth_mount"] = json!(true);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// A prepare replayed byte-identically returns the recorded
+/// `prepared_id` — the endpoint's replay fence makes a coordinator
+/// re-mint cheap, never a second staged request.
+#[test]
+fn an_identical_verify_prepare_replays_the_staged_request() {
+    let dir = test_dir("verify-replay");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let payload = verify_prepare_payload(&task_bytes, &bundle, &config);
+    let first = issue_verify(&service, &task_bytes, "op-prepare", OperationKind::Prepare, payload.clone())
+        .expect("prepare");
+    let second = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare-2",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("replay");
+    assert_eq!(first.result["status"], "prepared");
+    assert_eq!(second.result["status"], "prepared");
+    assert_eq!(first.result["prepared_id"], second.result["prepared_id"]);
+}
+
+/// A staged bundle that cannot prove the task's pinned produced
+/// commit refuses the start — the workspace is never built on a
+/// commit the task did not seal.
+#[test]
+fn a_verify_start_refuses_a_bundle_missing_the_produced_commit() {
+    let dir = test_dir("verify-wrong-commit");
+    write_credentials(&dir);
+    let (_produced, bundle) = source_bundle(&dir, "source");
+    // A valid 40-hex commit the bundle provably does not carry.
+    let foreign_commit = "1".repeat(40);
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &foreign_commit,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "known_not_started");
+    assert_eq!(port.spawn_calls(), 0, "the verifier never spawned");
+}
+
+/// Evidence naming a foreign verification identity invalidates the
+/// collection — the endpoint never ships a body that answers a
+/// different task.
+#[test]
+fn verify_evidence_naming_a_foreign_identity_invalidates_the_collection() {
+    let dir = test_dir("verify-foreign-evidence");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["true".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set.clone(), vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // The evidence answers a different verification identity.
+    let mut foreign = workloop_core::executor::VerifyTaskV1::parse(&task_bytes).unwrap();
+    foreign.verification_id = "verify/other-artifact".into();
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/verification.json"),
+        verify_result_body(&foreign, "pass"),
+    )
+    .unwrap();
+    port.exit_all(0);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
     assert_eq!(receipt.result["status"], "invalid");
     assert_eq!(receipt.result["reason"], "collection_invalid");
 }

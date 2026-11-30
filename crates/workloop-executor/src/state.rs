@@ -213,8 +213,18 @@ pub struct RequestRecord {
     /// Whether the Worker gets the staged runtime credential at
     /// `/taisan/runtime-auth`.
     pub runtime_auth_mount: bool,
+    /// `worker` | `verify` — the task body kind the staged `request`
+    /// item parses as (`#383`). Defaults to `worker` so request
+    /// records written before verification existed read back
+    /// unchanged.
+    #[serde(default = "default_task_kind")]
+    pub task_kind: String,
     /// `prepared` | `started` | `stopped` | `collected` | `acknowledged`.
     pub state: String,
+}
+
+fn default_task_kind() -> String {
+    "worker".to_string()
 }
 
 impl RequestRecord {

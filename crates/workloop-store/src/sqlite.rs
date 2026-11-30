@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `21` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `21`
+//! `PRAGMA user_version` is the format gate: `22` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `22`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -72,8 +72,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (`docs/executor-transport-contract.md` §14, #378).
 /// `21` adds the `review_arms` / `review_arm_events` review-arm ledger
 /// (`docs/review-arming.md` §3, #310).
+/// `22` adds the `verification_runs` durable supervisor-authorized
+/// remote-verification record (`docs/executor-transport-contract.md`
+/// §6, #383).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 21;
+pub(crate) const FORMAT_VERSION: i64 = 22;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -119,6 +122,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "stop_intents",
     "store_meta",
     "verification_results",
+    "verification_runs",
     "worker_request_bodies",
     "worker_request_exports",
     "work_issue_refs",
@@ -183,6 +187,11 @@ const V19_ADDED_TABLES: &[&str] = &["executor_reconcile"];
 /// `docs/review-arming.md` §3, #310). Installed by the same `SCHEMA`
 /// batch on upgrade.
 const V21_ADDED_TABLES: &[&str] = &["review_arm_events", "review_arms"];
+
+/// The table the v21 → v22 migration adds (the durable
+/// supervisor-authorized remote-verification record, #383).
+/// Installed by the same `SCHEMA` batch on upgrade.
+const V22_ADDED_TABLES: &[&str] = &["verification_runs"];
 
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
@@ -425,6 +434,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -441,6 +451,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -456,6 +467,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -470,6 +482,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -483,6 +496,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -495,6 +509,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -506,6 +521,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -521,6 +537,7 @@ impl SqliteStore {
                             && !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -533,15 +550,26 @@ impl SqliteStore {
                         !V17_ADDED_TABLES.contains(t)
                             && !V19_ADDED_TABLES.contains(t)
                             && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
+                    })
+                    .all(|t| present.contains(*t))
+            } else if version < 21 {
+                // A v18–v20 file holds every table except v20's
+                // reconcile cursor, v21's arm-ledger tables, and v22's
+                // verification record (v19 adds a column, not a table).
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| {
+                        !V19_ADDED_TABLES.contains(t)
+                            && !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v18–v20 file holds every table except v20's
-                // reconcile cursor and v21's arm-ledger tables (v19
-                // adds a column, not a table).
+                // A v21 file lacks only the v22 verification record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V19_ADDED_TABLES.contains(t) && !V21_ADDED_TABLES.contains(t))
+                    .filter(|t| !V22_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1555,6 +1583,34 @@ fn executor_reconcile_from_row(
     })
 }
 
+const VERIFICATION_RUN_COLS: &str = "verification_id, artifact_id, endpoint_id, \
+     bound_incarnation_id, endpoint_identity_digest, protocol_version, capabilities_digest, \
+     launch_config_digest, request_digest, deadline_unix_seconds, phase, stop_intent, \
+     collection_body, collection_digest, detail, updated_seq";
+
+fn verification_run_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<workloop_core::executor::VerificationRunRecord, rusqlite::Error> {
+    Ok(workloop_core::executor::VerificationRunRecord {
+        verification_id: row.get(0)?,
+        artifact_id: row.get(1)?,
+        endpoint_id: row.get(2)?,
+        bound_incarnation_id: row.get(3)?,
+        endpoint_identity_digest: row.get(4)?,
+        protocol_version: row.get(5)?,
+        capabilities_digest: row.get(6)?,
+        launch_config_digest: row.get(7)?,
+        request_digest: row.get(8)?,
+        deadline_unix_seconds: row.get(9)?,
+        phase: row.get(10)?,
+        stop_intent: row.get::<_, i64>(11)? != 0,
+        collection_body: row.get(12)?,
+        collection_digest: row.get(13)?,
+        detail: row.get(14)?,
+        updated_seq: row.get(15)?,
+    })
+}
+
 const EXECUTOR_COLLECTION_COLS: &str = "request_id, invocation_id, collection_id, \
      collection_digest, collection_body, body_digest, state, invalid_reason, recorded_seq";
 
@@ -2438,6 +2494,62 @@ impl ReadView for Tx<'_> {
             params![request_id],
             executor_reconcile_from_row,
         )
+    }
+
+    fn verification_run(
+        &self,
+        verification_id: &str,
+    ) -> Result<Option<workloop_core::executor::VerificationRunRecord>, StoreError> {
+        let run = self.query_opt(
+            &format!(
+                "SELECT {VERIFICATION_RUN_COLS} FROM verification_runs WHERE verification_id=?1"
+            ),
+            params![verification_id],
+            verification_run_from_row,
+        )?;
+        // A row carrying a phase outside the closed vocabulary is
+        // corrupt — an error the drive fences on, never a state a
+        // resume could silently act on.
+        match run {
+            Some(run)
+                if workloop_core::executor::VERIFICATION_RUN_PHASES
+                    .contains(&run.phase.as_str()) =>
+            {
+                Ok(Some(run))
+            }
+            Some(run) => Err(StoreError::Internal {
+                detail: format!(
+                    "verification run {} carries unknown phase {:?}",
+                    run.verification_id, run.phase
+                ),
+            }),
+            None => Ok(None),
+        }
+    }
+
+    fn verification_runs_for_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Vec<workloop_core::executor::VerificationRunRecord>, StoreError> {
+        let runs = self.query_all(
+            &format!(
+                "SELECT {VERIFICATION_RUN_COLS} FROM verification_runs \
+                 WHERE artifact_id=?1 ORDER BY updated_seq"
+            ),
+            params![artifact_id],
+            verification_run_from_row,
+        )?;
+        for run in &runs {
+            if !workloop_core::executor::VERIFICATION_RUN_PHASES.contains(&run.phase.as_str()) {
+                return Err(StoreError::Internal {
+                    detail: format!(
+                        "verification run {} carries unknown phase {:?}",
+                        run.verification_id, run.phase
+                    ),
+                });
+            }
+        }
+        Ok(runs)
     }
 
     fn executor_collection(
@@ -3917,6 +4029,123 @@ impl TxView for Tx<'_> {
                         detail: format!(
                             "executor reconcile cursor {} advanced concurrently",
                             cursor.request_id
+                        ),
+                    });
+                }
+            }
+            Effect::UpsertVerificationRun { run, expected_seq } => {
+                let bound: Option<i64> = self.query_opt(
+                    "SELECT 1 FROM artifact_handoffs WHERE artifact_id=?1",
+                    params![run.artifact_id],
+                    |row| row.get(0),
+                )?;
+                if bound.is_none() {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "verification run {} names un-handed-off artifact {}",
+                            run.verification_id, run.artifact_id
+                        ),
+                    });
+                }
+                // Phase moves are monotonic forward along the closed
+                // vocabulary: the write gate refuses a phase outside it,
+                // a regression, or a move off a terminal
+                // (`acknowledged`/`refused`/`lost`) row.
+                if !workloop_core::executor::VERIFICATION_RUN_PHASES.contains(&run.phase.as_str()) {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "verification run {} carries unknown phase {:?}",
+                            run.verification_id, run.phase
+                        ),
+                    });
+                }
+                let existing: Option<(String, i64, i64)> = self.query_opt(
+                    "SELECT phase, stop_intent, updated_seq FROM verification_runs \
+                     WHERE verification_id=?1",
+                    params![run.verification_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                match existing {
+                    None if *expected_seq != 0 => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "verification run {} was believed recorded at \
+                                 seq {} but is absent",
+                                run.verification_id, expected_seq
+                            ),
+                        });
+                    }
+                    Some((_, _, seq)) if seq != *expected_seq => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "verification run {} advanced concurrently",
+                                run.verification_id
+                            ),
+                        });
+                    }
+                    Some((old_phase, old_stop, _)) => {
+                        let ordinal = |p: &str| {
+                            workloop_core::executor::VERIFICATION_RUN_PHASES
+                                .iter()
+                                .position(|v| *v == p)
+                                .unwrap_or(usize::MAX)
+                        };
+                        let terminal = |p: &str| matches!(p, "acknowledged" | "refused" | "lost");
+                        if terminal(&old_phase)
+                            || ordinal(&run.phase) < ordinal(&old_phase)
+                            || (old_stop != 0 && !run.stop_intent)
+                        {
+                            return Err(StoreError::ConstraintConflict {
+                                detail: format!(
+                                    "verification run {} regressed from {old_phase} to {}",
+                                    run.verification_id, run.phase
+                                ),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                let n = self.exec(
+                    "INSERT INTO verification_runs \
+                     (verification_id, artifact_id, endpoint_id, \
+                      bound_incarnation_id, endpoint_identity_digest, protocol_version, \
+                      capabilities_digest, launch_config_digest, request_digest, \
+                      deadline_unix_seconds, phase, stop_intent, collection_body, \
+                      collection_digest, detail, updated_seq) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
+                     ON CONFLICT(verification_id) DO UPDATE SET \
+                     artifact_id=?2, endpoint_id=?3, bound_incarnation_id=?4, \
+                     endpoint_identity_digest=?5, protocol_version=?6, \
+                     capabilities_digest=?7, launch_config_digest=?8, request_digest=?9, \
+                     deadline_unix_seconds=?10, phase=?11, stop_intent=?12, \
+                     collection_body=?13, collection_digest=?14, detail=?15, \
+                     updated_seq=?16 \
+                     WHERE verification_runs.updated_seq=?17",
+                    params![
+                        run.verification_id,
+                        run.artifact_id,
+                        run.endpoint_id,
+                        run.bound_incarnation_id,
+                        run.endpoint_identity_digest,
+                        run.protocol_version,
+                        run.capabilities_digest,
+                        run.launch_config_digest,
+                        run.request_digest,
+                        run.deadline_unix_seconds,
+                        run.phase,
+                        run.stop_intent as i64,
+                        run.collection_body,
+                        run.collection_digest,
+                        run.detail,
+                        run.updated_seq,
+                        expected_seq,
+                    ],
+                )?;
+                if n == 0 {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "verification run {} advanced concurrently",
+                            run.verification_id
                         ),
                     });
                 }

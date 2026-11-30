@@ -277,6 +277,7 @@ fn remote_supervisor_bounded(
         verification: None,
         verification_placement: PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     })
     .with_v2_dispatch(V2Dispatch {
         bodies: rig.bodies.clone(),

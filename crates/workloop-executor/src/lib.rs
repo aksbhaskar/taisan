@@ -26,3 +26,4 @@ pub mod config;
 pub mod runner;
 pub mod service;
 pub mod state;
+pub mod verify_run;

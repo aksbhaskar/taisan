@@ -229,6 +229,7 @@ fn layout(root: &Path, work_id: &WorkId) -> (HandoffLayout, PathBuf) {
             verification: None,
             verification_placement: workloop_core::placement::PlacementTarget::Local,
             remote_verification_executor: None,
+            remote_verify: None,
         },
         ws_root.join(format!("ws-{}", work_id.0)),
     )
@@ -758,6 +759,7 @@ fn only_a_proven_dead_invocation_exports() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root.clone(), vec![], config())
         .with_handoff(layout);
@@ -1491,6 +1493,7 @@ fn a_source_bound_work_derives_base_from_the_workspace() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root.clone(), vec![], cfg)
         .with_handoff(layout.clone());
@@ -1559,6 +1562,7 @@ fn an_unreadable_workspace_base_wedges_the_recovery_bound() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root, vec![], config()).with_handoff(layout);
     let invocation = done_invocation(&e, "inv-badbase");
@@ -2993,6 +2997,7 @@ fn a_placement_conflict_does_not_starve_later_handoffs() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Remote,
         remote_verification_executor: Some("edge-1".into()),
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root.clone(), vec![], config())
         .with_handoff(layout);

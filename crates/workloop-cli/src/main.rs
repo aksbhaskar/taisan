@@ -2245,14 +2245,34 @@ fn build_supervisor(
     // refuses is the typed `Unavailable` verdict, never a silent
     // local run (`docs/remote-executor.md` §7.1).
     let placement = config.placement.as_ref().map_err(Clone::clone)?;
+    let remote_port: std::sync::Arc<dyn workloop_exec::remote_dispatch::RemoteDispatch> =
+        std::sync::Arc::new(workloop_exec::remote_driver::ProtocolDriver::new(
+            std::sync::Arc::new(workloop_executor::adapter::SshSessionFactory),
+        ));
+    // The remote-verification drive (#383): wired exactly when the
+    // placement policy pins verification remote and names an
+    // endpoint. Absent wiring under a remote pin keeps the recorded
+    // deferral — markers stand with no drive behind them.
+    let remote_verify = (placement.verification
+        == workloop_core::placement::PlacementTarget::Remote)
+        .then(|| placement.endpoint.clone())
+        .flatten()
+        .map(|endpoint| workloop_exec::remote_verify::RemoteVerifyDrive {
+            port: remote_port.clone(),
+            endpoint,
+            limits: workloop_core::executor::ExecutorLimits {
+                max_input_bytes: 64 * 1024 * 1024,
+                max_output_bytes: 16 * 1024 * 1024,
+                max_item_count: 4096,
+                operation_timeout_ms: 120_000,
+            },
+            scratch_root: workloop_exec::request_v2::invocation_io_root(&workspace_root),
+            profile_id: isolation_profile.id.to_string(),
+        });
     Ok(Some(
         supervisor
             .with_sandbox_mask_roots(vec![state_root.to_path_buf(), workspace_root.clone()])
-            .with_remote_dispatch(std::sync::Arc::new(
-                workloop_exec::remote_driver::ProtocolDriver::new(std::sync::Arc::new(
-                    workloop_executor::adapter::SshSessionFactory,
-                )),
-            ))
+            .with_remote_dispatch(remote_port)
             .with_handoff(workloop_exec::handoff::HandoffLayout {
                 repository,
                 workspace_root,
@@ -2267,6 +2287,7 @@ fn build_supervisor(
                     == workloop_core::placement::PlacementTarget::Remote)
                     .then(|| placement.endpoint.as_ref().map(|e| e.endpoint_id.clone()))
                     .flatten(),
+                remote_verify,
             }),
     ))
 }

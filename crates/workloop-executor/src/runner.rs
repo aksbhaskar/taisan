@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use workloop_core::domain::{ExecutionId, InvocationId, ProcessIdentity, sha256_hex};
 use workloop_core::executor::{
-    CollectionEntry, MAX_RECEIPT_BYTES, RemoteHandoffV1, collection_digest, item_content_digest,
+    CollectionEntry, MAX_RECEIPT_BYTES, MAX_VERIFY_COMMANDS, RemoteHandoffV1, collection_digest,
+    item_content_digest,
 };
 use workloop_core::identity::HostInstanceId;
 use workloop_core::ports::{ProcessControlPort, ProcessEvidence, SpawnError};
@@ -254,6 +255,16 @@ pub struct Runner {
     state: EndpointState,
     profile: IsolationProfile,
     worker_argv: Vec<String>,
+    /// The endpoint's configured verification boundary (`#383`);
+    /// `None` means `verify-task/1` requests were already refused at
+    /// prepare.
+    verification: Option<crate::config::VerificationConfig>,
+    /// Live verification egress proxies, keyed by request id — a
+    /// live resource, never durable state: the proxy grants egress
+    /// only while the verifier it serves is running, and a service
+    /// restart ends both together (the bound incarnation is gone).
+    egress_proxies:
+        std::sync::Mutex<std::collections::HashMap<String, workloop_exec::egress::ConnectProxy>>,
     max_state_bytes: u64,
     max_one_way_delay_ms: u64,
     clock_offset_ms: std::sync::atomic::AtomicI64,
@@ -261,11 +272,13 @@ pub struct Runner {
 }
 
 impl Runner {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         port: Arc<dyn ProcessControlPort + Send + Sync>,
         state: EndpointState,
         profile: IsolationProfile,
         worker_argv: Vec<String>,
+        verification: Option<crate::config::VerificationConfig>,
         max_state_bytes: u64,
         max_one_way_delay_ms: u64,
         clock_uncertainty_ms: u64,
@@ -275,6 +288,8 @@ impl Runner {
             state,
             profile,
             worker_argv,
+            verification,
+            egress_proxies: std::sync::Mutex::new(std::collections::HashMap::new()),
             max_state_bytes,
             max_one_way_delay_ms,
             clock_offset_ms: std::sync::atomic::AtomicI64::new(0),
@@ -508,6 +523,20 @@ impl Runner {
         let _ = std::fs::remove_file(self.request_dir(record).join("runtime-auth"));
     }
 
+    /// Shut down and release a live verification egress proxy — on a
+    /// failed launch the grant ends before any verifier could use it,
+    /// and at stop proof the process it served is gone.
+    fn release_egress_proxy(&self, record: &RequestRecord) {
+        let proxy = self
+            .egress_proxies
+            .lock()
+            .expect("egress proxy lock")
+            .remove(&record.request_id);
+        if let Some(proxy) = proxy {
+            proxy.shutdown();
+        }
+    }
+
     // -----------------------------------------------------------------
     // start
     // -----------------------------------------------------------------
@@ -541,6 +570,11 @@ impl Runner {
     /// declaration → spawn sequence and returns the outcome the
     /// start receipt carries.
     pub fn launch(&self, record: &RequestRecord) -> LaunchOutcome {
+        // A `verify-task/1` request runs the endpoint-configured
+        // verifier, never the Worker adapter (`#383`).
+        if record.task_kind == "verify" {
+            return self.launch_verify(record);
+        }
         let dir = self.request_dir(record);
         let prepared = dir.join("prepared");
         let workspace = dir.join("workspace");
@@ -1064,6 +1098,455 @@ impl Runner {
             .unwrap_or(false)
     }
 
+    // -----------------------------------------------------------------
+    // verify: the supervisor-authorized verification task (#383)
+    // -----------------------------------------------------------------
+
+    /// Launch a `verify-task/1` request: the endpoint-configured
+    /// verifier binary — never the Worker adapter — runs the staged
+    /// task's declared command set under the same deadline,
+    /// containment, and process-record discipline every launch
+    /// answers to. The workspace is a detached checkout of the
+    /// task-pinned produced commit imported from the staged object
+    /// bundle; egress grants only what the task declares and the
+    /// endpoint allowlist admitted at prepare, through the same
+    /// CONNECT-proxy boundary the coordinator-side runner uses.
+    fn launch_verify(&self, record: &RequestRecord) -> LaunchOutcome {
+        let dir = self.request_dir(record);
+        let prepared = dir.join("prepared");
+        let workspace = dir.join("workspace");
+        let out_dir = dir.join("out");
+        let scratch = dir.join("scratch");
+
+        // Deadline first: no positive remaining interval refuses the
+        // start — skew and delay may consume budget, never extend it.
+        let Some(local_deadline_ms) = self.local_deadline_ms(record) else {
+            return LaunchOutcome::KnownNotStarted {
+                code: "limit_exceeded",
+                detail: "no positive runtime interval remains under the bound deadline".into(),
+            };
+        };
+
+        // A verification boundary carries no credential — prepare
+        // already refused the combination; the belt repeats it here
+        // so a record written around that gate still cannot launch.
+        if record.runtime_auth_mount {
+            return LaunchOutcome::KnownNotStarted {
+                code: "input_invalid",
+                detail: "verify requests never mount a runtime credential".into(),
+            };
+        }
+
+        let task = match std::fs::read(self.prepared_request(record))
+            .map_err(|e| format!("staged verify task: {e}"))
+            .and_then(|bytes| {
+                workloop_core::executor::VerifyTaskV1::parse(&bytes)
+                    .map_err(|e| format!("staged verify task refused: {e}"))
+            }) {
+            Ok(task) => task,
+            Err(detail) => {
+                return LaunchOutcome::KnownNotStarted {
+                    code: "input_invalid",
+                    detail,
+                };
+            }
+        };
+        let Some(verification) = &self.verification else {
+            return LaunchOutcome::KnownNotStarted {
+                code: "capability_missing",
+                detail: "endpoint is not configured for artifact verification".into(),
+            };
+        };
+
+        // --- the pinned workspace: detached produced commit ----------
+        if let Err(detail) = self.build_verify_workspace(&prepared, &workspace, &task) {
+            return LaunchOutcome::KnownNotStarted {
+                code: "input_invalid",
+                detail,
+            };
+        }
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return LaunchOutcome::KnownNotStarted {
+                code: "unavailable",
+                detail: format!("out dir: {e}"),
+            };
+        }
+
+        // --- scrubbed environment --------------------------------------
+        if let Err(e) = std::fs::create_dir_all(&scratch) {
+            return LaunchOutcome::KnownNotStarted {
+                code: "unavailable",
+                detail: format!("scratch dir: {e}"),
+            };
+        }
+        let env = match isolation::prepare(&self.profile, &scratch) {
+            Ok(env) => env,
+            Err(why) => {
+                return LaunchOutcome::KnownNotStarted {
+                    code: "input_invalid",
+                    detail: format!("isolation.environment_preparation_failed: {why}"),
+                };
+            }
+        };
+
+        // --- containment gate over the verifier argv --------------------
+        let now = Self::now_seconds();
+        let port: &dyn ProcessControlPort = self.port.as_ref();
+        let gate = match containment::gate(
+            port,
+            self.state.root(),
+            &self.profile,
+            &verification.verifier_argv,
+            None,
+            now,
+        ) {
+            Ok(gate) => gate,
+            Err(containment::GateError::Refused(reason)) => {
+                return LaunchOutcome::KnownNotStarted {
+                    code: "capability_missing",
+                    detail: format!("isolation.containment_refused: {reason}"),
+                };
+            }
+            Err(containment::GateError::Fault(detail)) => {
+                return LaunchOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("isolation.containment_fault: {detail}"),
+                };
+            }
+        };
+
+        // --- separately governed egress --------------------------------
+        // Declared hosts travel through the endpoint's CONNECT proxy:
+        // a hygiene-only (uncontained) run cannot grant egress, the
+        // same refusal the coordinator-side runner records.
+        let proxy = if task.environment.egress_hosts.is_empty() {
+            None
+        } else {
+            if !matches!(gate, containment::Gate::Ready { .. }) {
+                return LaunchOutcome::KnownNotStarted {
+                    code: "capability_missing",
+                    detail: "verify task declares egress hosts but the launch is uncontained"
+                        .into(),
+                };
+            }
+            let sock_tag = &sha256_hex("verify-egress", record.request_id.as_bytes())[..16];
+            let egress_dir = self.state.root().join("egress");
+            let sock_dir = match workloop_exec::egress::socket_dir(&egress_dir) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    return LaunchOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("verification.egress_unavailable: {e}"),
+                    };
+                }
+            };
+            let sock = sock_dir.join(format!("verify-{sock_tag}.sock"));
+            let evidence = egress_dir.join(format!("verify-{sock_tag}-egress.jsonl"));
+            match workloop_exec::egress::ConnectProxy::start(
+                &sock,
+                task.environment.egress_hosts.clone(),
+                &evidence,
+            ) {
+                Ok(proxy) => Some(proxy),
+                Err(e) => {
+                    return LaunchOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("verification.egress_unavailable: {e}"),
+                    };
+                }
+            }
+        };
+
+        // --- spawn ------------------------------------------------------
+        // The verifier argv carries the staged task and the workspace;
+        // inside a sandbox every path is the fixed mount spelling, so
+        // the binary needs no host path knowledge. The provisioned
+        // toolchain/cache paths and the enforcement descriptor go to
+        // the environment report — the verifier digests what is
+        // configured, never installs.
+        let mut inner = verification.verifier_argv.clone();
+        let contained = matches!(gate, containment::Gate::Ready { .. });
+        inner.extend([
+            "run".into(),
+            "--task".into(),
+            if contained {
+                containment::SANDBOX_REQUEST.into()
+            } else {
+                self.prepared_request(record).to_string_lossy().into_owned()
+            },
+            "--workspace".into(),
+            if contained {
+                containment::SANDBOX_WORKSPACE.into()
+            } else {
+                workspace.to_string_lossy().into_owned()
+            },
+            "--out".into(),
+            if contained {
+                containment::SANDBOX_OUT.into()
+            } else {
+                out_dir.to_string_lossy().into_owned()
+            },
+            "--enforcement".into(),
+            if contained { "contained" } else { "hygiene" }.to_string(),
+        ]);
+        if let Some(toolchain) = &verification.toolchain {
+            inner.extend([
+                "--toolchain".into(),
+                if contained {
+                    containment::SANDBOX_TOOLCHAIN.into()
+                } else {
+                    toolchain.to_string_lossy().into_owned()
+                },
+            ]);
+        }
+        for cache in &verification.caches {
+            inner.extend(["--cache".into(), cache.to_string_lossy().into_owned()]);
+        }
+        if proxy.is_some() {
+            inner.extend([
+                "--egress-proxy".into(),
+                workloop_exec::egress::RELAY_PROXY_URL.to_string(),
+            ]);
+        }
+
+        let (argv, launch_env, cwd): (Vec<String>, _, PathBuf) = match &gate {
+            containment::Gate::Uncontained => (inner, env, workspace.clone()),
+            containment::Gate::Ready { primitive, worker } => {
+                // The verifier binary doubles as the in-sandbox relay
+                // when egress is declared — same shape the
+                // coordinator-side verification runner uses.
+                let exec_argv = if proxy.is_some() {
+                    let relay = PathBuf::from(&verification.verifier_argv[0]);
+                    containment::relay_wrapped(&inner, &relay)
+                } else {
+                    inner.clone()
+                };
+                let mut extra_binds = containment::extra_binds(&exec_argv, worker.as_deref());
+                if proxy.is_some() {
+                    let relay = PathBuf::from(&verification.verifier_argv[0]);
+                    if relay.is_absolute() && relay.exists() && !extra_binds.contains(&relay) {
+                        extra_binds.push(relay);
+                    }
+                }
+                let plan = containment::MountPlan {
+                    // The produced-commit checkout is writable:
+                    // verification commands build artifacts inside it.
+                    workspace: Some((workspace.clone(), true)),
+                    request: Some(self.prepared_request(record)),
+                    input: None,
+                    out: Some(out_dir.clone()),
+                    gitconfig: Some(scratch.join("gitconfig")),
+                    runtime_auth: None,
+                    provider_config: None,
+                    proxy_sock: proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
+                    toolchain: verification.toolchain.clone(),
+                    caches: verification.caches.clone(),
+                    ca_bundles: containment::ca_trust_binds(&self.profile),
+                    extra_binds,
+                    extra_rw_binds: vec![],
+                    supervised_binds: vec![],
+                    worker: worker.clone(),
+                    mask_roots: vec![self.state.root().to_path_buf()],
+                    masked_files: vec![],
+                };
+                if let Some(reason) = containment::plan_denial(&plan) {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::KnownNotStarted {
+                        code: "capability_missing",
+                        detail: format!("mount plan denied: {reason}"),
+                    };
+                }
+                (
+                    containment::bwrap_args(primitive, &plan, &exec_argv, "/workspace"),
+                    containment::contained_env(&env, None),
+                    workspace.clone(),
+                )
+            }
+        };
+
+        match self.port.spawn(&argv, &cwd, &launch_env) {
+            Ok(identity) => {
+                let mut descendants = self
+                    .port
+                    .snapshot_descendants(identity.pid)
+                    .unwrap_or_default();
+                descendants.retain(|d| d.pid != identity.pid);
+                let evidence_ref = format!(
+                    "proc-{}-verify",
+                    sanitize_branch_component(&record.request_id),
+                );
+                let snapshot = std::iter::once(identity.clone())
+                    .chain(descendants.iter().cloned())
+                    .collect::<Vec<_>>();
+                let identity_digest = Self::process_identity_digest(&snapshot);
+                let snapshot_digest = Self::snapshot_digest(&snapshot);
+                let process = ProcessRecord {
+                    evidence_ref: evidence_ref.clone(),
+                    identity_digest: identity_digest.clone(),
+                    leader: identity,
+                    descendants,
+                    snapshot_digest,
+                    leader_exit_code: None,
+                    local_deadline_unix_ms: local_deadline_ms,
+                };
+                if let Err(e) = self.state.put_process(&record.request_id, &process) {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::Unknown {
+                        code: "process_identity_unavailable",
+                        detail: format!("process identity could not be recorded: {e}"),
+                    };
+                }
+                // The declared-host grant lives exactly as long as the
+                // verifier it serves: held in-memory until stop proof
+                // releases it.
+                if let Some(proxy) = proxy {
+                    self.egress_proxies
+                        .lock()
+                        .expect("egress proxy lock")
+                        .insert(record.request_id.clone(), proxy);
+                }
+                LaunchOutcome::Started {
+                    evidence_ref,
+                    identity_digest,
+                }
+            }
+            Err(SpawnError::Refused { reason }) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown();
+                }
+                LaunchOutcome::KnownNotStarted {
+                    code: "known_not_started",
+                    detail: format!("spawn refused: {reason}"),
+                }
+            }
+            Err(SpawnError::Unknown { reason, .. }) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown();
+                }
+                LaunchOutcome::Unknown {
+                    code: "process_identity_unavailable",
+                    detail: format!("spawn outcome unknown: {reason}"),
+                }
+            }
+        }
+    }
+
+    /// Build the verify workspace: the staged `source.bundle` object
+    /// closure imports the task-pinned produced commit, checked out
+    /// detached — a verification run reads and writes inside the
+    /// produced tree but never claims a branch. The bundle must
+    /// verify and pin the exact commit the task names; anything else
+    /// is refused, never imported.
+    fn build_verify_workspace(
+        &self,
+        prepared: &Path,
+        workspace: &Path,
+        task: &workloop_core::executor::VerifyTaskV1,
+    ) -> Result<(), String> {
+        let items = prepared.join("workspace-items");
+        let bundle = items.join("source.bundle");
+        if !bundle.is_file() {
+            return Err("verify workspace requires a source bundle item".into());
+        }
+        let head = &task.produced_commit;
+
+        // A torn earlier start can leave a tree here — reuse only one
+        // that re-verifies against the same pin; anything else is
+        // rebuilt. Managed state, never preserved.
+        let reused = workspace.exists() && Self::workspace_is_pinned(workspace, head);
+        if workspace.exists() && !reused {
+            std::fs::remove_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
+        }
+        if !reused {
+            std::fs::create_dir_all(workspace).map_err(|e| format!("workspace: {e}"))?;
+            run_git(&["init"], workspace).map_err(|e| format!("git init: {e}"))?;
+            workloop_exec::workspace::seed_residue_excludes(&workspace.join(".git"))
+                .map_err(|e| format!("seed residue excludes: {e}"))?;
+
+            run_git(&["bundle", "verify", &bundle.to_string_lossy()], workspace)
+                .map_err(|e| format!("source bundle fails verification: {e}"))?;
+            let heads = run_git_out(
+                &["bundle", "list-heads", &bundle.to_string_lossy()],
+                workspace,
+            )
+            .map_err(|e| format!("source bundle: {e}"))?;
+            // The produced commit travels under a ref the coordinator
+            // named; the pin the task seals is what this checkout
+            // answers to — a bundle that does not carry the exact
+            // commit is refused.
+            let produced_ref = heads
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let (sha, r) = (parts.next()?, parts.next()?);
+                    (sha == head).then_some(r.to_string())
+                })
+                .next()
+                .ok_or_else(|| {
+                    "source bundle does not pin the task's produced commit".to_string()
+                })?;
+            let src = bundle.to_string_lossy().into_owned();
+            run_git(
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    &src,
+                    &format!("+{produced_ref}:refs/taisan-verify"),
+                ],
+                workspace,
+            )
+            .map_err(|_| "produced objects could not be imported from the bundle".to_string())?;
+            run_git(&["checkout", "--detach", "refs/taisan-verify"], workspace)
+                .map_err(|e| format!("checkout: {e}"))?;
+            if run_git_out(&["rev-parse", "--verify", "HEAD"], workspace)? != *head {
+                return Err("checkout did not land on the pinned commit".into());
+            }
+            if !run_git_out(&["status", "--porcelain"], workspace)?.is_empty() {
+                return Err("workspace is not clean after checkout".into());
+            }
+            if workspace.join(".git/objects/info/alternates").exists() {
+                return Err("workspace carries object alternates".into());
+            }
+            if !run_git_out(&["remote"], workspace)?.is_empty() {
+                return Err("workspace carries remotes".into());
+            }
+        }
+
+        // Staged workspace overlays apply on top of the checkout —
+        // the same rule the Invocation workspace keeps: safe paths,
+        // no symlinks, source.bundle excluded.
+        if items.is_dir() {
+            for entry in walk(&items) {
+                let rel = entry
+                    .strip_prefix(&items)
+                    .map_err(|_| "path outside staging".to_string())?;
+                if rel == std::path::Path::new("source.bundle") {
+                    continue;
+                }
+                let rel_str = rel.to_string_lossy();
+                if !path_is_safe(&rel_str) {
+                    return Err(format!("unsafe workspace path {rel_str:?}"));
+                }
+                let meta = entry.symlink_metadata().map_err(|e| e.to_string())?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("workspace item {rel_str:?} is a symlink"));
+                }
+                if meta.is_dir() {
+                    std::fs::create_dir_all(workspace.join(rel)).map_err(|e| e.to_string())?;
+                } else {
+                    std::fs::copy(&entry, workspace.join(rel)).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Tagged digest over the recorded process identity set — the
     /// `identity_digest` member of `process` evidence in receipts.
     fn process_identity_digest(set: &[ProcessIdentity]) -> String {
@@ -1484,6 +1967,9 @@ impl Runner {
         );
         let _ = self.state.put_stop_proof(&record.request_id, &proof);
         self.release_credential(record);
+        // The verifier is proven gone: its declared-host grant ends
+        // with it.
+        self.release_egress_proxy(record);
         // Advance the durable record with the proof: a request left
         // `started`/`live_unknown` would hold the single execution
         // slot until collect/ack freed it.
@@ -1531,6 +2017,9 @@ impl Runner {
     /// validated, and digested before the durable collection record
     /// commits.
     pub fn collect(&self, record: &RequestRecord) -> CollectOutcome {
+        if record.task_kind == "verify" {
+            return self.collect_verify(record);
+        }
         if let Ok(Some(existing)) = self.state.collection(&record.request_id) {
             return self.attach_bodies(record, &existing);
         }
@@ -1785,6 +2274,200 @@ impl Runner {
                 };
             }
         }
+        if let Err(e) = self.state.put_collection(&record.request_id, &collection) {
+            return CollectOutcome::Unknown {
+                code: "unavailable",
+                detail: format!("collection record: {e}"),
+            };
+        }
+        self.attach_bodies(record, &collection)
+    }
+
+    /// Gather the verification evidence a `verify-task/1` run leaves
+    /// (`#383`): `verification.json` required, `verification.log`
+    /// optional — no `report.json`, no `handoff.json`, no produced
+    /// object bundle; the verifier's output is the whole collection.
+    /// The evidence parses under its own self-digests, then binds
+    /// back to the staged task: identity, artifact, produced commit,
+    /// command set, and the declared environment fields must all
+    /// agree — a foreign or tampered evidence body invalidates the
+    /// collection, never downgrades.
+    fn collect_verify(&self, record: &RequestRecord) -> CollectOutcome {
+        if let Ok(Some(existing)) = self.state.collection(&record.request_id) {
+            return self.attach_bodies(record, &existing);
+        }
+        if self
+            .state
+            .stop_proof(&record.request_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return CollectOutcome::Invalid {
+                code: "collection_incomplete",
+                detail: "no durable stop proof authorizes collection".into(),
+            };
+        }
+        let dir = self.request_dir(record);
+        let out_dir = dir.join("out");
+        let staged = staged_bytes(&dir.join("prepared"));
+        let output_bound = record
+            .limits
+            .max_output_bytes
+            .min(self.max_state_bytes.saturating_sub(staged));
+        let mut collected = 0u64;
+        let mut items: Vec<(CollectionItemRecord, Vec<u8>)> = Vec::new();
+        for name in ["verification.json", "verification.log"] {
+            let path = out_dir.join(name);
+            match read_bounded_file(&path, output_bound.saturating_sub(collected)) {
+                Ok(bytes) => {
+                    collected += bytes.len() as u64;
+                    items.push((
+                        CollectionItemRecord {
+                            item_id: name.to_string(),
+                            bytes: bytes.len() as u64,
+                            content_digest: item_content_digest(&bytes),
+                            source: format!("out/{name}"),
+                        },
+                        bytes,
+                    ));
+                }
+                Err(ReadFailure::Missing) => {
+                    if name == "verification.json" {
+                        return CollectOutcome::Incomplete {
+                            code: "collection_incomplete",
+                            detail: "required member verification.json is absent".into(),
+                        };
+                    }
+                }
+                Err(ReadFailure::OverBound { bytes, bound }) => {
+                    let _ = std::fs::remove_dir_all(&out_dir);
+                    return CollectOutcome::Incomplete {
+                        code: "limit_exceeded",
+                        detail: format!(
+                            "{name} is {bytes} bytes; {bound} remain inside the output bound"
+                        ),
+                    };
+                }
+                Err(ReadFailure::NotRegular(detail)) => {
+                    return CollectOutcome::Invalid {
+                        code: "collection_invalid",
+                        detail: format!("{name}: {detail}"),
+                    };
+                }
+                Err(ReadFailure::Io(e)) => {
+                    return CollectOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("{name}: {e}"),
+                    };
+                }
+            }
+        }
+
+        // The evidence binds back to the staged task: identity,
+        // artifact, produced commit, and the command-set digest it
+        // claims must all agree with the sealed request — a body that
+        // answers a different task is invalid, never evidence.
+        let body = items
+            .iter()
+            .find(|(i, _)| i.item_id == "verification.json")
+            .map(|(_, b)| b.clone())
+            .unwrap_or_default();
+        let evidence =
+            match workloop_core::executor::VerifyResultV1::parse(&body, MAX_VERIFY_COMMANDS as u64)
+            {
+                Ok(evidence) => evidence,
+                Err(e) => {
+                    return CollectOutcome::Invalid {
+                        code: "collection_invalid",
+                        detail: format!("verification evidence refused: {e}"),
+                    };
+                }
+            };
+        if evidence.verification_id != record.request_id {
+            return CollectOutcome::Invalid {
+                code: "collection_invalid",
+                detail: "verification evidence names a foreign identity".into(),
+            };
+        }
+        let task = match std::fs::read(self.prepared_request(record))
+            .ok()
+            .and_then(|bytes| workloop_core::executor::VerifyTaskV1::parse(&bytes).ok())
+        {
+            Some(task) => task,
+            None => {
+                return CollectOutcome::Unknown {
+                    code: "unavailable",
+                    detail: "staged verify task unreadable".into(),
+                };
+            }
+        };
+        let declared_set = match workloop_core::executor::verify_command_set_digest(&task.argv) {
+            Ok(d) => d,
+            Err(e) => {
+                return CollectOutcome::Invalid {
+                    code: "collection_invalid",
+                    detail: format!("verify task command set digest: {e}"),
+                };
+            }
+        };
+        let mut mismatches = Vec::new();
+        if evidence.artifact_id != task.artifact_id {
+            mismatches.push("artifact_id");
+        }
+        if evidence.produced_commit != task.produced_commit {
+            mismatches.push("produced_commit");
+        }
+        if evidence.command_set_digest != declared_set {
+            mismatches.push("command_set_digest");
+        }
+        if evidence.environment.profile_id != task.environment.profile_id {
+            mismatches.push("environment.profile_id");
+        }
+        if evidence.environment.egress_hosts != task.environment.egress_hosts {
+            mismatches.push("environment.egress_hosts");
+        }
+        if !mismatches.is_empty() {
+            return CollectOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!(
+                    "verification evidence disagrees with the sealed task: {}",
+                    mismatches.join(", ")
+                ),
+            };
+        }
+
+        let mut entries: Vec<CollectionEntry> = items
+            .iter()
+            .map(|(i, _)| CollectionEntry {
+                item_id: i.item_id.clone(),
+                bytes: i.bytes,
+                content_digest: i.content_digest.clone(),
+                source: i.source.clone(),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+        let digest = match collection_digest(&entries) {
+            Ok(d) => d,
+            Err(e) => {
+                return CollectOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("collection digest: {e}"),
+                };
+            }
+        };
+        let collection = CollectionRecord {
+            collection_id: format!(
+                "col-{}",
+                &sha256_hex(
+                    "taisan.executor.collection-id.v1",
+                    record.request_id.as_bytes(),
+                )[..16]
+            ),
+            collection_digest: digest,
+            items: items.iter().map(|(i, _)| i.clone()).collect(),
+            collected_at_unix_seconds: Self::now_seconds(),
+        };
         if let Err(e) = self.state.put_collection(&record.request_id, &collection) {
             return CollectOutcome::Unknown {
                 code: "unavailable",
@@ -2184,6 +2867,7 @@ mod tests {
             EndpointState::open(dir.join("state")).expect("state"),
             workloop_core::worker::default_isolation_profile(),
             vec!["fixture-worker".into()],
+            None,
             u64::MAX,
             0,
             0,
