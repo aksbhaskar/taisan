@@ -15,3 +15,4 @@ pub mod gitlab_fixture;
 pub mod gitlab_spike;
 pub mod port;
 pub mod sparse_fixture;
+pub mod writer;

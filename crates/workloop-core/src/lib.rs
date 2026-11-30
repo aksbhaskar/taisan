@@ -9,6 +9,7 @@ pub mod observation;
 pub mod placement;
 pub mod ports;
 pub mod projection;
+pub mod provenance;
 pub mod review;
 pub mod review_arm;
 pub mod stage;
