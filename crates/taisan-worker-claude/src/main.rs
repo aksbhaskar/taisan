@@ -1660,6 +1660,27 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
         eprintln!("handoff: git add failed — produced state may be incomplete");
         return git_rev_parse_head(workspace);
     }
+    // The produced commit must carry the declared manifest —
+    // `add -A` honors `.gitignore`, and a managed repository that
+    // ignores `artifact.json` would otherwise produce a commit the
+    // handoff's descriptor can never resolve. The slot is staged by
+    // force under the same regular-file gate the descriptor
+    // declaration applies, so commit and descriptor cover the same
+    // bytes; anything else (a symlink, a directory, an absent slot)
+    // is left to the plain sweep. `.gitignore` decides repository
+    // content, never evidence.
+    let manifest_regular = fs::symlink_metadata(workspace.join("artifact.json"))
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    // A failed force-add does not abort the commit: the runtime's
+    // staged work is still produced state, and the missing manifest
+    // then resolves `Missing` under the descriptor the handoff
+    // declares — a loud verdict, not a silent no-op.
+    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
+        eprintln!(
+            "handoff: git add of the manifest slot failed — produced state may be incomplete"
+        );
+    }
     // `--quiet` exits 1 when the index differs from HEAD — only then
     // is there a produced commit to make.
     let staged = !run(&["diff", "--cached", "--quiet"]);

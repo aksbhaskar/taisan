@@ -1,8 +1,8 @@
 # Per-change security review — PR #533 (remote Coding/Fix/InvariantCheck run)
 
 - **Reviewed head**: `47f8ee546afe3c0a75ac82ea9cf049f58d06b989` (plus
-  the manifest-supersede fix and the stop-path exit-status persist;
-  the new code is covered below).
+  the manifest-supersede fix, the stop-path exit-status persist, and
+  the ignored-manifest force-stage; the new code is covered below).
 - **Reviewer**: shadow-verdict-fix converge run (agent), 2026-11-30.
 - **Scope**: branch `issue-381-agent`. Production surfaces touched:
   `crates/workloop-executor/src/runner.rs` (workspace rebuild from a
@@ -102,6 +102,15 @@
   the produced blob is Bound — a non-Bound slot write is real work the
   verdicts judge `Unfulfillable` (`remote_collect.rs:335-367`,
   `:813-817`).
+- **`.gitignore` never decides evidence**: the produced-commit sweep
+  stages the manifest slot by force after the plain `add -A`
+  (`main.rs` `finish_remote_produced`) — a managed repository that
+  ignores `artifact.json` can no longer produce a commit whose
+  declared descriptor resolves `Missing`, and a runtime's ignored
+  output is still never swept (the force is scoped to the slot, under
+  the same `symlink_metadata` regular-file gate the handoff's
+  descriptor declaration applies, so a symlink, directory, or absent
+  slot is neither staged nor declared).
 
 ## Findings and dispositions
 
@@ -112,6 +121,7 @@
 | This record's line locators drifted from the snapshot head (the cited `read_bounded_file` range was the collect item closure; overlay/`copy_tree`/`walk` ranges were off by the same shift), contradicting its "no code changed" claim | Resolved in-change — locators corrected to the recorded head and the reviewed-head note rewritten | `runner.rs:1009-1037`, `1536-1580`, `1912-1954`, `1971-1993`, `1995-2010` |
 | A stop-driven terminal proof never persisted the leader's exit status: `stop_escalation`'s `all_stopped` discarded the inspected `Stopped { exit_code }` and `prove_stopped` reaped without recording, so a leader that exited normally before the stop answered `leader_exit_code: null` — the `Exited` fact recorded `None` and a status-zero gate could never count a proven 0 | Resolved in-change — `prove_stopped`, the single funnel for every proof (observe, request_stop, deadline sweep), inspects the leader once before `reap` consumes the wait status and persists the proven code when none was recorded; a signal death or unprovable status still records absent, never a fabricated code | `runner.rs:1415-1430`, `:1432-1459`; `service.rs:979-984`; `contract.rs` `a_request_stop_proof_carries_the_exited_leader_code`, `a_signaled_leader_proof_records_no_exit_code`, `a_deadline_enforced_stop_carries_the_exited_leader_code` |
 | Required-tier change carried no `docs/security/reviews/` record | Resolved in-change — this record | `docs/security/review-policy.md:104-110` |
+| The produced-commit sweep staged with plain `git add -A`, which honors `.gitignore`: a managed repository ignoring `artifact.json` produced a commit without the manifest while `handoff.json` still declared its descriptor — the collection then resolved the slot `Missing` (or `nothing_produced` on a manifest-only run) for a run that succeeded | Resolved in-change — after the plain sweep the shim force-stages the slot (`git add -f -- artifact.json`) under the same regular-file gate the descriptor declaration applies, so commit and descriptor cover the same bytes; a failed force-add does not abort the commit (the missing manifest resolves `Missing`, never a silent no-op) | `main.rs` `finish_remote_produced`; `wire_contract.rs` `a_remote_invocation_commits_an_ignored_manifest`, `a_remote_invocation_never_force_adds_a_symlinked_slot` |
 | Executor-side `git_env` lacks the `-c core.hooksPath=/dev/null`, `credential.helper=`, and `GIT_CONFIG_COUNT` clearing that `remote_export`'s git invocations and `isolation::prepare` carry, while `rev-parse`/`status`/`bundle create` run in repos a Worker can influence | Waived — pre-existing, not introduced here (`bundle_objects` ran in the Worker-writable workspace before this PR); none of the invoked commands execute hooks or config-designated external helpers, and the one-start slot keeps worker-modified trees out of the `workspace_is_pinned`/`status` path. Recorded as a hardening note for follow-up | `runner.rs:1844-1852`; `remote_export.rs:333-339`; `isolation.rs:86-104`; `runner.rs:913-917` |
 | Worker-side `remote_invocation()` tests marker presence, not the `=1` value the docs name | Waived — the env is an endpoint-built allowlist, so presence is itself the unforgeable signal; value-checking would add nothing | `taisan-worker-claude/src/main.rs:1621-1623`; `runner.rs:597-602` |
 

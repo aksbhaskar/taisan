@@ -155,6 +155,7 @@ fn config() -> WorkloopConfig {
             transport_backoff_seconds: vec![0],
             ..WorkPolicy::default()
         },
+        review_arm: Default::default(),
     }
 }
 

@@ -2831,6 +2831,158 @@ fn a_local_invocation_never_supersedes_a_tracked_manifest() {
     );
 }
 
+/// A managed repository may ignore `artifact.json`; the produced
+/// commit still must carry the declared manifest — the handoff's
+/// descriptor is checked against the produced blob, never the
+/// workspace file, so an ignored slot could never resolve. The sweep
+/// stages the slot by force: `.gitignore` decides repository content,
+/// never evidence.
+#[test]
+fn a_remote_invocation_commits_an_ignored_manifest() {
+    let dir = tmp("remote-ignored-manifest");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join(".gitignore"), "artifact.json\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "ignore the manifest slot"]);
+
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-ignored-manifest", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit carries the ignored manifest — the
+    // descriptor the handoff declares resolves to this invocation's
+    // bound bytes, never Missing.
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        String::from_utf8_lossy(&manifest_bytes).trim_end(),
+        "the produced blob is the bound manifest despite .gitignore"
+    );
+    let produced_manifest: Value =
+        serde_json::from_slice(&manifest_bytes).expect("manifest parses");
+    assert_eq!(produced_manifest["invocation_id"].as_str(), Some("inv-1"));
+
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    let artifact = handoff
+        .artifacts
+        .iter()
+        .find(|a| a.path == "artifact.json")
+        .expect("the manifest descriptor is declared");
+    assert_eq!(
+        artifact.claimed_sha256,
+        sha256_hex("artifact-v1", &manifest_bytes)
+    );
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "produced.txt"]),
+        "produced.txt"
+    );
+}
+
+/// The force-stage gate shares the descriptor's regular-file rule:
+/// a tracked symlink at `artifact.json` is repository content —
+/// never rewritten, never force-added as a regular blob, and never
+/// declared by the handoff. The produced commit keeps the link
+/// itself (mode 120000), so collection's per-artifact verdict is
+/// `Missing`, exactly like the local tracked-collision path.
+#[test]
+fn a_remote_invocation_never_force_adds_a_symlinked_slot() {
+    let dir = tmp("remote-symlink-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    std::os::unix::fs::symlink("target/manifest.json", ws.join("artifact.json")).unwrap();
+    git(&ws, &["add", "-A"]);
+    git(
+        &ws,
+        &["commit", "-qm", "repo ships an artifact.json symlink"],
+    );
+
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-symlink-slot", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit still carries the symlink — the shim's
+    // sweep neither rewrites it nor stages it as a regular blob.
+    let entry = git(&ws, &["ls-tree", "HEAD", "artifact.json"]);
+    assert!(
+        entry.starts_with("120000"),
+        "artifact.json stays a link in the produced tree: {entry}"
+    );
+
+    // No descriptor names the slot — nothing claims bytes that are
+    // not the bound manifest.
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    assert!(
+        handoff.artifacts.iter().all(|a| a.path != "artifact.json"),
+        "a non-regular slot is never declared: {:?}",
+        handoff.artifacts
+    );
+}
+
 #[test]
 fn a_remote_read_only_invocation_writes_no_handoff() {
     let dir = tmp("remote-readonly");
