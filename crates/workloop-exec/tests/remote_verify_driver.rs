@@ -1560,6 +1560,38 @@ fn a_declaration_outside_the_wire_bounds_is_refused() {
 }
 
 #[test]
+fn an_oversized_task_body_is_refused_before_staging() {
+    // Every element is inside the shape bounds, but the canonical
+    // task body exceeds MAX_VERIFY_TASK_BYTES — the prepare frame
+    // could never carry it inline, so the mint lands a deterministic
+    // refusal instead of a bound run faulting on send every pass.
+    let args: Vec<String> = (0..40)
+        .map(|i| format!("arg{i}-{}", "x".repeat(3960)))
+        .collect();
+    let fixture = fixture("huge-task", vec![args.clone(), args], vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused");
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap()
+            .contains("\"deterministic_refusal\":true"),
+        "an unsendable task is durable knowledge"
+    );
+    let marker = handoff::placement_bound_marker(EXECUTOR);
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    assert_eq!(result.environment_digest, marker);
+    // A second pass mints nothing, opens no session, duplicates no row.
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    assert_eq!(runs(&fixture).len(), 1);
+    assert_eq!(factory.opens(), 1);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
 fn a_spent_deadline_records_a_bounded_refusal() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("spent-deadline", argv_set.clone(), vec![]);

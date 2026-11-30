@@ -55,9 +55,9 @@ use serde_json::{Value, json};
 use workloop_core::domain::{ArtifactHandoff, VerificationOutcome, VerificationResult};
 use workloop_core::executor::{
     ExecutorBindingFields, ExecutorHelloReplyV1, ExecutorLimits, ExecutorReceiptV1,
-    HandoffRepository, MAX_VERIFY_COMMANDS, OperationKind, VerificationRunRecord, VerifyBounds,
-    VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1, executor_canonical_json,
-    launch_config_digest, verify_command_set_digest,
+    HandoffRepository, MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind,
+    VerificationRunRecord, VerifyBounds, VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1,
+    executor_canonical_json, launch_config_digest, verify_command_set_digest,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError};
@@ -573,6 +573,24 @@ fn build_material(
         });
     }
 
+    // A shape-valid task can still exceed the canonical wire bound —
+    // the prepare frame must carry it inline beside the bundle inside
+    // one MAX_COMMAND_BYTES command. Same deterministic-refusal
+    // treatment: a send that can never succeed spends no retry loop.
+    let task_bytes = task
+        .to_canonical_bytes()
+        .map_err(|e| HandoffError::Transport(format!("verify task: {e}")))?;
+    if task_bytes.len() as u64 > MAX_VERIFY_TASK_BYTES {
+        return Ok(Material::Refused {
+            task,
+            launch_config,
+            reason: format!(
+                "verify task {} bytes exceeds the {MAX_VERIFY_TASK_BYTES}-byte canonical bound",
+                task_bytes.len()
+            ),
+        });
+    }
+
     // The produced object closure: one bundle pinning the artifact
     // ref the produced commit is acknowledged under — the endpoint
     // verifies the bundle, imports the pinned commit, and checks it
@@ -591,9 +609,6 @@ fn build_material(
         });
     }
     let bundle = std::fs::read(&bundle_path)?;
-    let task_bytes = task
-        .to_canonical_bytes()
-        .map_err(|e| HandoffError::Transport(format!("verify task: {e}")))?;
     let items = vec![
         json!({
             "item_id": crate::remote_export::REQUEST_ITEM,

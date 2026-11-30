@@ -1258,45 +1258,35 @@ impl Runner {
         };
 
         // --- spawn ------------------------------------------------------
-        // The verifier argv carries the staged task and the workspace;
-        // inside a sandbox every path is the fixed mount spelling, so
-        // the binary needs no host path knowledge. The provisioned
+        // The verifier argv always carries host paths: the verifier
+        // itself runs outside the command sandbox (a contained launch
+        // passes it the per-command mount plan through --sandbox), so
+        // evidence paths are host paths in either mode and no
+        // command-visible mount can reach them. The provisioned
         // toolchain/cache paths and the enforcement descriptor go to
         // the environment report — the verifier digests what is
         // configured, never installs.
         let mut inner = verification.verifier_argv.clone();
-        let contained = matches!(gate, containment::Gate::Ready { .. });
         inner.extend([
             "run".into(),
             "--task".into(),
-            if contained {
-                containment::SANDBOX_REQUEST.into()
-            } else {
-                self.prepared_request(record).to_string_lossy().into_owned()
-            },
+            self.prepared_request(record).to_string_lossy().into_owned(),
             "--workspace".into(),
-            if contained {
-                containment::SANDBOX_WORKSPACE.into()
-            } else {
-                workspace.to_string_lossy().into_owned()
-            },
+            workspace.to_string_lossy().into_owned(),
             "--out".into(),
-            if contained {
-                containment::SANDBOX_OUT.into()
-            } else {
-                out_dir.to_string_lossy().into_owned()
-            },
+            out_dir.to_string_lossy().into_owned(),
             "--enforcement".into(),
-            if contained { "contained" } else { "hygiene" }.to_string(),
+            if matches!(gate, containment::Gate::Ready { .. }) {
+                "contained"
+            } else {
+                "hygiene"
+            }
+            .to_string(),
         ]);
         if let Some(toolchain) = &verification.toolchain {
             inner.extend([
                 "--toolchain".into(),
-                if contained {
-                    containment::SANDBOX_TOOLCHAIN.into()
-                } else {
-                    toolchain.to_string_lossy().into_owned()
-                },
+                toolchain.to_string_lossy().into_owned(),
             ]);
         }
         for cache in &verification.caches {
@@ -1312,43 +1302,73 @@ impl Runner {
         let (argv, launch_env, cwd): (Vec<String>, _, PathBuf) = match &gate {
             containment::Gate::Uncontained => (inner, env, workspace.clone()),
             containment::Gate::Ready { primitive, worker } => {
-                // The verifier binary doubles as the in-sandbox relay
-                // when egress is declared — same shape the
-                // coordinator-side verification runner uses.
-                let exec_argv = if proxy.is_some() {
-                    let relay = PathBuf::from(&verification.verifier_argv[0]);
-                    containment::relay_wrapped(&inner, &relay)
-                } else {
-                    inner.clone()
-                };
-                let mut extra_binds = containment::extra_binds(&exec_argv, worker.as_deref());
-                if proxy.is_some() {
-                    let relay = PathBuf::from(&verification.verifier_argv[0]);
-                    if relay.is_absolute() && relay.exists() && !extra_binds.contains(&relay) {
-                        extra_binds.push(relay);
+                // The verifier stays host-side and wraps each declared
+                // command in the profile's sandbox itself — the same
+                // shape the coordinator-side verification runner uses.
+                // The commands' plan mounts no path that could author
+                // or block the evidence: `out` points at a scratch
+                // subdirectory, never the dir verification.json lands
+                // in, and the staged task is not mounted at all so a
+                // produced-tree command can neither forge a body the
+                // digest re-binding would accept nor read the digest
+                // recipe. The verifier binary doubles as the
+                // in-sandbox egress relay when hosts are declared.
+                let scratch_out = out_dir.join("verify-env");
+                if let Err(e) = std::fs::create_dir_all(&scratch_out) {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("verify scratch dir: {e}"),
+                    };
+                }
+                let mut extra_binds: Vec<PathBuf> = Vec::new();
+                for argv in &task.argv {
+                    for bind in containment::extra_binds(argv, None) {
+                        if !extra_binds.contains(&bind) {
+                            extra_binds.push(bind);
+                        }
                     }
                 }
-                let plan = containment::MountPlan {
-                    // The produced-commit checkout is writable:
-                    // verification commands build artifacts inside it.
-                    workspace: Some((workspace.clone(), true)),
-                    request: Some(self.prepared_request(record)),
-                    input: None,
-                    out: Some(out_dir.clone()),
-                    gitconfig: Some(scratch.join("gitconfig")),
-                    runtime_auth: None,
-                    provider_config: None,
-                    proxy_sock: proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
-                    toolchain: verification.toolchain.clone(),
-                    caches: verification.caches.clone(),
-                    ca_bundles: containment::ca_trust_binds(&self.profile),
-                    extra_binds,
-                    extra_rw_binds: vec![],
-                    supervised_binds: vec![],
-                    worker: worker.clone(),
-                    mask_roots: vec![self.state.root().to_path_buf()],
-                    masked_files: vec![],
+                // A declared-egress run re-execs the verifier binary
+                // as the in-sandbox relay — bind the gate-resolved
+                // executable and hand the spec that exact path
+                // spelling, or refuse before launch: a `current_exe`
+                // resolution could land on a path the plan never
+                // bound.
+                let relay_exe = if proxy.is_some() {
+                    match worker {
+                        Some(resolved) => {
+                            if !extra_binds.contains(resolved) {
+                                extra_binds.push(resolved.clone());
+                            }
+                            Some(resolved.to_string_lossy().into_owned())
+                        }
+                        None => {
+                            if let Some(proxy) = proxy {
+                                proxy.shutdown();
+                            }
+                            return LaunchOutcome::KnownNotStarted {
+                                code: "capability_missing",
+                                detail: "verification.egress_unavailable: the verifier executable does not resolve for the in-sandbox relay".into(),
+                            };
+                        }
+                    }
+                } else {
+                    None
                 };
+                let plan = Self::verify_command_plan(
+                    &workspace,
+                    &scratch_out,
+                    &scratch.join("gitconfig"),
+                    proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
+                    verification.toolchain.clone(),
+                    verification.caches.clone(),
+                    containment::ca_trust_binds(&self.profile),
+                    extra_binds,
+                    self.state.root().to_path_buf(),
+                );
                 if let Some(reason) = containment::plan_denial(&plan) {
                     if let Some(proxy) = proxy {
                         proxy.shutdown();
@@ -1358,11 +1378,29 @@ impl Runner {
                         detail: format!("mount plan denied: {reason}"),
                     };
                 }
-                (
-                    containment::bwrap_args(primitive, &plan, &exec_argv, "/workspace"),
-                    containment::contained_env(&env, None),
-                    workspace.clone(),
-                )
+                let spec = crate::verify_run::SandboxSpec {
+                    format: crate::verify_run::SANDBOX_SPEC_FORMAT.to_string(),
+                    argv_prefix: containment::bwrap_args(
+                        primitive,
+                        &plan,
+                        &[],
+                        containment::SANDBOX_WORKSPACE,
+                    ),
+                    relay_exe,
+                };
+                let spec_path = scratch.join("verify-sandbox.json");
+                if let Err(e) = spec.write(&spec_path) {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("verify sandbox spec: {e}"),
+                    };
+                }
+                let mut spawn_argv = inner;
+                spawn_argv.extend(["--sandbox".into(), spec_path.to_string_lossy().into_owned()]);
+                (spawn_argv, env, workspace.clone())
             }
         };
 
@@ -1432,6 +1470,47 @@ impl Runner {
                     detail: format!("spawn outcome unknown: {reason}"),
                 }
             }
+        }
+    }
+
+    /// The mount plan every verify command's sandbox binds: the
+    /// produced-commit workspace read-write, the scratch output dir —
+    /// and nothing else writable. The staged request body and the
+    /// evidence dir are never mounted: a produced-tree command can
+    /// neither read the digest recipe nor author or block the
+    /// `verification.json` the host-side verifier writes.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_command_plan(
+        workspace: &Path,
+        scratch_out: &Path,
+        gitconfig: &Path,
+        proxy_sock: Option<PathBuf>,
+        toolchain: Option<PathBuf>,
+        caches: Vec<PathBuf>,
+        ca_bundles: Vec<PathBuf>,
+        extra_binds: Vec<PathBuf>,
+        mask_root: PathBuf,
+    ) -> containment::MountPlan {
+        containment::MountPlan {
+            workspace: Some((workspace.to_path_buf(), true)),
+            request: None,
+            input: None,
+            out: Some(scratch_out.to_path_buf()),
+            gitconfig: Some(gitconfig.to_path_buf()),
+            runtime_auth: None,
+            provider_config: None,
+            proxy_sock,
+            toolchain,
+            caches,
+            ca_bundles,
+            extra_binds,
+            extra_rw_binds: vec![],
+            supervised_binds: vec![],
+            // Commands resolve through PATH or extra_binds — the
+            // verifier executable never leads their argv.
+            worker: None,
+            mask_roots: vec![mask_root],
+            masked_files: vec![],
         }
     }
 
@@ -2888,6 +2967,49 @@ mod tests {
         runner.record_clock_offset(now + 250, now);
         assert_eq!(runner.measured_clock_offset_ms(), 250);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verify_command_plan_keeps_evidence_and_task_out_of_command_reach() {
+        // The command sandbox mounts a scratch dir at /taisan/out —
+        // never the evidence dir itself — and the staged request body
+        // is not bound at all, so produced-tree code can neither
+        // author verification.json nor read the digest recipe.
+        let plan = Runner::verify_command_plan(
+            Path::new("/state/req/workspace"),
+            Path::new("/state/req/out/verify-env"),
+            Path::new("/state/req/scratch/gitconfig"),
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![PathBuf::from("/opt/taisan/bin/taisan-verifier")],
+            PathBuf::from("/state"),
+        );
+        assert!(plan.request.is_none());
+        assert!(plan.input.is_none());
+        assert!(plan.worker.is_none());
+        assert_eq!(
+            plan.out.as_deref(),
+            Some(Path::new("/state/req/out/verify-env"))
+        );
+        assert!(
+            matches!(plan.workspace, Some((ref p, true)) if p == Path::new("/state/req/workspace"))
+        );
+        let prefix = containment::bwrap_args(Path::new("/bwrap"), &plan, &[], "/workspace");
+        assert_eq!(prefix.last().map(String::as_str), Some("--"));
+        assert!(!prefix.iter().any(|a| a == "/state/req/out"));
+        assert!(
+            prefix.iter().any(|a| a == "/state/req/out/verify-env"),
+            "the scratch dir is the commands' only writable mount besides the workspace"
+        );
+        assert!(!prefix.iter().any(|a| a.contains("request")));
+        assert!(
+            prefix
+                .iter()
+                .any(|a| a == "/opt/taisan/bin/taisan-verifier"),
+            "the declared-egress relay binary is bound at the spec's spelling"
+        );
     }
 
     #[test]

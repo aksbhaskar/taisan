@@ -7,8 +7,12 @@
 //!
 //! - `run --task <path> --workspace <dir> --out <dir> --enforcement
 //!   <contained|hygiene> [--toolchain <path>] [--cache <path>]...
-//!   [--egress-proxy <url>]` — run the task and write
-//!   `verification.json` evidence.
+//!   [--egress-proxy <url>] [--sandbox <spec>]` — run the task and
+//!   write `verification.json` evidence. `--sandbox` names the
+//!   endpoint-written per-command containment spec: each declared
+//!   argv is spawned through its argv prefix, so the evidence dir —
+//!   and the staged task — stay outside every command's write and
+//!   read reach.
 //! - `__sandbox-relay <proxy-sock> <listen> -- <command>` — the
 //!   in-sandbox egress relay the endpoint wraps the run in when the
 //!   task declares egress hosts.
@@ -35,6 +39,7 @@ fn run() -> i32 {
                 toolchain: None,
                 caches: Vec::new(),
                 egress_proxy: None,
+                sandbox: None,
             };
             let mut i = 1;
             while i < args.len() {
@@ -50,6 +55,7 @@ fn run() -> i32 {
                     "--toolchain" => params.toolchain = Some(PathBuf::from(value)),
                     "--cache" => params.caches.push(PathBuf::from(value)),
                     "--egress-proxy" => params.egress_proxy = Some(value.clone()),
+                    "--sandbox" => params.sandbox = Some(PathBuf::from(value)),
                     other => {
                         eprintln!("taisan-verifier: unknown argument {other:?}");
                         return 2;
@@ -65,7 +71,8 @@ fn run() -> i32 {
                 eprintln!(
                     "usage: taisan-verifier run --task <path> --workspace <dir> \
                      --out <dir> --enforcement <contained|hygiene> \
-                     [--toolchain <path>] [--cache <path>]... [--egress-proxy <url>]"
+                     [--toolchain <path>] [--cache <path>]... [--egress-proxy <url>] \
+                     [--sandbox <spec>]"
                 );
                 return 2;
             }
