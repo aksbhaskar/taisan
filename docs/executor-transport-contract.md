@@ -383,6 +383,86 @@ the exact collected artifact and exact command and environment bindings. A
 Worker report's claimed checks remain claims and cannot substitute for this
 evidence.
 
+A remote verification run is a supervisor-authorized `verify/*` request over
+the same six operations — never an Invocation. Its `request_id` and
+`invocation_id` are both `verify/<artifact_id>[/<attempt>]`, and its staged
+`request` item is a `taisan.executor.verify-task/1` body:
+
+```json
+{
+  "format_version": "taisan.executor.verify-task/1",
+  "verification_id": "verify/<artifact_id>[/<attempt>]",
+  "artifact_id": "<invocation_id>/<kind>",
+  "repository": {"host": "<host>", "repository": "<repository>"},
+  "base_commit": "<40 lowercase hex or empty>",
+  "produced_commit": "<40 lowercase hex>",
+  "argv": [["cargo", "test"]],
+  "environment": {
+    "profile_id": "<approved isolation profile id>",
+    "egress_hosts": ["<sorted lowercase hostnames>"]
+  },
+  "bounds": {
+    "per_command_timeout_ms": 300000,
+    "output_cap_bytes": 65536
+  }
+}
+```
+
+The task's `verification_id` must equal the wire `request_id`; the
+`source.bundle` workspace item carries the produced commit's object closure
+under the durable artifact ref. The endpoint refuses a task naming a
+verification identity, profile, or egress host it does not serve, a
+`runtime_auth_mount` launch (a verification boundary carries no credential),
+and any request whose declared `artifact_verification` capability is
+unprovisioned — the capability is declared in `hello` only when the
+endpoint's `[verification]` section is configured. The collected evidence is
+the `verification.json` collection item, a
+`taisan.executor.verify-result/1` body:
+
+```json
+{
+  "format_version": "taisan.executor.verify-result/1",
+  "verification_id": "verify/<artifact_id>[/<attempt>]",
+  "artifact_id": "<invocation_id>/<kind>",
+  "repository": {"host": "<host>", "repository": "<repository>"},
+  "produced_commit": "<40 lowercase hex>",
+  "command_set_digest": "<64 lowercase hex>",
+  "environment": {
+    "profile_id": "<profile the run bound>",
+    "enforcement": "contained|hygiene",
+    "egress_hosts": ["<enforced host set>"],
+    "toolchain_digest": "<64 lowercase hex or null>",
+    "cache_digests": ["<64 lowercase hex>"]
+  },
+  "environment_digest": "<64 lowercase hex>",
+  "status": "complete|interrupted|refused",
+  "refusal_reason": "<bounded reason or null>",
+  "results": [
+    {
+      "argv_digest": "<64 lowercase hex>",
+      "argv": ["cargo", "test"],
+      "outcome": "pass|fail|inconclusive",
+      "detail": "<bounded detail>",
+      "exit_code": 0,
+      "signal": null,
+      "elapsed_ms": 3,
+      "output_bytes": 11,
+      "output_digest": "<64 lowercase hex>",
+      "output_tail": "<bounded tail>"
+    }
+  ],
+  "result_set_digest": "<64 lowercase hex>"
+}
+```
+
+`environment_digest` covers the reported descriptor plus the binding
+context (artifact, produced commit, command-set digest, verification
+identity); the coordinator records it verbatim and never recomputes
+endpoint provisioning policy. Evidence that names a foreign verification
+identity, artifact, produced commit, command set, or declared environment
+is invalid at both collection and coordinator record — it never downgrades
+to a weaker claim.
+
 For producing roles, the coordinator commits the validated artifact record
 and verified handoff ref before it sends `acknowledge`. For report-only roles,
 the coordinator durably stores the validated report and required logs before

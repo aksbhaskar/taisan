@@ -42,6 +42,13 @@ const BASE_CAPABILITIES: &[&str] = &[
 /// enforcement.
 const CONTAINED_CAPABILITIES: &[&str] = &["containment_namespaces", "workspace_read_only"];
 
+/// The verification capability, declared only when the endpoint is
+/// configured with a verifier (`#383`): an endpoint without
+/// `[verification]` never claims it, and a `verify-task/1` request it
+/// receives refuses `capability_missing` — the same honesty rule the
+/// contained set follows.
+const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
+
 /// The executor service: one configured endpoint identity, one
 /// incarnation, one execution slot, a durable receipt store.
 pub struct ExecutorService {
@@ -78,6 +85,7 @@ impl ExecutorService {
             state.clone(),
             profile,
             config.worker_argv.clone(),
+            config.verification.clone(),
             config.max_state_bytes,
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
@@ -113,6 +121,7 @@ impl ExecutorService {
             state.clone(),
             profile,
             config.worker_argv.clone(),
+            config.verification.clone(),
             config.max_state_bytes,
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
@@ -163,6 +172,9 @@ impl ExecutorService {
             .unwrap_or(false)
         {
             caps.extend(CONTAINED_CAPABILITIES.iter().map(|s| s.to_string()));
+        }
+        if self.config.verification.is_some() {
+            caps.extend(VERIFICATION_CAPABILITIES.iter().map(|s| s.to_string()));
         }
         caps
     }
@@ -686,6 +698,85 @@ impl ExecutorService {
             });
         }
 
+        // --- task kind: the staged request body discriminates ----------
+        // A `verify-task/1` request is a supervisor-authorized
+        // verification operation, not an Invocation (#383): it parses
+        // and validates here so a malformed or unprovisioned task
+        // refuses before anything is staged durably.
+        let mut task_kind = "worker".to_string();
+        if let Some(request_item) = items.iter().find(|i| i.dest == "request") {
+            let declared = serde_json::from_slice::<serde_json::Value>(&request_item.bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("format_version")
+                        .and_then(|f| f.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if declared == workloop_core::executor::VERIFY_TASK_V1_FORMAT {
+                let task = match workloop_core::executor::VerifyTaskV1::parse(&request_item.bytes) {
+                    Ok(task) => task,
+                    Err(e) => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": format!("verify task refused: {e}"),
+                        });
+                    }
+                };
+                let Some(verification) = &self.config.verification else {
+                    return json!({
+                        "status": "refused",
+                        "reason": "capability_missing",
+                        "diagnostic": "endpoint is not configured for artifact verification",
+                    });
+                };
+                if task.verification_id != command.request_id {
+                    return json!({
+                        "status": "refused",
+                        "reason": "request_identity_mismatch",
+                        "diagnostic": "verify task names a different verification identity",
+                    });
+                }
+                if task.environment.profile_id != self.config.isolation_profile_id {
+                    return json!({
+                        "status": "refused",
+                        "reason": "configuration_mismatch",
+                        "diagnostic": "verify task names a profile this endpoint does not run",
+                    });
+                }
+                // The separately governed verification egress: the
+                // task's declared set must live inside the endpoint's
+                // configured allowlist — an unlisted host refuses the
+                // whole task, never degrades silently.
+                let unlisted: Vec<&String> = task
+                    .environment
+                    .egress_hosts
+                    .iter()
+                    .filter(|h| !verification.egress_allowlist.contains(h))
+                    .collect();
+                if !unlisted.is_empty() {
+                    return json!({
+                        "status": "refused",
+                        "reason": "capability_missing",
+                        "diagnostic": format!(
+                            "verify task declares egress hosts outside the endpoint allowlist: {unlisted:?}"
+                        ),
+                    });
+                }
+                // A verification run never mounts a runtime credential
+                // — the verifier's boundary carries none by design.
+                if runtime_auth_mount {
+                    return json!({
+                        "status": "refused",
+                        "reason": "input_invalid",
+                        "diagnostic": "verify requests never mount a runtime credential",
+                    });
+                }
+                task_kind = "verify".to_string();
+            }
+        }
+
         let record = RequestRecord {
             installation_id: command.installation_id.clone(),
             endpoint_id: command.endpoint_id.clone(),
@@ -705,6 +796,7 @@ impl ExecutorService {
             stop_grace_ms,
             required_capabilities: required,
             runtime_auth_mount,
+            task_kind,
             state: "prepared".into(),
         };
         // A torn prepare leaves `prepared/` without a binding; repair

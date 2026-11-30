@@ -8,6 +8,10 @@ license.workspace = true
 name = "taisan-executor"
 path = "src/bin/taisan-executor.rs"
 
+[[bin]]
+name = "taisan-verifier"
+path = "src/bin/taisan-verifier.rs"
+
 # taisan-executor is an internal binary, not release surface:
 # `[workspace.metadata.dist].packages` does not suppress cargo-dist's
 # auto-detection of other binary crates — a versioned crate outside the

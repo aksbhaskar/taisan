@@ -133,6 +133,14 @@ from durable state rather than re-running its effect.
 (inputs, workspace, output); identity metadata and the operation ledger
 stay for audit.
 
+A `verify/<artifact_id>[/<attempt>]` request is the supervisor-authorized
+verification operation (#383, contract §6): the request record carries
+`task_kind: "verify"`, its `prepared/request.json` is the staged
+`taisan.executor.verify-task/1` body, `workspace/` is the produced
+commit's detached checkout, and `out/` yields `verification.json`
+(required evidence) plus `verification.log` (optional) — never a
+`report.json`, `handoff.json`, or produced-object bundle.
+
 ## 5. Launch, containment, and honesty
 
 `prepare` validates the launch configuration (profile match, bounded
@@ -194,6 +202,29 @@ claimed. A required capability outside the declared set is refused at
 prepare with `capability_missing`; an unsupported required enforcement
 never silently runs.
 
+The verification task branch (#383) discriminates at `prepare` on the
+staged request item's `format_version`: a
+`taisan.executor.verify-task/1` body parses and validates against the
+wire request identity (`verification_id == request_id`), the endpoint's
+configured profile, the `[verification]` egress allowlist, and the
+no-credential rule (`runtime_auth_mount` refuses). The profile is a
+couple: the task declares the profile the run must answer to, and an
+endpoint configured for a different profile refuses at prepare — remote
+verification needs both installations configured with the same approved
+profile. `start` launches the
+endpoint-configured `verification.verifier_argv` — never the Worker
+adapter — over a workspace rebuilt from the staged `source.bundle`
+object closure: the bundle verifies, the exact produced commit the task
+pins checks out detached, and a bundle that cannot prove the pin is
+refused before spawn. Declared egress hosts travel through a CONNECT
+proxy alive exactly for the verifier's runtime; a hygiene-only
+(uncontained) launch cannot grant egress and refuses honestly.
+`collect` requires `verification.json`, parses it under its own
+digests, and re-binds it to the sealed task — identity, artifact,
+produced commit, command-set digest, and declared environment — before
+the collection seals. The `artifact_verification` capability is
+declared only when `[verification]` is configured.
+
 ## 6. Configuration
 
 `taisan-executor serve` reads one TOML file (`deny_unknown_fields`):
@@ -211,6 +242,15 @@ supported_protocols  = ["taisan.executor/1"]
 max_clock_offset_ms  = 30000
 max_one_way_delay_ms = 2000
 max_state_bytes      = 268435456
+
+# Optional: the supervisor-authorized verification boundary (#383).
+# Absent: `verify-task/1` requests refuse `capability_missing` and the
+# `artifact_verification` capability is never declared.
+[verification]
+verifier_argv      = ["/usr/local/bin/taisan-verifier"]
+egress_allowlist   = ["api.example.com"]     # sorted, lowercase; [] = no egress
+# toolchain        = "/opt/toolchains/verify-1"  # pre-provisioned, bound read-only
+# caches           = ["/var/cache/verify"]        # pre-provisioned, bound read-only
 ```
 
 The credential files hold the directional bootstrap secrets (≤4096
@@ -227,5 +267,8 @@ lifecycle over one session, byte-for-byte replay, conflicting replay,
 durable stop-intent fencing, the single execution slot, reconnect
 recovery, restart/incarnation change (typed `unknown`, preserved
 stop proofs), capability and identity refusals, collect/acknowledge
-authorization, session-credential rejection, credential delivery, and
-executor-side deadline enforcement.
+authorization, session-credential rejection, credential delivery,
+executor-side deadline enforcement, and the `verify-task/1` boundary
+(lifecycle with real `git` bundles, unprovisioned/foreign-identity/
+unlisted-egress/credential-mount refusals, and foreign-evidence
+collection invalidation).

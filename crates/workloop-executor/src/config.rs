@@ -50,6 +50,42 @@ pub struct EndpointConfig {
     /// inputs plus produced output may not exceed it (bounded storage).
     #[serde(default = "default_max_state_bytes")]
     pub max_state_bytes: u64,
+    /// The endpoint's verification capability (`docs/remote-executor-
+    /// endpoint.md`, #383): absent, `verify-task/1` requests refuse
+    /// `capability_missing` and the capability is never declared.
+    #[serde(default)]
+    pub verification: Option<VerificationConfig>,
+}
+
+/// The endpoint-side verification boundary (#383): the distinct
+/// verifier binary a `verify-task/1` runs, the egress governance it
+/// may grant, and the pre-provisioned toolchain/cache paths digested
+/// into the environment report. Nothing here installs anything — an
+/// absent provisioned path is an explicit refusal, never a network
+/// fetch.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationConfig {
+    /// The verifier argv — a binary distinct from the Worker adapter,
+    /// spawned once per `verify/*` request under the same deadline,
+    /// containment, and output bounds every launch answers to. The
+    /// binary doubles as the in-sandbox egress relay through its
+    /// `__sandbox-relay` subcommand.
+    pub verifier_argv: Vec<String>,
+    /// The endpoint-side verification egress allowlist: a verify
+    /// task's declared hosts must be a subset — an undeclared or
+    /// unlisted host refuses the task at prepare (the separately
+    /// governed egress the contract requires, contract §6).
+    #[serde(default)]
+    pub egress_allowlist: Vec<String>,
+    /// A pre-provisioned verification toolchain path, bound
+    /// read-only and digested into the environment report.
+    #[serde(default)]
+    pub toolchain: Option<PathBuf>,
+    /// Pre-provisioned verification caches, bound read-only and
+    /// digested in configured order.
+    #[serde(default)]
+    pub caches: Vec<PathBuf>,
 }
 
 fn default_protocols() -> Vec<String> {
@@ -124,6 +160,35 @@ impl EndpointConfig {
                 "isolation_profile_id {:?} is not an approved profile",
                 self.isolation_profile_id
             )));
+        }
+        if let Some(verification) = &self.verification {
+            if verification.verifier_argv.is_empty() {
+                return Err(malformed("verification.verifier_argv is empty".into()));
+            }
+            if verification.verifier_argv.iter().any(|a| a.is_empty()) {
+                return Err(malformed(
+                    "verification.verifier_argv carries an empty element".into(),
+                ));
+            }
+            let mut prev: Option<&String> = None;
+            for host in &verification.egress_allowlist {
+                if host.is_empty()
+                    || host.len() > workloop_core::executor::MAX_VERIFY_HOST_LEN
+                    || host != &host.to_lowercase()
+                {
+                    return Err(malformed(format!(
+                        "verification egress host {host:?} is empty, overlong, or not lowercase"
+                    )));
+                }
+                if let Some(p) = prev
+                    && p.as_str() >= host.as_str()
+                {
+                    return Err(malformed(
+                        "verification egress allowlist is not sorted and deduplicated".into(),
+                    ));
+                }
+                prev = Some(host);
+            }
         }
         Ok(())
     }

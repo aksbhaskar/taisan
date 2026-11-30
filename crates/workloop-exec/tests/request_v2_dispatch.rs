@@ -359,6 +359,7 @@ fn layout(root: &Path) -> HandoffLayout {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     }
 }
 

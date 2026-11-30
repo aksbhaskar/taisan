@@ -1,6 +1,6 @@
 -- workloop v21 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 21` marks the format; a stamped older file with
+-- `PRAGMA user_version = 22` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -540,6 +540,43 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
     next_attempt_unix_ms INTEGER NOT NULL,
     updated_seq INTEGER NOT NULL
 );
+
+-- The durable supervisor-authorized remote-verification record
+-- (`docs/executor-transport-contract.md` §6, #383): one verification
+-- attempt's bound state — wire request identity, bound endpoint and
+-- incarnation, the digests every minted command seals, the absolute
+-- deadline, the monotonic phase the drive reached, the durable stop
+-- intent, and the canonical collected-evidence body the results
+-- derive from. The endpoint's replay fence answers byte-identical
+-- re-issued commands, so the row stores only the milestone state a
+-- crashed drive resumes from — never a second request under a
+-- different identity. `updated_seq` is the compare-and-set cursor
+-- `UpsertVerificationRun` guards.
+CREATE TABLE IF NOT EXISTS verification_runs (
+    verification_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    endpoint_id TEXT NOT NULL,
+    bound_incarnation_id TEXT NOT NULL,
+    endpoint_identity_digest TEXT NOT NULL,
+    protocol_version TEXT NOT NULL,
+    capabilities_digest TEXT NOT NULL,
+    launch_config_digest TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    deadline_unix_seconds INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN
+        ('bound', 'prepared', 'started', 'stopping', 'collected',
+         'acknowledged', 'refused', 'lost')),
+    stop_intent INTEGER NOT NULL DEFAULT 0,
+    collection_body BLOB,
+    collection_digest TEXT,
+    detail TEXT,
+    updated_seq INTEGER NOT NULL
+);
+
+-- Attempt history for one artifact, oldest first — a re-drive mints
+-- its request identity from the count of prior attempts.
+CREATE INDEX IF NOT EXISTS verification_runs_artifact
+    ON verification_runs (artifact_id);
 
 -- Two-phase bounded reclaim plans for explicit `retention cleanup`.
 -- Phase 1 computes the eligible set and persists it here (bounded by

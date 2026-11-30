@@ -274,6 +274,7 @@ fn supervisor_v2(
         verification: None,
         verification_placement: PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     });
     sup
 }

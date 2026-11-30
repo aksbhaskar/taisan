@@ -259,6 +259,7 @@ fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<Posix
         verification: None,
         verification_placement: PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     })
     .with_v2_dispatch(V2Dispatch {
         bodies: rig.bodies.clone(),

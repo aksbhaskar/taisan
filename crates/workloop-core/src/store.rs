@@ -321,6 +321,18 @@ pub enum Effect {
         cursor: crate::executor::ExecutorReconcile,
         expected_seq: i64,
     },
+    /// Full-row upsert of one supervisor-authorized remote
+    /// verification run (#383): `expected_seq` is the `updated_seq`
+    /// the writer read (0 for a row believed absent). Phase moves are
+    /// monotonic forward along the closed
+    /// `VERIFICATION_RUN_PHASES` vocabulary — a regression, a move off
+    /// a terminal (`acknowledged`/`refused`/`lost`) row, or a stale
+    /// expectation is a `ConstraintConflict`, never a lost drive
+    /// state.
+    UpsertVerificationRun {
+        run: crate::executor::VerificationRunRecord,
+        expected_seq: i64,
+    },
     /// Replaces the singleton intake-settings record, guarded by the
     /// caller-observed revision: `expected_revision` must equal the
     /// currently recorded `settings_revision`, and `None` requires the
@@ -1001,6 +1013,25 @@ pub trait ReadView {
         &self,
         artifact_id: &str,
     ) -> Result<Vec<VerificationResult>, StoreError>;
+
+    /// The durable record of one remote verification attempt (#383);
+    /// `None` = never driven under this identity. Stores that cannot
+    /// read it return `None` and the drive treats the run as fresh.
+    fn verification_run(
+        &self,
+        _verification_id: &str,
+    ) -> Result<Option<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(None)
+    }
+    /// Every verification run recorded for one artifact, oldest
+    /// first — the attempt history a re-drive mints its identity
+    /// from. Stores that cannot enumerate them return none.
+    fn verification_runs_for_artifact(
+        &self,
+        _artifact_id: &str,
+    ) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// Recorded dispatch deferrals, keyed by Execution — the `capacity`
     /// Query's explanation of queue stalls.
