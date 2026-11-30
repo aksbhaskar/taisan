@@ -6,6 +6,7 @@
 
 pub mod adapter;
 pub mod api;
+pub mod arming;
 pub mod credential;
 pub mod evidence;
 pub mod fixture;
