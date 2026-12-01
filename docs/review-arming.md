@@ -23,7 +23,7 @@ Everything in this section is verified against the working tree at
 | Review lane (success gate) | `assess_completion` waits for a sealed complete round on the current target when `lanes.code_review`; occurrences pause for human judgment | The lane is evidence-driven; it never asks for a review — it waits for one |
 | Review Invocation plumbing | `admit_queued_role(…, Review, …)` mints a CodeReview request and charges `review_rounds_used` (`max_review_rounds`); `request_v2` builds `TaskBody::CodeReview`; dispatch is local (supervisor) or remote (`ProtocolDriver`, #380); `bind_v2_assessments` → `bind_review` emits the gate fact only while the wire target still equals `current_target` and its base is the acknowledged handoff's | All machinery *after* arming exists — the missing piece is exactly the decision to arm |
 | Arming authority | **None.** `Execution.next_role` is only ever `Fix` (or re-armed by `refund_refused_attempt`); `waiting` admits only `InvariantCheck`; the `Reviewer::Shadow` matrix axis exists only inside `validate_review_matrix` | #309–#322 build this missing layer |
-| Open-PR enumeration | `GitHubApi::list_open_pulls` / `list_open_pulls_on_base` exist (merge-scan use) | The reconciler's read primitive already exists |
+| Open-PR enumeration | `GitHubApi::list_open_pulls` / `list_open_pulls_on_base` exist (merge-scan use, per-base only) | The merge-scan primitive is per-base; §6 ships its own `list_open_pull_requests` covering all base branches |
 | Periodic-invocation pattern | `workloop-intake` + `IntakeDriver`: scheduler tick, durable run + single-flight lease, orphan recovery | The template for how a bounded periodic scan owns a run |
 
 The consequence worth stating plainly: in this codebase today a review
@@ -315,7 +315,11 @@ retry/defer policy.
 - **Scope**: open change requests in the installation's *managed
   repositories* — the named config `reconcile.repositories`, defaulting
   to the profile's managed set (D5). The enumeration primitive is
-  `list_open_pulls`; each PR's live head comes from `read_pull`.
+  `list_open_pull_requests` — one bounded listing of every open pull
+  across all base branches (the merge-scan's per-base
+  `list_open_pulls` cannot express the scope); each PR's live head
+  comes from the listing's own `RemotePull.head_sha`, so the scan
+  needs no per-pull `read_pull` call.
 - **Placement**: a ninth bounded phase `review_coverage` of `run_pass`,
   after `source_refresh` (D5) — it rides the same pass deadline and
   tick-budget pattern as every other phase.

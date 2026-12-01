@@ -1052,7 +1052,11 @@ pub fn scan_repository_coverage(
                 }
             }
         };
-        let recorded_seq = tx.alloc_seq()?;
+        // The coverage row is a position, not history — its stamp must
+        // not mint an `event_log` row either, so it draws from the
+        // `id_counters` space like the merge-check service pattern
+        // (`next_counter`), not `alloc_seq`.
+        let recorded_seq = tx.next_counter("review-coverage")?;
         tx.write_review_coverage(&ReviewCoverage {
             repository: repository.clone(),
             change: pull.change.clone(),
@@ -1070,8 +1074,10 @@ pub fn scan_repository_coverage(
     // them — so the repository-level least-recently-serviced cursor
     // rotates. Without it a quiet repository pins at `i64::MIN` and
     // permanently wins the bounded service slots ahead of
-    // repositories that do hold open PRs.
-    let stamp = tx.alloc_seq()?;
+    // repositories that do hold open PRs. Same position-not-history
+    // rule as the coverage rows above: `id_counters`, never
+    // `event_log`.
+    let stamp = tx.next_counter("review-coverage")?;
     tx.write_review_repository_service(repository, stamp)?;
     Ok(report)
 }

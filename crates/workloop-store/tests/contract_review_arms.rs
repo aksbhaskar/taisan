@@ -1019,6 +1019,46 @@ fn a_repository_with_no_open_pulls_still_advances_its_service_stamp() {
     );
 }
 
+/// The coverage scan's position writes — the per-head coverage row
+/// and the per-repository service stamp — are bounded cells, not
+/// audited history: they must never mint an `event_log` row. Their
+/// stamps draw from `id_counters` (`next_counter`, the merge-check
+/// precedent); only audited arm writes grow the log. A scan over a
+/// covered head writes nothing else, so `last_seq` must not move.
+#[test]
+fn coverage_position_writes_mint_no_event_log_rows() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-4", 4);
+
+    insert_arm(
+        &store,
+        arm_row("arm-c", &cr, &rev("h-c"), ReviewArmState::Armed),
+    );
+    let before = store.transact(|tx| tx.last_seq()).unwrap();
+
+    let report = scan(&store, &repository, &[pull("cr-4", 4, "h-c")], 16, 8, None);
+    assert_eq!(report.armed, 0);
+    assert!(
+        coverage_of(&store, &repository)
+            .iter()
+            .any(|r| r.change == cr),
+        "the coverage row still records"
+    );
+    assert_eq!(
+        store.transact(|tx| tx.last_seq()).unwrap(),
+        before,
+        "position stamps come from id_counters, never event_log"
+    );
+
+    // The cursor still advances: the serviced repository rotates
+    // behind a never-serviced one.
+    let ordered = store
+        .transact(|tx| order_repositories_by_service(tx, &[repository.clone(), other_repo()]))
+        .unwrap();
+    assert_eq!(ordered.first(), Some(&other_repo()));
+}
+
 /// A `partial` review observation for an owned `(change, head)` —
 /// recorded evidence that never sealed — classifies `incomplete` and
 /// re-arms under the bound: the class is reachable without a sealed
