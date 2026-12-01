@@ -375,7 +375,7 @@ fn v20_store_upgrades_to_v21() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 23, "the upgrade lands on the current format");
+        assert_eq!(version, 24, "the upgrade lands on the current format");
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -405,7 +405,7 @@ fn a_v20_store_missing_executor_reconcile_is_refused() {
     let _ = std::fs::remove_dir_all(&root);
 
     // The v19 shape legitimately lacks v20's cursor table plus the
-    // v21/v22/v23 tables — the additive batch installs them all.
+    // v21/v22/v23/v24 tables — the additive batch installs them all.
     let root = temp_root("gate-v19");
     let db = root.join("store.db");
     {
@@ -416,6 +416,7 @@ fn a_v20_store_missing_executor_reconcile_is_refused() {
             "DROP TABLE executor_reconcile; \
              DROP TABLE review_repository_service; \
              DROP TABLE review_coverage; \
+             DROP TABLE adopted_artifacts; \
              DROP TABLE verification_runs; \
              DROP TABLE review_arm_events; \
              DROP TABLE review_arms; \
@@ -428,7 +429,7 @@ fn a_v20_store_missing_executor_reconcile_is_refused() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 23, "the upgrade lands on the current format");
+        assert_eq!(version, 24, "the upgrade lands on the current format");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

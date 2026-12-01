@@ -1,6 +1,6 @@
--- workloop v23 store: current-state tables enforcing structural
+-- workloop v24 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 23` marks the format; a stamped older file with
+-- `PRAGMA user_version = 24` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -26,9 +26,12 @@
 -- ledger — review_arms plus the review_arm_events per-event decision
 -- and delivery-dedup log (#310, docs/review-arming.md); v22 added the
 -- verification_runs durable supervisor-authorized remote-verification
--- record (#383); v23 added the works.change_binding adoption record
--- and the adopted_artifacts per-head provenance rows (#382,
--- docs/existing-pr-adoption.md).
+-- record (#383, docs/executor-transport-contract.md §6); v23 added the
+-- works.change_binding adoption record and the adopted_artifacts
+-- per-head provenance rows (#382, docs/existing-pr-adoption.md); v24
+-- added the review_coverage per-head coverage evidence and the
+-- review_repository_service per-repository service stamp (#322,
+-- docs/review-arming.md §6).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,

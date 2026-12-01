@@ -180,13 +180,16 @@ pub struct PassSettings {
     pub retention: RetentionConfig,
     /// The coverage-reconciler surface (`docs/review-arming.md` §6):
     /// repository scope plus the per-pass and per-change bounds,
-    /// resolved lazily. An invalid `[reconcile]` — or the malformed
-    /// `[selector]` an absent `reconcile.repositories` resolves
-    /// through — is a bounded `config_error` skip the
-    /// `review_coverage` phase reports, never a `run` startup abort
-    /// or a per-tick pass abort: the same rule the `propose` boundary
-    /// applies to a bad selector section, and a scoped `--work` pass
-    /// never consults the value at all.
+    /// resolved once when `PassSettings` is built at `run` setup and
+    /// held as a `Result`. An invalid
+    /// `[reconcile]` — or the malformed `[selector]` an absent
+    /// `reconcile.repositories` resolves through — is a bounded
+    /// `config_error` skip the `review_coverage` phase reports every
+    /// pass, never a per-tick pass abort: the same isolation the
+    /// `propose` boundary applies to a bad selector section, and a
+    /// scoped `--work` pass never consults the value at all. An
+    /// unknown key is the deliberate exception — it refuses the whole
+    /// config load, so a misspelled bound can never silently default.
     pub reconcile: Result<ReconcileSettings, String>,
     /// The installation's own files — the live store, its SQLite
     /// sidecars and the config — that the retention sweep must never
@@ -5543,7 +5546,7 @@ mod tests {
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
 
         // The adopted change is a refresh subject: the poll recorded
         // the head plus BOTH branch positions — the source branch's

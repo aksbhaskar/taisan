@@ -80,5 +80,5 @@ already pays per pull, bounded by `max_pulls_per_repository`. The
 bound-drop dedup suppresses repeated drops per head; a drop after an
 intervening ledger event for that head still records, which is the
 intended semantics (a new episode, not a re-emit). The service stamp
-adds a table to the v23 migration this same change introduces, so no
+adds a table to the v24 migration this same change introduces, so no
 released format gains a table silently.

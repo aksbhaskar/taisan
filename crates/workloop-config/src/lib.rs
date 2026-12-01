@@ -853,7 +853,9 @@ impl Installation {
     /// resolves to the installation's managed set — the bound
     /// repository plus every selector-allowlist repository (D5); an
     /// explicit list is parsed at this boundary so a malformed
-    /// repository id fails the run, never config load.
+    /// repository id surfaces as the `Err` the caller holds — the
+    /// coverage phase's bounded `config_error` — never a config-load
+    /// failure.
     pub fn reconcile_settings(&self) -> Result<ReconcileSettings, String> {
         let section = self.reconcile.clone().unwrap_or_default();
         if section.max_repositories_per_tick == 0 || section.max_pulls_per_repository == 0 {

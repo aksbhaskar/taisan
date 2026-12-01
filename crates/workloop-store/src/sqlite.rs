@@ -692,9 +692,7 @@ impl SqliteStore {
                 // v24's coverage tables.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| {
-                        !V23_ADDED_TABLES.contains(t) && !V24_ADDED_TABLES.contains(t)
-                    })
+                    .filter(|t| !V23_ADDED_TABLES.contains(t) && !V24_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             } else {
                 // A v23 file lacks only v24's coverage tables.
