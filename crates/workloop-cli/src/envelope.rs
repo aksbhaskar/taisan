@@ -114,6 +114,7 @@ pub fn actor_label(actor: &Actor) -> String {
 pub fn command_kind(body: &CommandBody) -> &'static str {
     match body {
         CommandBody::Submit { .. } => "submit",
+        CommandBody::Adopt { .. } => "adopt",
         CommandBody::ClaimResources { .. } => "claim_resources",
         CommandBody::ReleaseResources { .. } => "release_resources",
         CommandBody::Retry { .. } => "retry",

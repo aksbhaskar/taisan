@@ -90,6 +90,7 @@ fn insert_work(work_id: &str) -> Effect {
             source_gate: SourceGate::NotApplicable,
             policy: WorkPolicy::default(),
             created_seq: 0,
+            change_binding: None,
         },
         spec: spec(work_id, 1),
         issue_refs: vec![],

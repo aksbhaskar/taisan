@@ -682,6 +682,33 @@ pub struct SpecSnapshot {
     pub recorded_seq: EventSequence,
 }
 
+/// The immutable adoption record for a Work that converges an
+/// already-open change request (#382): recorded at acceptance from the
+/// `adopt` Command, never derived from remote evidence — the binding is
+/// the coordinator-authorized provenance the open-request intent is
+/// for an ordinary Work. `head`/`base` freeze the admission anchor; the
+/// live head is always the latest `ChangeHead` observation on `change`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeBinding {
+    /// The durable identity of the adopted change request.
+    pub change: crate::identity::ChangeRequestRef,
+    /// The branch the change request draws its head from; the writer
+    /// reservation and republish target (`work/<id>` is never used).
+    pub source_branch: String,
+    /// The branch the change request targets.
+    pub target_branch: String,
+    /// The exact head bound at admission — provenance: externally
+    /// produced, operator-bound. The current head lives in `ChangeHead`
+    /// observations; this field is only the immutable admission anchor.
+    pub head: CommitRevision,
+    /// The recorded fork point the review/fix diff compares against.
+    pub base: CommitRevision,
+    /// Who authorized the adoption.
+    pub adopted_by: Actor,
+    /// The acceptance sequence the binding was recorded at.
+    pub adopted_seq: EventSequence,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Work {
     pub id: WorkId,
@@ -698,6 +725,46 @@ pub struct Work {
     /// The immutable recovery policy recorded at acceptance.
     pub policy: WorkPolicy,
     pub created_seq: EventSequence,
+    /// Set when the Work was admitted by `adopt` rather than `submit`:
+    /// the immutable binding to the already-open change request this
+    /// Work converges. `None` for every submitted Work — the field is
+    /// absent from pre-v23 rows and decodes as `None`.
+    #[serde(default)]
+    pub change_binding: Option<Box<ChangeBinding>>,
+}
+
+/// The `artifact_id` prefix every adopted-head provenance row carries
+/// (`adopted/<work_id>/<produced>`). The namespace can never collide
+/// with a real handoff id — `<invocation_id>/<kind>` names a recorded
+/// Invocation — so callers branch on the prefix to pick the
+/// provenance table and the fetch source.
+pub const ADOPTED_ARTIFACT_PREFIX: &str = "adopted/";
+
+/// The coordinator-recorded provenance row for one adopted head (#382).
+/// An adopted change's head is produced outside the store's handoff
+/// pipeline, so review/fix dispatch binds this record instead of an
+/// `ArtifactHandoff`: same shape (base/produced/manifest digest), minted
+/// once per observed head inside the dispatch transaction, and carrying
+/// the coordinator-derived manifest digest of `base..produced`.
+/// `artifact_id` is `adopted/<work_id>/<produced>` — it can never
+/// collide with a real handoff id and rows in `verification_results`,
+/// keyed by real handoff ids, can never reference it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedArtifact {
+    pub artifact_id: String,
+    pub work_id: WorkId,
+    /// The commit object the review/fix pin binds — the observed change
+    /// head. Bare object id like `ArtifactHandoff::produced`, not a
+    /// repository-qualified revision: every adopted row lives in the
+    /// Work's bound repository.
+    pub produced: String,
+    /// The recorded fork point object the diff compares against.
+    pub base: String,
+    /// Coordinator-derived manifest digest over `base..produced` in the
+    /// bound repository — the wire's binding to the reviewed artifact.
+    pub manifest_digest: String,
+    /// The durable sequence the row was recorded at.
+    pub recorded_seq: EventSequence,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

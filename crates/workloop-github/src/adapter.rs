@@ -915,10 +915,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     work.binding.repository,
                     work.binding.adapter,
                     work.binding.contract_version,
+                    work.change_binding.map(|b| b.source_branch),
                 )
             }))
         })?;
-        let Some((bound_repository, bound_adapter, bound_contract)) = bound else {
+        let Some((bound_repository, bound_adapter, bound_contract, bound_source_branch)) = bound
+        else {
             return Err(StoreError::ConstraintConflict {
                 detail: "work binding missing".into(),
             });
@@ -1182,6 +1184,72 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     true,
                     now_unix_seconds,
                 );
+            }
+        }
+        // An adopted Work republishes on the change's own source
+        // branch (#382): the push guard's `expected_prior` needs the
+        // branch's freshest observed position, so the refresh records
+        // its state alongside the target branch's.
+        if let Some(source_branch) = &bound_source_branch
+            && source_branch != &pull.target_branch
+        {
+            match self.client.read_branch(&change.repository, source_branch) {
+                Ok(remote_head) => {
+                    let state = match remote_head {
+                        Some(object) => {
+                            let revision = CommitRevision::new(change.repository.clone(), object)
+                                .map_err(|detail| StoreError::Internal { detail })?;
+                            BranchState::At { revision }
+                        }
+                        None => BranchState::Absent,
+                    };
+                    self.poll_ingest(
+                        store,
+                        config,
+                        host_obs(
+                            ObservationFact::BranchState {
+                                repository: change.repository.clone(),
+                                branch: source_branch.clone(),
+                                state,
+                            },
+                            format!(
+                                "branch:{work_label}:{exec_label}:{}:{}#{epoch}",
+                                change.repository, source_branch
+                            ),
+                            now_unix_seconds,
+                        ),
+                        now_unix_seconds,
+                    )?;
+                }
+                Err(_) => {
+                    self.poll_ingest(
+                        store,
+                        config,
+                        host_obs(
+                            ObservationFact::HostRead {
+                                subject: ReadSubject::Head {
+                                    repository: change.repository.clone(),
+                                    branch: source_branch.clone(),
+                                },
+                                revision: None,
+                                subject_version: 0,
+                                actor: HostActorRef {
+                                    host: change.repository.host.clone(),
+                                    actor: HostActorId::trusted("github.poll"),
+                                },
+                                completeness: Completeness::Unavailable {
+                                    reason: "source branch read failed".into(),
+                                },
+                            },
+                            format!(
+                                "branch-read:{work_label}:{exec_label}:{}:{}#{epoch}",
+                                change.repository, source_branch
+                            ),
+                            now_unix_seconds,
+                        ),
+                        now_unix_seconds,
+                    )?;
+                }
             }
         }
         // Reviews keep the commit they examined — a review of the
@@ -3805,6 +3873,20 @@ fn attribute_change(
     change: &ChangeRequestRef,
 ) -> Result<Option<(WorkId, Option<ExecutionId>)>, StoreError> {
     store.transact(|tx| {
+        // An adoption binding is the coordinator-authorized attribution:
+        // recorded before any intent or observation exists (#382).
+        for work in tx.works()? {
+            if let Some(binding) = &work.change_binding
+                && binding.change == *change
+            {
+                let execution = tx
+                    .executions_for_work(&work.id)?
+                    .into_iter()
+                    .max_by_key(|execution| execution.ordinal)
+                    .map(|execution| execution.id);
+                return Ok(Some((work.id.clone(), execution)));
+            }
+        }
         for intent in tx.action_intents()? {
             let carried = matches!(
                 &intent.action,
@@ -4131,6 +4213,15 @@ fn attributed_change_pairs(
             (work_id.clone(), change.clone()),
         );
     };
+    // An adoption binding is the coordinator-authorized attribution:
+    // it exists before any intent or observation does (#382).
+    for work in store.transact(|tx| tx.works())? {
+        if let Some(binding) = &work.change_binding
+            && scope.is_none_or(|scoped| scoped == &work.id)
+        {
+            note(&work.id, &binding.change);
+        }
+    }
     for intent in store.transact(|tx| tx.action_intents())? {
         if let Some(work_id) = scope
             && intent.work_id != *work_id

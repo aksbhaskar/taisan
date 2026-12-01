@@ -1,6 +1,6 @@
--- workloop v21 store: current-state tables enforcing structural
+-- workloop v23 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 22` marks the format; a stamped older file with
+-- `PRAGMA user_version = 23` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -24,7 +24,11 @@
 -- v20 added the executor_reconcile durable reconciliation cursor (#378,
 -- docs/executor-transport-contract.md §14); v21 added the review-arm
 -- ledger — review_arms plus the review_arm_events per-event decision
--- and delivery-dedup log (#310, docs/review-arming.md).
+-- and delivery-dedup log (#310, docs/review-arming.md); v22 added the
+-- verification_runs durable supervisor-authorized remote-verification
+-- record (#383); v23 added the works.change_binding adoption record
+-- and the adopted_artifacts per-head provenance rows (#382,
+-- docs/existing-pr-adoption.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -53,7 +57,10 @@ CREATE TABLE IF NOT EXISTS works (
     approved_spec INTEGER NOT NULL,
     source_gate TEXT NOT NULL,
     policy TEXT NOT NULL,
-    created_seq INTEGER NOT NULL
+    created_seq INTEGER NOT NULL,
+    -- The immutable adoption record (#382): JSON ChangeBinding set only
+    -- by `adopt`, null on every submitted Work and on pre-v23 rows.
+    change_binding TEXT
 );
 
 -- Immutable spec snapshots; existing rows are never mutated.
@@ -313,6 +320,22 @@ CREATE TABLE IF NOT EXISTS artifact_handoffs (
     -- target plus bound executor, JSON-encoded. Null on a row written
     -- before the pin existed; the first verification pass backfills it.
     verification_placement TEXT,
+    recorded_seq INTEGER NOT NULL
+);
+
+-- The coordinator-recorded provenance row for one adopted change head
+-- (#382): review/fix dispatch binds it in place of an
+-- artifact_handoffs row, which an externally produced head can never
+-- carry. One row per observed head, minted inside the dispatch
+-- transaction; `artifact_id` is `adopted/<work_id>/<produced>` so it can
+-- never collide with a real handoff id, and verification_results — keyed
+-- by handoff ids — can never name it.
+CREATE TABLE IF NOT EXISTS adopted_artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(id),
+    produced TEXT NOT NULL,
+    base TEXT NOT NULL,
+    manifest_digest TEXT NOT NULL,
     recorded_seq INTEGER NOT NULL
 );
 

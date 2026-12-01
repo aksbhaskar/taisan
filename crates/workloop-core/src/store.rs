@@ -235,6 +235,15 @@ pub enum Effect {
         handoff: ArtifactHandoff,
         expected_seq: EventSequence,
     },
+    /// The coordinator-recorded provenance row for one adopted change
+    /// head (#382). One row per `(work_id, produced)`, minted inside
+    /// the dispatch transaction. A duplicate insert with identical
+    /// content is a replay; differing content under the same
+    /// `artifact_id` is a `ConstraintConflict` — the recorded
+    /// provenance of a bound head never changes.
+    InsertAdoptedArtifact {
+        artifact: AdoptedArtifact,
+    },
     /// Immutable result of one declared verification argv run against
     /// the handed-off commit. Unique per `(artifact_id, requirement)`.
     InsertVerificationResult {
@@ -921,6 +930,20 @@ pub trait ReadView {
 
     /// The durable handoff record for one artifact id; `None` = absent.
     fn artifact_handoff(&self, artifact_id: &str) -> Result<Option<ArtifactHandoff>, StoreError>;
+    /// The coordinator-recorded provenance row for one adopted head
+    /// (#382); `None` = absent or not an adopted artifact id.
+    fn adopted_artifact(&self, _artifact_id: &str) -> Result<Option<AdoptedArtifact>, StoreError> {
+        Ok(None)
+    }
+    /// Every adopted-head provenance row recorded for a Work — the
+    /// `base`/`manifest_digest` evidence the adopted-predecessor gate
+    /// checks. Stores that cannot enumerate them return none.
+    fn adopted_artifacts_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<AdoptedArtifact>, StoreError> {
+        Ok(Vec::new())
+    }
     /// The durable WorkerRequest export recorded for a deterministic
     /// request identity; `None` = absent. The supervisor writes this
     /// binding at launch; callers (tests today, lost-start reconciliation

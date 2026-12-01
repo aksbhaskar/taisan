@@ -762,6 +762,21 @@ fn verify_existing(
     Ok(())
 }
 
+/// How the request's produced-artifact pin resolves its objects: an
+/// acknowledged handoff ref in the installation's artifact
+/// repository, or — for an adopted Work (#382) — the raw head commit
+/// already in the configured source mirror.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PredecessorGate {
+    Handoff {
+        artifact_id: String,
+        repo: PathBuf,
+    },
+    /// The `adopted/` provenance row's produced commit is fetched by
+    /// object id from `source`, never by artifact ref.
+    SourceObject,
+}
+
 struct Gate {
     request: WorkerRequestV2,
     work: Work,
@@ -769,7 +784,7 @@ struct Gate {
     workspace_id: String,
     base: String,
     head: String,
-    predecessor: Option<(String, PathBuf)>,
+    predecessor: Option<PredecessorGate>,
     /// A conflict-repair Fix binds the post-merge target revision the
     /// worker must merge; it exists only in the configured source
     /// repo, never in the handoff bare.
@@ -924,46 +939,10 @@ fn gates(
             origin,
             ..
         } => {
-            let layout = handoff.ok_or_else(|| PreparationError::InvalidPredecessor {
-                detail: "no handoff layout is configured".into(),
-            })?;
-            if !valid_ref_components(&predecessor.artifact_id) {
-                return Err(invalid("artifact id is not a safe ref name".into()));
-            }
             if !is_hex_sha1(&predecessor.produced) {
                 return Err(invalid(
                     "predecessor produced is not a 40-lowerhex object id".into(),
                 ));
-            }
-            let row = tx
-                .artifact_handoff(&predecessor.artifact_id)?
-                .ok_or_else(|| PreparationError::InvalidPredecessor {
-                    detail: "no artifact handoff row".into(),
-                })?;
-            if row.state != HandoffState::Acknowledged {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff is not acknowledged".into(),
-                });
-            }
-            if row.work_id != work.id {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff belongs to another work".into(),
-                });
-            }
-            if row.produced.as_deref() != Some(predecessor.produced.as_str()) {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff produced disagrees".into(),
-                });
-            }
-            if row.manifest_digest.as_deref() != Some(predecessor.manifest_digest.as_str()) {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff manifest digest disagrees".into(),
-                });
-            }
-            if row.base != request.base.object {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff base disagrees".into(),
-                });
             }
             let conflict_target = match origin.as_ref() {
                 FixOrigin::Conflict {
@@ -978,11 +957,81 @@ fn gates(
                 }
                 _ => None,
             };
-            (
-                predecessor.produced.clone(),
-                Some((predecessor.artifact_id.clone(), layout.repository.clone())),
-                conflict_target,
-            )
+            let gate = if predecessor.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX) {
+                // Adopted provenance (#382): the same four bindings a
+                // handoff row proves — work, produced, manifest, and
+                // base — read from the coordinator-recorded row; the
+                // objects come from the source mirror, so no handoff
+                // layout is required.
+                let row = tx
+                    .adopted_artifact(&predecessor.artifact_id)?
+                    .ok_or_else(|| PreparationError::InvalidPredecessor {
+                        detail: "no adopted artifact row".into(),
+                    })?;
+                if row.work_id != work.id {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact belongs to another work".into(),
+                    });
+                }
+                if row.produced != predecessor.produced {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact produced disagrees".into(),
+                    });
+                }
+                if row.manifest_digest != predecessor.manifest_digest {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact manifest digest disagrees".into(),
+                    });
+                }
+                if row.base != request.base.object {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact base disagrees".into(),
+                    });
+                }
+                Some(PredecessorGate::SourceObject)
+            } else {
+                let layout = handoff.ok_or_else(|| PreparationError::InvalidPredecessor {
+                    detail: "no handoff layout is configured".into(),
+                })?;
+                if !valid_ref_components(&predecessor.artifact_id) {
+                    return Err(invalid("artifact id is not a safe ref name".into()));
+                }
+                let row = tx
+                    .artifact_handoff(&predecessor.artifact_id)?
+                    .ok_or_else(|| PreparationError::InvalidPredecessor {
+                        detail: "no artifact handoff row".into(),
+                    })?;
+                if row.state != HandoffState::Acknowledged {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff is not acknowledged".into(),
+                    });
+                }
+                if row.work_id != work.id {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff belongs to another work".into(),
+                    });
+                }
+                if row.produced.as_deref() != Some(predecessor.produced.as_str()) {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff produced disagrees".into(),
+                    });
+                }
+                if row.manifest_digest.as_deref() != Some(predecessor.manifest_digest.as_str()) {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff manifest digest disagrees".into(),
+                    });
+                }
+                if row.base != request.base.object {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff base disagrees".into(),
+                    });
+                }
+                Some(PredecessorGate::Handoff {
+                    artifact_id: predecessor.artifact_id.clone(),
+                    repo: layout.repository.clone(),
+                })
+            };
+            (predecessor.produced.clone(), gate, conflict_target)
         }
         _ => {
             return Err(invalid(
@@ -1032,7 +1081,10 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 });
             }
         }
-        Some((artifact_id, handoff_repo)) => {
+        Some(PredecessorGate::Handoff {
+            artifact_id,
+            repo: handoff_repo,
+        }) => {
             let reference = handoff::artifact_ref(artifact_id);
             check_ref(&source.path, &reference)?;
             let resolved =
@@ -1056,6 +1108,30 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 // must merge; a bound-but-absent revision would stage a
                 // workspace that can never resolve it, so refuse before
                 // any tree exists.
+                let object = git(&source.path, &["cat-file", "-t", target]).unwrap_or_default();
+                if object != "commit" {
+                    return Err(PreparationError::MissingBase {
+                        detail: "conflict target is not present in the source".into(),
+                    });
+                }
+            }
+        }
+        Some(PredecessorGate::SourceObject) => {
+            // The adopted head is a commit in the source mirror (#382)
+            // — the same presence and ancestry checks the handoff arm
+            // applies, read against the mirror instead of the bare.
+            let object = git(&source.path, &["cat-file", "-t", &gate.head]).unwrap_or_default();
+            if object != "commit" {
+                return Err(PreparationError::MissingBase {
+                    detail: "produced object is not present in the source".into(),
+                });
+            }
+            if !is_ancestor(&source.path, &gate.base, &gate.head)? {
+                return Err(PreparationError::InvalidPredecessor {
+                    detail: "produced does not descend from the request base".into(),
+                });
+            }
+            if let Some(target) = &gate.conflict_target {
                 let object = git(&source.path, &["cat-file", "-t", target]).unwrap_or_default();
                 if object != "commit" {
                     return Err(PreparationError::MissingBase {
@@ -1159,7 +1235,7 @@ fn build_staging(
     base: &str,
     head: &str,
     branch: &str,
-    predecessor: &Option<(String, PathBuf)>,
+    predecessor: &Option<PredecessorGate>,
     conflict_target: Option<&str>,
     source: &RepositorySource,
 ) -> Result<(), PreparationError> {
@@ -1203,7 +1279,10 @@ fn build_staging(
                 });
             }
         }
-        Some((artifact_id, handoff_repo)) => {
+        Some(PredecessorGate::Handoff {
+            artifact_id,
+            repo: handoff_repo,
+        }) => {
             // Trust boundary: the handoff repository is
             // installation-owned and holds only verified imported
             // objects, so it is inside the trust boundary just like the
@@ -1245,6 +1324,40 @@ fn build_staging(
                 // head; the handoff bare does not carry it, so import
                 // the raw object from the configured source repo the
                 // same way the Coding arm imports the base.
+                import_conflict_target(staging, source, target)?;
+            }
+        }
+        Some(PredecessorGate::SourceObject) => {
+            // The adopted head is a commit in the operator-configured
+            // source mirror (#382) — fetched by object id under the
+            // same upload-pack allowance the Coding arm's base fetch
+            // relies on.
+            let src = source.path.to_string_lossy().into_owned();
+            git(
+                staging,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    &src,
+                    &format!("+{head}"),
+                ],
+            )
+            .map_err(|_| PreparationError::InvalidPredecessor {
+                detail: "predecessor objects could not be imported".into(),
+            })?;
+            if git(staging, &["cat-file", "-t", head])? != "commit" {
+                return Err(PreparationError::InvalidPredecessor {
+                    detail: "produced object is not present after import".into(),
+                });
+            }
+            if git(staging, &["cat-file", "-t", base])? != "commit" {
+                return Err(PreparationError::InvalidPredecessor {
+                    detail: "request base is not reachable from the predecessor".into(),
+                });
+            }
+            if let Some(target) = conflict_target {
                 import_conflict_target(staging, source, target)?;
             }
         }

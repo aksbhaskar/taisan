@@ -23,7 +23,8 @@ use workloop_config::{Installation, load_existing, load_or_create};
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::{
-    CommitRevision, IssueId, IssueRef, RepositoryId, RepositoryRef, SourceSnapshot,
+    ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
+    RepositoryRef, SourceSnapshot,
 };
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
 use workloop_core::store::Store;
@@ -137,6 +138,47 @@ enum Commands {
         /// Verification command line; repeatable, space-separated.
         #[arg(long)]
         verification: Vec<String>,
+    },
+    /// Admit an already-open change request into bounded review/fix
+    /// convergence (#382): the spec fields mirror `submit`, and the
+    /// binding fields name the exact change request and the observed
+    /// head/base commits — the CLI never fabricates or resolves them.
+    /// A forked or non-exact binding is refused at admission; resolve
+    /// those shapes manually.
+    Adopt {
+        #[arg(long)]
+        intent: String,
+        /// `repo:number`; repeatable. Same paired `--issue-revision` /
+        /// `--issue-digest` rule as `submit`.
+        #[arg(long)]
+        issue: Vec<String>,
+        #[arg(long)]
+        issue_revision: Vec<String>,
+        #[arg(long)]
+        issue_digest: Vec<String>,
+        #[arg(long)]
+        constraint: Vec<String>,
+        /// Verification command line; repeatable, space-separated.
+        #[arg(long)]
+        verification: Vec<String>,
+        /// The change request's id in the bound repository — e.g. the
+        /// pull request number.
+        #[arg(long)]
+        change: String,
+        /// The branch the change request draws its head from, in the
+        /// bound repository.
+        #[arg(long)]
+        source_branch: String,
+        /// The branch the change request targets.
+        #[arg(long)]
+        target_branch: String,
+        /// The observed 40-hex head commit of the change request.
+        #[arg(long)]
+        head: String,
+        /// The recorded 40-hex fork point of head against the target
+        /// branch.
+        #[arg(long)]
+        base: String,
     },
     Retry {
         #[command(flatten)]
@@ -692,6 +734,80 @@ fn run(cli: Cli) -> i32 {
                 sources,
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
+            }))
+        }
+        Commands::Adopt {
+            intent,
+            issue,
+            issue_revision,
+            issue_digest,
+            constraint,
+            verification,
+            change,
+            source_branch,
+            target_branch,
+            head,
+            base,
+        } => {
+            if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
+                return usage(
+                    "adopt",
+                    &format!(
+                        "each --issue needs a paired --issue-revision and --issue-digest \
+                         ({} issues, {} revisions, {} digests)",
+                        issue.len(),
+                        issue_revision.len(),
+                        issue_digest.len()
+                    ),
+                );
+            }
+            let host = &config.host.repository.host;
+            let sources = match issue
+                .iter()
+                .zip(&issue_revision)
+                .zip(&issue_digest)
+                .map(|((s, revision), digest)| {
+                    Ok(SourceSnapshot {
+                        issue: parse_issue(s, host)?,
+                        source_revision: revision.clone(),
+                        content_digest: digest.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+            {
+                Ok(s) => s,
+                Err(m) => return usage("adopt", &m),
+            };
+            let repository = &config.host.repository;
+            let change = match ChangeRequestId::new(&change) {
+                Ok(id) => id,
+                Err(e) => return usage("adopt", &format!("change '{change}': {e}")),
+            };
+            let display_number = change.as_str().parse::<u64>().ok();
+            let head = match parse_head(&head, repository) {
+                Ok(h) => h,
+                Err(m) => return usage("adopt", &m),
+            };
+            let base = match parse_head(&base, repository) {
+                Ok(b) => b,
+                Err(m) => return usage("adopt", &m),
+            };
+            mutation(request(CommandBody::Adopt {
+                intent,
+                sources,
+                constraints: constraint,
+                verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
+                binding: Box::new(AdoptBinding {
+                    change: ChangeRequestRef {
+                        repository: repository.clone(),
+                        change_request: change,
+                        display_number,
+                    },
+                    source_branch,
+                    target_branch,
+                    head,
+                    base,
+                }),
             }))
         }
         Commands::Retry {

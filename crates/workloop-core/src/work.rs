@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{
-    CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest, FindingChoice,
-    RejectionCode, WorkVersion, canonical_payload, payload_digest,
+    AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
+    FindingChoice, RejectionCode, WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::identity::{
@@ -474,7 +474,13 @@ pub fn work_resources(work: &Work) -> Vec<WriteResource> {
         },
         WriteResource::Branch {
             repository: work.binding.repository.clone(),
-            branch: format!("work/{}", work.id.0),
+            // An adopted Work's writer reservation is the change's own
+            // source branch — republish lands there (#382).
+            branch: work
+                .change_binding
+                .as_ref()
+                .map(|b| b.source_branch.clone())
+                .unwrap_or_else(|| format!("work/{}", work.id.0)),
         },
     ]
 }
@@ -497,6 +503,16 @@ pub(crate) fn applied_opened_change(
 ) -> Result<Option<(crate::identity::ChangeRequestRef, String)>, StoreError> {
     let work = tx.work(work_id)?;
     let Some(work) = work else { return Ok(None) };
+    // An adopted Work's binding is the coordinator-authorized open
+    // record (#382): the change request exists externally, so no
+    // open-receipt proof is owed — the immutable binding supersedes the
+    // receipt scan.
+    if let Some(binding) = &work.change_binding {
+        return Ok(Some((
+            binding.change.clone(),
+            binding.target_branch.clone(),
+        )));
+    }
     let intents = tx.action_intents()?;
     // Only a receipt naming an applied `open_change_request` intent can
     // establish the diff target: a push or update receipt that happens to
@@ -565,7 +581,11 @@ pub fn current_target(
         })
         .max_by_key(|(t, i, _)| (*t, *i))
         .map(|(_, _, h)| h);
-    let Some(head) = head else {
+    let Some(head) = head.or_else(|| {
+        // The admission anchor counts as the head until the first
+        // refresh records a `ChangeHead` for the adopted change (#382).
+        work.change_binding.as_ref().map(|b| b.head.clone())
+    }) else {
         return Ok(None);
     };
     // Latest target-branch revision, so a target-only move changes the
@@ -633,6 +653,22 @@ fn decide(
             sources,
             constraints,
             verification_argv,
+        ),
+        CommandBody::Adopt {
+            intent,
+            sources,
+            constraints,
+            verification_argv,
+            binding,
+        } => decide_adopt(
+            tx,
+            config,
+            req,
+            intent,
+            sources,
+            constraints,
+            verification_argv,
+            binding,
         ),
         CommandBody::ClaimResources {
             resources,
@@ -823,7 +859,344 @@ fn decide_submit(
     )
     .map_err(|e| StoreError::Internal { detail: e })?;
 
+    admit_work(
+        tx,
+        config,
+        req,
+        intent,
+        sources,
+        constraints,
+        verification_argv,
+        binding,
+        None,
+        None,
+    )
+}
+
+/// A branch name an `adopt` binding can carry: bounded, free of control
+/// characters, and never a ref path the store would have to interpret
+/// (`refs/…`, `@{…}`, `..`, or leading/trailing separators). Anything
+/// else is `invalid_request` — non-exact refs are rejected at admission
+/// and documented for manual intervention (#382).
+fn valid_adopt_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 512
+        && !branch
+            .chars()
+            .any(|c| c.is_control() || " ~^:?*[{".contains(c))
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.starts_with("refs/")
+}
+
+/// `adopt`: admit an already-open change request into bounded
+/// review/fix convergence (#382). The command carries the same spec
+/// fields `submit` carries plus the exact binding — change identity,
+/// head/target branches, and the head/base pair the review/fix diff
+/// compares against. Validation beyond `submit`'s is the whole point of
+/// the command: a fork head, a non-exact ref, a second adoption of the
+/// same change, or a recorded head observation that disagrees with the
+/// bound head all reject here rather than producing a Work that can
+/// never converge.
+#[allow(clippy::too_many_arguments)]
+fn decide_adopt(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    req: &CommandRequest,
+    intent: &str,
+    sources: &[SourceSnapshot],
+    constraints: &[String],
+    verification_argv: &[Vec<String>],
+    adopt: &AdoptBinding,
+) -> Verdict {
+    let AdoptBinding {
+        change,
+        source_branch,
+        target_branch,
+        head,
+        base,
+    } = adopt;
+    // The immutable spec is as mandatory as the binding: an adopted
+    // Work reviews and fixes toward this goal, so admission without
+    // one would converge against nothing.
+    if intent.trim().is_empty() {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::InvalidRequest,
+                None,
+                vec!["intent must not be empty".into()],
+            )?,
+            vec![],
+        ));
+    }
+    // The binding is exact: change, head, and base must all live in the
+    // bound repository. A head that resolves outside it is a fork PR —
+    // unsupported shape, rejected at admission for manual intervention
+    // rather than converged against objects this installation cannot
+    // write.
+    for (kind, repository) in [
+        ("change", &change.repository),
+        ("head", &head.repository),
+        ("base", &base.repository),
+    ] {
+        if repository != &config.host.repository {
+            return Ok((
+                rejected(
+                    tx,
+                    RejectionCode::Ineligible,
+                    None,
+                    vec![format!(
+                        "{kind} repository {repository} is not the bound repository {}",
+                        config.host.repository
+                    )],
+                )?,
+                vec![],
+            ));
+        }
+    }
+    if !valid_adopt_branch(source_branch) {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::InvalidRequest,
+                None,
+                vec![format!(
+                    "source_branch {source_branch:?} is not an exact branch name"
+                )],
+            )?,
+            vec![],
+        ));
+    }
+    if !valid_adopt_branch(target_branch) {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::InvalidRequest,
+                None,
+                vec![format!(
+                    "target_branch {target_branch:?} is not an exact branch name"
+                )],
+            )?,
+            vec![],
+        ));
+    }
+    if source_branch == target_branch {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::InvalidRequest,
+                None,
+                vec!["source_branch and target_branch must differ".into()],
+            )?,
+            vec![],
+        ));
+    }
+    // One owner per change: a live Work already bound to this change
+    // request owns its convergence. `current_work_id` returns the
+    // existing owner so the caller can inspect or release it.
+    let live: Vec<WorkId> = tx
+        .nonterminal_executions()?
+        .iter()
+        .map(|e| e.work_id.clone())
+        .collect();
+    for other in tx.works()? {
+        let Some(binding) = &other.change_binding else {
+            continue;
+        };
+        if binding.change == *change && live.contains(&other.id) {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(other.id.clone()),
+                    vec![format!(
+                        "change request {} already bound to {}",
+                        change.change_request, other.id.0
+                    )],
+                ),
+                vec![],
+            ));
+        }
+    }
+    // Recorded observation may disagree with the bound head: a
+    // `ChangeHead` fact already on file for this change names the head
+    // the coordinator last saw. Admission binds the operator's exact
+    // head only when no newer observation contradicts it — a moved
+    // head is `stale_head`, not a silently adopted lie. Absence of any
+    // observation is not disagreement: the first refresh records it.
+    let mut recorded_head: Option<CommitRevision> = None;
+    for obs in tx.all_observations()? {
+        if let ObservationFact::ChangeHead {
+            change: observed,
+            head: observed_head,
+        } = &obs.fact
+            && observed == change
+        {
+            recorded_head = Some(observed_head.clone());
+        }
+    }
+    if let Some(recorded) = recorded_head
+        && &recorded != head
+    {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::StaleHead,
+                None,
+                vec![format!(
+                    "recorded head {recorded} disagrees with bound head {head}"
+                )],
+            )?,
+            vec![],
+        ));
+    }
+
+    // Sources carry the same canonicalization submit applies.
+    let canonical_sources: Vec<SourceSnapshot> = sources
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            let canonical = canonical_host_instance(s.issue.repository.host.as_str());
+            if !canonical.is_empty() {
+                s.issue.repository.host = HostInstanceId::trusted(canonical);
+            }
+            s
+        })
+        .collect();
+    let sources = &canonical_sources[..];
+    // The adopted capability set is submit's minus `change_request`:
+    // create — the Work never opens a request, it only pushes and
+    // reads the one that exists. An undeclared capability can never
+    // silently authorize an effect later.
+    let mut required = required_capabilities(sources);
+    required.remove(&HostCapability::ChangeRequestCreate);
+    let missing: Vec<HostCapability> = required
+        .iter()
+        .filter(|c| !config.declared_capabilities.contains(*c))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::UnsupportedCapability,
+                None,
+                missing.iter().map(|c| c.name().to_string()).collect(),
+            )?,
+            vec![],
+        ));
+    }
+    for s in sources {
+        if let Some(owner) = tx.issue_claim(&s.issue)? {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(owner.clone()),
+                    vec![format!("issue {} already claimed by {}", s.issue, owner.0)],
+                ),
+                vec![],
+            ));
+        }
+    }
+    let seen: BTreeSet<&IssueRef> = sources.iter().map(|s| &s.issue).collect();
+    if seen.len() != sources.len() {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::InvalidRequest,
+                None,
+                vec!["duplicate source issue".into()],
+            )?,
+            vec![],
+        ));
+    }
+
+    // The pending-queue limit is enforced inside the same transaction
+    // that inserts the Work, exactly as `submit` enforces it.
+    let pending_limit = tx
+        .intake_settings()?
+        .map(|s| s.pending_queue_limit)
+        .unwrap_or(DEFAULT_PENDING_QUEUE_LIMIT);
+    let pending = tx.pending_queue_count()?;
+    if pending >= u64::from(pending_limit) {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::CapacityExhausted,
+                None,
+                vec![format!(
+                    "pending queue limit {pending_limit} reached: \
+                     {pending} queued Works hold every position"
+                )],
+            ),
+            vec![],
+        ));
+    }
+
+    let host_binding = HostBinding::new(
+        config.host.adapter.clone(),
+        config.host.repository.clone(),
+        config.host.contract_version,
+        required,
+        config.host.actors.clone(),
+    )
+    .map_err(|e| StoreError::Internal { detail: e })?;
+
+    let change_binding = ChangeBinding {
+        change: change.clone(),
+        source_branch: source_branch.to_string(),
+        target_branch: target_branch.to_string(),
+        head: head.clone(),
+        base: base.clone(),
+        adopted_by: req.actor.clone(),
+        // `admit_work` rebinds this to the seq it allocates for the
+        // Work row — the binding names the acceptance position.
+        adopted_seq: EventSequence::default(),
+    };
+
+    // The adopted Work's first Invocation is Review — the change's
+    // head already exists and only needs converging, never producing.
+    admit_work(
+        tx,
+        config,
+        req,
+        intent,
+        sources,
+        constraints,
+        verification_argv,
+        host_binding,
+        Some(Box::new(change_binding)),
+        Some(InvocationRole::Review),
+    )
+}
+
+/// The shared admission tail for `submit` and `adopt`: the durable spec
+/// snapshot, the Work row, the first queued Execution, issue claims,
+/// and the accepted decision — everything after the per-command
+/// admission validation. `first_role` arms `next_role`; `None` leaves
+/// the default `Coding`.
+#[allow(clippy::too_many_arguments)]
+fn admit_work(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    req: &CommandRequest,
+    intent: &str,
+    sources: &[SourceSnapshot],
+    constraints: &[String],
+    verification_argv: &[Vec<String>],
+    binding: HostBinding,
+    change_binding: Option<Box<ChangeBinding>>,
+    first_role: Option<InvocationRole>,
+) -> Verdict {
     let seq = tx.alloc_seq()?;
+    let mut change_binding = change_binding;
+    if let Some(binding) = &mut change_binding {
+        binding.adopted_seq = seq;
+    }
     let spec_payload = SpecPayload {
         intent: intent.to_string(),
         sources: sources.to_vec(),
@@ -856,10 +1229,11 @@ fn decide_submit(
         },
         policy: config.policy.clone(),
         created_seq: seq,
+        change_binding,
     };
     let mut spec = spec;
     spec.work_id = work.id.clone();
-    let execution = new_execution(
+    let mut execution = new_execution(
         tx,
         config,
         &work,
@@ -877,6 +1251,7 @@ fn decide_submit(
             previous_execution_outcome: None,
         },
     )?;
+    execution.next_role = first_role;
     let issue_refs = spec
         .payload
         .sources
@@ -2070,10 +2445,22 @@ pub fn admit_queued(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    let role = execution
-        .next_role
-        .clone()
-        .unwrap_or(InvocationRole::Coding);
+    let role = match &execution.next_role {
+        Some(role) => role.clone(),
+        // An adopted Work's unarmed default is Review, never Coding:
+        // the change's head is produced outside this Work and only
+        // converges (#382).
+        None => {
+            let adopted = tx
+                .work(&execution.work_id)?
+                .is_some_and(|w| w.change_binding.is_some());
+            if adopted {
+                InvocationRole::Review
+            } else {
+                InvocationRole::Coding
+            }
+        }
+    };
     admit_queued_role(tx, config, execution_id, role, now_unix_seconds)
 }
 
@@ -4643,6 +5030,123 @@ fn redrive_capability_waiters(
 /// operator decision rather than minting checks forever (#515).
 const INVARIANT_RECHECK_LIMIT: usize = 2;
 
+/// The invariant lane's advance-or-hold decision over `trailing`, the
+/// invocations recorded after the producing one — or, for an adopted
+/// Work with no producing writer yet, every recorded invocation, so the
+/// adopted head itself is the check's subject (#382). Returns `true`
+/// when the lane's evidence is satisfied and the caller may proceed to
+/// stage effects; `false` after the gate itself advanced the Execution —
+/// minted a check request (`waiting → ready`) or paused for an operator
+/// decision — and the caller must stop for this pass.
+fn invariant_lane_gate(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    trailing: &[Invocation],
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let checked = satisfied_invariant_check(tx, &execution.id, trailing)?;
+    // A satisfied-but-inconclusive check is not terminal evidence
+    // either: when a conclusive verification result exists that
+    // the newest check's request never bound, the lane owes that
+    // evidence a re-judged assessment — re-mint the check rather
+    // than park the lane on the stale verdict (#469). An
+    // assessment that declares itself incomplete is the same
+    // shape (#515): the check honestly ran and answered "could
+    // not evaluate", which the completion gate can never accept
+    // — re-mint so a fresh pass can judge the evidence. The mint
+    // is the same `waiting → ready` re-request `!checked` already
+    // uses, budget-bounded through `accepts_invocation` like every
+    // other Invocation.
+    let unjudged = unjudged_conclusive_evidence(tx, &work.id, trailing)?;
+    // A recorded violation is conclusive evidence, never the
+    // `incomplete` shape: the binder records a `Negative` report
+    // as `complete:false` too, so the verdict item — not the flag
+    // — is what separates a settled violation from "could not
+    // evaluate". The lane hands the settled negative to an
+    // operator decision — the same hold an exhausted bound takes
+    // — instead of spending the recheck bound re-judging a
+    // verdict no recheck on the same revision can overturn.
+    // Fresher unbound conclusive evidence still outranks it: the
+    // lane owes that evidence a re-judged assessment first.
+    // Routing the violation into a bounded Fix is a separate
+    // follow-up.
+    if !unjudged && assessment_records_violation(tx, &work.id)? {
+        pause_for_repair(
+            tx,
+            execution,
+            "invariant_violation",
+            "invariant assessment recorded a violation",
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        // Every writer is already resolved (the gate at the top
+        // of maybe_publish), so the recorded pause settles
+        // immediately — the same writer-stop proof the
+        // bound-exhaustion pause applies.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(false);
+    }
+    let incomplete = assessment_incomplete(tx, &work.id)?;
+    if checked && !unjudged && !incomplete {
+        return Ok(true);
+    }
+    // The lane-bound stops an open-ended wedge: trailing
+    // checks beyond the first are rechecks, and past the
+    // limit the evidence path pauses for an operator decision
+    // — the same hold an unsupported intent takes — instead
+    // of minting checks forever.
+    let rechecks_used = trailing
+        .iter()
+        .filter(|i| i.role == InvocationRole::InvariantCheck)
+        .count()
+        .saturating_sub(1);
+    if rechecks_used >= INVARIANT_RECHECK_LIMIT {
+        let (classification, detail) = if incomplete {
+            (
+                "invariant_assessment_incomplete",
+                format!("invariant assessment still incomplete after {rechecks_used} rechecks"),
+            )
+        } else {
+            (
+                "invariant_check_unsatisfied",
+                format!("invariant check did not settle after {rechecks_used} rechecks"),
+            )
+        };
+        pause_for_repair(
+            tx,
+            execution,
+            classification,
+            &detail,
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        // Every writer is already resolved (the gate at the
+        // top of maybe_publish), so the recorded pause settles
+        // immediately — the same writer-stop proof the receipt
+        // path applies before it leaves `stopping`.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(false);
+    }
+    admit_queued_role(
+        tx,
+        config,
+        &execution.id,
+        InvocationRole::InvariantCheck,
+        now_unix_seconds,
+    )?;
+    Ok(false)
+}
+
 /// Once the producing Invocation's evidence is complete — and, when
 /// the invariant lane is enabled, a completed invariant-check
 /// Invocation recorded after it — record the next stage effect intent:
@@ -4662,6 +5166,33 @@ fn maybe_publish(
     if invocations.iter().any(|i| i.state.is_unresolved_writer()) {
         return Ok(());
     }
+    let work = tx
+        .work(&execution.work_id)?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "execution without work".into(),
+        })?;
+    let spec = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "work without spec".into(),
+        })?;
+    let outstanding = crate::projection::outstanding_actions(tx, &execution.work_id)?;
+    if !outstanding.is_empty() {
+        return Ok(());
+    }
+    // A pending transport-retry intent owns the next failed-effect
+    // re-issue: an unrelated drive of this chain can never outrun the
+    // persisted backoff. The scheduled intent exists only while some
+    // stage's latest effect is a definite failure, so the chain is
+    // already blocked at that stage.
+    let retry_pending = tx.recovery_intents()?.iter().any(|i| {
+        i.execution_id.as_ref() == Some(&execution.id)
+            && i.state == RecoveryIntentState::Pending
+            && i.kind == "retry"
+    });
+    if retry_pending {
+        return Ok(());
+    }
     // The published artifact belongs to the latest producing
     // Invocation (coding/fix). A check or review Invocation never
     // re-publishes its own output as the produced revision.
@@ -4669,6 +5200,16 @@ fn maybe_publish(
         .iter()
         .rposition(|i| matches!(i.role, InvocationRole::Coding | InvocationRole::Fix))
     else {
+        // An adopted Work converges on the externally produced head:
+        // with no producing Invocation yet there is nothing to
+        // publish, but the invariant lane still owes its check —
+        // minted against the adopted artifact through the same
+        // `waiting → ready` request path (#382). The gate's verdict is
+        // irrelevant here — there is no publication chain to fall
+        // through to.
+        if work.change_binding.is_some() && spec.payload.lanes.invariant_check {
+            invariant_lane_gate(tx, config, &work, execution, &invocations, now_unix_seconds)?;
+        }
         return Ok(());
     };
     let latest = &invocations[producing];
@@ -4687,33 +5228,6 @@ fn maybe_publish(
     let Some(produced_object) = produced_revision(tx, latest, &artifact_digests)? else {
         return Ok(());
     };
-    let outstanding = crate::projection::outstanding_actions(tx, &execution.work_id)?;
-    if !outstanding.is_empty() {
-        return Ok(());
-    }
-    // A pending transport-retry intent owns the next failed-effect
-    // re-issue: an unrelated drive of this chain can never outrun the
-    // persisted backoff. The scheduled intent exists only while some
-    // stage's latest effect is a definite failure, so the chain is
-    // already blocked at that stage.
-    let retry_pending = tx.recovery_intents()?.iter().any(|i| {
-        i.execution_id.as_ref() == Some(&execution.id)
-            && i.state == RecoveryIntentState::Pending
-            && i.kind == "retry"
-    });
-    if retry_pending {
-        return Ok(());
-    }
-    let work = tx
-        .work(&execution.work_id)?
-        .ok_or_else(|| StoreError::Internal {
-            detail: "execution without work".into(),
-        })?;
-    let spec = tx
-        .spec(&work.id, Some(work.approved_spec))?
-        .ok_or_else(|| StoreError::Internal {
-            detail: "work without spec".into(),
-        })?;
     // Invariant lane: publication waits for the check's own durable
     // Invocation evidence — a `Done` invariant-check recorded after
     // the producing Invocation — never for an assessment fact alone.
@@ -4726,104 +5240,7 @@ fn maybe_publish(
     // other Invocation.
     if spec.payload.lanes.invariant_check {
         let trailing = &invocations[producing + 1..];
-        let checked = satisfied_invariant_check(tx, &execution.id, trailing)?;
-        // A satisfied-but-inconclusive check is not terminal evidence
-        // either: when a conclusive verification result exists that
-        // the newest check's request never bound, the lane owes that
-        // evidence a re-judged assessment — re-mint the check rather
-        // than park the lane on the stale verdict (#469). An
-        // assessment that declares itself incomplete is the same
-        // shape (#515): the check honestly ran and answered "could
-        // not evaluate", which the completion gate can never accept
-        // — re-mint so a fresh pass can judge the evidence. The mint
-        // is the same `waiting → ready` re-request `!checked` already
-        // uses, budget-bounded through `accepts_invocation` like every
-        // other Invocation.
-        let unjudged = unjudged_conclusive_evidence(tx, &work.id, trailing)?;
-        // A recorded violation is conclusive evidence, never the
-        // `incomplete` shape: the binder records a `Negative` report
-        // as `complete:false` too, so the verdict item — not the flag
-        // — is what separates a settled violation from "could not
-        // evaluate". The lane hands the settled negative to an
-        // operator decision — the same hold an exhausted bound takes
-        // — instead of spending the recheck bound re-judging a
-        // verdict no recheck on the same revision can overturn.
-        // Fresher unbound conclusive evidence still outranks it: the
-        // lane owes that evidence a re-judged assessment first.
-        // Routing the violation into a bounded Fix is a separate
-        // follow-up.
-        if !unjudged && assessment_records_violation(tx, &work.id)? {
-            pause_for_repair(
-                tx,
-                execution,
-                "invariant_violation",
-                "invariant assessment recorded a violation",
-                vec![RepairPrerequisite::OperatorDecision],
-                now_unix_seconds,
-            )?;
-            // Every writer is already resolved (the gate at the top
-            // of this function), so the recorded pause settles
-            // immediately — the same writer-stop proof the
-            // bound-exhaustion pause applies.
-            if let Some(current) = tx.execution(&execution.id)?
-                && current.state == ExecutionState::Stopping
-            {
-                settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-            }
-            return Ok(());
-        }
-        let incomplete = assessment_incomplete(tx, &work.id)?;
-        if !checked || unjudged || incomplete {
-            // The lane-bound stops an open-ended wedge: trailing
-            // checks beyond the first are rechecks, and past the
-            // limit the evidence path pauses for an operator decision
-            // — the same hold an unsupported intent takes — instead
-            // of minting checks forever.
-            let rechecks_used = trailing
-                .iter()
-                .filter(|i| i.role == InvocationRole::InvariantCheck)
-                .count()
-                .saturating_sub(1);
-            if rechecks_used >= INVARIANT_RECHECK_LIMIT {
-                let (classification, detail) = if incomplete {
-                    (
-                        "invariant_assessment_incomplete",
-                        format!(
-                            "invariant assessment still incomplete after {rechecks_used} rechecks"
-                        ),
-                    )
-                } else {
-                    (
-                        "invariant_check_unsatisfied",
-                        format!("invariant check did not settle after {rechecks_used} rechecks"),
-                    )
-                };
-                pause_for_repair(
-                    tx,
-                    execution,
-                    classification,
-                    &detail,
-                    vec![RepairPrerequisite::OperatorDecision],
-                    now_unix_seconds,
-                )?;
-                // Every writer is already resolved (the gate at the
-                // top of this function), so the recorded pause settles
-                // immediately — the same writer-stop proof the receipt
-                // path applies before it leaves `stopping`.
-                if let Some(current) = tx.execution(&execution.id)?
-                    && current.state == ExecutionState::Stopping
-                {
-                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-                }
-                return Ok(());
-            }
-            admit_queued_role(
-                tx,
-                config,
-                &execution.id,
-                InvocationRole::InvariantCheck,
-                now_unix_seconds,
-            )?;
+        if !invariant_lane_gate(tx, config, &work, execution, trailing, now_unix_seconds)? {
             return Ok(());
         }
     }
@@ -4832,8 +5249,14 @@ fn maybe_publish(
         intents.iter().filter(|i| i.work_id == work.id).collect();
     // Stage 1: push_ref. Produced revision = the produced commit the
     // acknowledged handoff names (or, with no handoff rows, the
-    // recorded artifact token non-git worlds publish).
-    let branch = format!("work/{}", work.id.0);
+    // recorded artifact token non-git worlds publish). An adopted
+    // Work republishes on the change's own source branch — never the
+    // synthetic `work/<id>` ref (#382).
+    let branch = work
+        .change_binding
+        .as_ref()
+        .map(|b| b.source_branch.clone())
+        .unwrap_or_else(|| format!("work/{}", work.id.0));
     // The stage is satisfied only by an applied push that published the
     // *current* produced revision — a fix Invocation's new produced
     // commit re-arms the stage so the branch republishes.
@@ -4956,6 +5379,11 @@ fn maybe_publish(
             },
             execution,
         );
+    }
+    // An adopted Work's change request already exists — publication is
+    // the pushed head on the source branch; no open stage is owed (#382).
+    if work.change_binding.is_some() {
+        return Ok(());
     }
     // Stage 2: open_change_request once the ref is published.
     let opened = work_intents.iter().any(|i| {
@@ -5447,10 +5875,21 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
         }
         return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
     }
-    if !invocations.iter().any(|i| {
-        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
-            && i.state == InvocationState::Done
-    }) {
+    let work = tx
+        .work(&execution.work_id)?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "execution without work".into(),
+        })?;
+    // An adopted Work's artifact was produced outside this Work — the
+    // convergence evidence below, not a producing Invocation, decides
+    // completion (#382).
+    let adopted = work.change_binding.is_some();
+    if !adopted
+        && !invocations.iter().any(|i| {
+            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                && i.state == InvocationState::Done
+        })
+    {
         return Ok(());
     }
     // Only the latest resolved writer's declared set gates: a
@@ -5475,11 +5914,6 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
             return Ok(());
         }
     }
-    let work = tx
-        .work(&execution.work_id)?
-        .ok_or_else(|| StoreError::Internal {
-            detail: "execution without work".into(),
-        })?;
     let spec = tx
         .spec(&work.id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -5500,7 +5934,15 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
             && matches!(i.action, HostAction::OpenChangeRequest { .. })
             && i.status == HostActionStatus::Applied
     });
-    if !(push_applied && open_applied) {
+    // An adopted Work never owes the open stage — the change request
+    // exists externally — and owes the push stage only once a producing
+    // Invocation has something to republish (#382).
+    let stages_satisfied = if adopted {
+        producing_done.is_none() || push_applied
+    } else {
+        push_applied && open_applied
+    };
+    if !stages_satisfied {
         return Ok(());
     }
     if intents.iter().any(|i| {
@@ -5608,6 +6050,10 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
             Some(producing) => {
                 satisfied_invariant_check(tx, &execution.id, &invocations[producing + 1..])?
             }
+            // An adopted Work with no producing writer verifies the
+            // adopted artifact itself: every recorded check is
+            // post-admission evidence (#382).
+            None if adopted => satisfied_invariant_check(tx, &execution.id, &invocations)?,
             None => false,
         };
         if !(ok && checked) {

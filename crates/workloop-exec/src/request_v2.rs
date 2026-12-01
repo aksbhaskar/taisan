@@ -22,14 +22,14 @@ use std::path::{Path, PathBuf};
 
 use workloop_core::command::FindingChoice;
 use workloop_core::domain::{
-    ArtifactHandoff, Execution, FindingOccurrence, HandoffState, InvocationRequest, InvocationRole,
-    ReviewRound, RoundJudgment, SpecSnapshot, VerificationOutcome, VerificationResult, Work,
-    WorkId, issue_content_digest,
+    ADOPTED_ARTIFACT_PREFIX, AdoptedArtifact, ArtifactHandoff, Execution, FindingOccurrence,
+    HandoffState, InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
+    VerificationOutcome, VerificationResult, Work, WorkId, issue_content_digest,
 };
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
 };
-use workloop_core::store::{BodyCatalog, ReadView, Store, StoreError};
+use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantSetBody, InvariantSetRef, IssueBodyRef,
@@ -253,21 +253,151 @@ pub(crate) fn latest_acknowledged_handoff(
     Ok(best)
 }
 
-fn artifact_ref(handoff: &ArtifactHandoff) -> Result<ArtifactRef, DispatchRefusal> {
+/// The produced artifact a follow-on role binds: an acknowledged
+/// handoff row, or — while an adopted Work has no handoff yet — the
+/// coordinator-recorded adopted-head row (#382). Both carry the
+/// fields the wire's `ArtifactRef` needs; the adopted row's produced
+/// commit lives in the Work's bound repository mirror, never in the
+/// handoff bare.
+enum Predecessor {
+    Handoff(ArtifactHandoff),
+    Adopted(AdoptedArtifact),
+}
+
+impl Predecessor {
+    fn artifact_id(&self) -> &str {
+        match self {
+            Self::Handoff(h) => &h.artifact_id,
+            Self::Adopted(a) => &a.artifact_id,
+        }
+    }
+
+    fn base(&self) -> &str {
+        match self {
+            Self::Handoff(h) => &h.base,
+            Self::Adopted(a) => &a.base,
+        }
+    }
+
+    fn produced(&self) -> Option<&str> {
+        match self {
+            Self::Handoff(h) => h.produced.as_deref(),
+            Self::Adopted(a) => Some(&a.produced),
+        }
+    }
+
+    fn manifest_digest(&self) -> Option<&str> {
+        match self {
+            Self::Handoff(h) => h.manifest_digest.as_deref(),
+            Self::Adopted(a) => Some(&a.manifest_digest),
+        }
+    }
+}
+
+fn artifact_ref(predecessor: &Predecessor) -> Result<ArtifactRef, DispatchRefusal> {
     Ok(ArtifactRef {
-        artifact_id: handoff.artifact_id.clone(),
-        manifest_digest: handoff.manifest_digest.clone().ok_or_else(|| {
+        artifact_id: predecessor.artifact_id().to_string(),
+        manifest_digest: predecessor
+            .manifest_digest()
+            .filter(|d| !d.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
+                detail: format!(
+                    "predecessor {} has no manifest digest",
+                    predecessor.artifact_id()
+                ),
+            })?,
+        produced: predecessor.produced().map(str::to_string).ok_or_else(|| {
             DispatchRefusal::ArtifactUnavailable {
-                detail: format!("handoff {} has no manifest digest", handoff.artifact_id),
+                detail: format!(
+                    "predecessor {} has no produced commit",
+                    predecessor.artifact_id()
+                ),
             }
         })?,
-        produced: handoff
-            .produced
-            .clone()
-            .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
-                detail: format!("handoff {} has no produced commit", handoff.artifact_id),
-            })?,
     })
+}
+
+/// The adopted-head provenance a follow-on role binds when the Work
+/// was admitted by `adopt` and no acknowledged handoff exists yet
+/// (#382): `produced` is the Work's current accepted head — the
+/// binding anchor until a `ChangeHead` observation lands — and `base`
+/// the recorded fork point. A row absent from the store is returned
+/// with an empty `manifest_digest` placeholder: the digest is derived
+/// from repository objects, which a store transaction never reads —
+/// the builder derives it and records the row after the gather
+/// commits, before the body the pin goes into is minted.
+fn adopted_predecessor(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<AdoptedArtifact>, StoreError> {
+    let Some(binding) = &work.change_binding else {
+        return Ok(None);
+    };
+    let Some(target) = workloop_core::work::current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    let artifact_id = format!(
+        "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
+        work.id.0.as_str(),
+        target.head.object
+    );
+    if let Some(row) = tx.adopted_artifact(&artifact_id)? {
+        return Ok(Some(row));
+    }
+    Ok(Some(AdoptedArtifact {
+        artifact_id,
+        work_id: work.id.clone(),
+        produced: target.head.object.clone(),
+        base: binding.base.object.clone(),
+        manifest_digest: String::new(),
+        recorded_seq: 0,
+    }))
+}
+
+/// Derive and record the adopted-artifact row the gather could not
+/// mint — the manifest digest is a repository read a store transaction
+/// never performs. Objects absent from the configured mirror are a
+/// fault, not a refusal: the request stays pending until a mirror
+/// sync (or `adopt`'s own fetch) lands them. Replays compare content
+/// and are identical-content idempotent, so a crashed mint commits
+/// harmlessly on the next pass.
+fn mint_adopted_artifact(
+    store: &impl Store,
+    dispatch: &V2Dispatch,
+    mut durable: Durable,
+) -> Result<Durable, BuildError> {
+    let Some(Predecessor::Adopted(pending)) = &durable.predecessor else {
+        return Ok(durable);
+    };
+    if !pending.manifest_digest.is_empty() {
+        return Ok(durable);
+    }
+    let source = dispatch
+        .source_for(&durable.work.binding.repository)
+        .filter(|s| s.path.is_dir())
+        .ok_or_else(|| {
+            refusal(DispatchRefusal::BaseUnavailable {
+                detail: "no repository source is configured for this work".into(),
+            })
+        })?;
+    let digest = crate::handoff::canonical_manifest_digest(
+        &source.path,
+        durable.work.binding.repository.repository.as_str(),
+        &pending.base,
+        &pending.produced,
+    )
+    .map_err(|e| BuildError::Fault(format!("adopted head manifest: {e}")))?;
+    let mut artifact = pending.clone();
+    artifact.manifest_digest = digest;
+    store.transact(|tx| {
+        artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+        tx.apply(&Effect::InsertAdoptedArtifact {
+            artifact: artifact.clone(),
+        })
+    })?;
+    durable.predecessor = Some(Predecessor::Adopted(artifact));
+    Ok(durable)
 }
 
 /// The merge-conflict origin a conflict-repair request carries: the
@@ -279,7 +409,7 @@ fn artifact_ref(handoff: &ArtifactHandoff) -> Result<ArtifactRef, DispatchRefusa
 fn conflict_origin(
     request: &InvocationRequest,
     work: &Work,
-    handoff: &ArtifactHandoff,
+    predecessor: &Predecessor,
 ) -> Result<Option<FixOrigin>, BuildError> {
     if request.payload.get("kind").and_then(|k| k.as_str()) != Some("conflict_repair") {
         return Ok(None);
@@ -322,9 +452,12 @@ fn conflict_origin(
             detail: "conflict repair pair does not carry exact commit ids".into(),
         }));
     }
-    let produced = handoff.produced.as_deref().ok_or_else(|| {
+    let produced = predecessor.produced().ok_or_else(|| {
         refusal(DispatchRefusal::ArtifactUnavailable {
-            detail: format!("handoff {} has no produced commit", handoff.artifact_id),
+            detail: format!(
+                "predecessor {} has no produced commit",
+                predecessor.artifact_id()
+            ),
         })
     })?;
     if head.object != produced {
@@ -362,16 +495,17 @@ fn conflict_origin(
 fn wire_target(
     work: &Work,
     target: &CoreDiffTarget,
-    handoff: &ArtifactHandoff,
+    predecessor: &Predecessor,
 ) -> Result<workloop_core::worker_v2::DiffTarget, DispatchRefusal> {
-    let base = &handoff.base;
-    let produced =
-        handoff
-            .produced
-            .as_deref()
-            .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
-                detail: format!("handoff {} has no produced commit", handoff.artifact_id),
-            })?;
+    let base = predecessor.base();
+    let produced = predecessor
+        .produced()
+        .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
+            detail: format!(
+                "predecessor {} has no produced commit",
+                predecessor.artifact_id()
+            ),
+        })?;
     // The workspace this request launches into is pinned at the
     // acknowledged handoff's produced commit; a current target whose
     // head has moved past it names code the mounted workspace does
@@ -541,7 +675,7 @@ struct Durable {
     work: Work,
     execution: Execution,
     spec: SpecSnapshot,
-    handoff: Option<ArtifactHandoff>,
+    predecessor: Option<Predecessor>,
     target: Option<CoreDiffTarget>,
     /// The work's latest sealed round across all targets — prior-review
     /// context for a CodeReview source.
@@ -588,12 +722,17 @@ fn gather(
         .spec(&work.id, Some(request.spec_revision))?
         .ok_or_else(|| refusal(invalid("request spec revision is not recorded")))?;
 
-    let needs_handoff = matches!(
+    let needs_predecessor = matches!(
         request.role,
         InvocationRole::Fix | InvocationRole::InvariantCheck | InvocationRole::Review
     );
-    let handoff = if needs_handoff {
-        latest_acknowledged_handoff(tx, &work.id)?
+    let predecessor = if needs_predecessor {
+        match latest_acknowledged_handoff(tx, &work.id)? {
+            Some(handoff) => Some(Predecessor::Handoff(handoff)),
+            // An adopted Work with no producing Invocation yet binds
+            // the coordinator-recorded adopted head instead (#382).
+            None => adopted_predecessor(tx, &work)?.map(Predecessor::Adopted),
+        }
     } else {
         None
     };
@@ -602,13 +741,13 @@ fn gather(
     {
         InvocationRole::Coding => (None, None, None, vec![], vec![]),
         InvocationRole::Fix => {
-            let Some(handoff) = &handoff else {
+            let Some(predecessor) = &predecessor else {
                 return Err(refusal(DispatchRefusal::ArtifactUnavailable {
-                    detail: "no acknowledged artifact handoff for this work".into(),
+                    detail: "no acknowledged handoff or adopted head binds this work".into(),
                 }));
             };
             let failed = tx
-                .verification_results(&handoff.artifact_id)?
+                .verification_results(predecessor.artifact_id())?
                 .into_iter()
                 .filter(|r| r.result == VerificationOutcome::Fail)
                 .collect();
@@ -644,15 +783,15 @@ fn gather(
             (target, latest_round, judged_round, failed, vec![])
         }
         InvocationRole::InvariantCheck => {
-            let Some(handoff) = &handoff else {
+            let Some(predecessor) = &predecessor else {
                 return Err(refusal(DispatchRefusal::ArtifactUnavailable {
-                    detail: "no acknowledged artifact handoff for this work".into(),
+                    detail: "no acknowledged handoff or adopted head binds this work".into(),
                 }));
             };
             // The check judges from machine evidence: every recorded
             // verification run on the assessed artifact — pass, fail,
             // and inconclusive — never just the failures.
-            let verification = tx.verification_results(&handoff.artifact_id)?;
+            let verification = tx.verification_results(predecessor.artifact_id())?;
             (None, None, None, vec![], verification)
         }
         InvocationRole::Review => {
@@ -667,7 +806,7 @@ fn gather(
         work,
         execution,
         spec,
-        handoff,
+        predecessor,
         target,
         latest_round,
         judged_round,
@@ -695,7 +834,11 @@ pub fn build_request_body(
         gathered = Some(gather(tx, request));
         Ok(())
     })?;
-    let durable = gathered.expect("transact ran the gather closure")?;
+    let durable = mint_adopted_artifact(
+        store,
+        dispatch,
+        gathered.expect("transact ran the gather closure")?,
+    )?;
 
     let catalog = store.body_catalog();
     let horizon = CategoryLimits::documented_default(CAS_CATEGORY)
@@ -792,13 +935,14 @@ pub fn build_request_body(
             })?
         }
         _ => durable
-            .handoff
+            .predecessor
             .as_ref()
-            .map(|h| h.base.clone())
+            .map(|p| p.base().to_string())
             .filter(|b| !b.is_empty())
             .ok_or_else(|| {
                 refusal(DispatchRefusal::BaseUnavailable {
-                    detail: "no acknowledged handoff records the workspace base".into(),
+                    detail: "no acknowledged handoff or adopted head records the workspace base"
+                        .into(),
                 })
             })?,
     };
@@ -812,11 +956,11 @@ pub fn build_request_body(
             verification_argv: durable.spec.payload.verification_argv.clone(),
         },
         InvocationRole::Fix => {
-            let handoff = durable
-                .handoff
+            let predecessor = durable
+                .predecessor
                 .as_ref()
-                .expect("fix requires a handoff — gathered above");
-            let predecessor = artifact_ref(handoff)?;
+                .expect("fix requires a predecessor — gathered above");
+            let predecessor_ref = artifact_ref(predecessor)?;
             // A conflict origin binds the exact re-checked pair and
             // needs neither a review judgment nor failed evidence. Any
             // other fix takes the review origin when the current
@@ -824,7 +968,7 @@ pub fn build_request_body(
             // Fix dispositions; otherwise it binds failed mechanical
             // evidence. A fix with none is refused — it has no durable
             // basis to repair against.
-            let origin = match conflict_origin(request, &durable.work, handoff)? {
+            let origin = match conflict_origin(request, &durable.work, predecessor)? {
                 Some(conflict) => conflict,
                 None => {
                     let origin = match &durable.judged_round {
@@ -876,7 +1020,7 @@ pub fn build_request_body(
                                     })
                                 })?;
                                 Some(FixOrigin::Review {
-                                    target: wire_target(&durable.work, target, handoff)?,
+                                    target: wire_target(&durable.work, target, predecessor)?,
                                     round: round.id.clone(),
                                     judgment: judgment.id.clone(),
                                     findings,
@@ -947,17 +1091,17 @@ pub fn build_request_body(
             TaskBody::Fix {
                 goal: goal.expect("fix always builds a goal"),
                 issues,
-                predecessor,
+                predecessor: predecessor_ref,
                 origin: Box::new(origin),
                 constraints: durable.spec.payload.constraints.clone(),
                 verification_argv: durable.spec.payload.verification_argv.clone(),
             }
         }
         InvocationRole::InvariantCheck => {
-            let handoff = durable
-                .handoff
+            let predecessor = durable
+                .predecessor
                 .as_ref()
-                .expect("invariant check requires a handoff — gathered above");
+                .expect("invariant check requires a predecessor — gathered above");
             let set = dispatch.invariant_set.as_ref().ok_or_else(|| {
                 refusal(DispatchRefusal::InvariantSetMissing {
                     detail: "no approved invariant set is configured".into(),
@@ -1037,7 +1181,7 @@ pub fn build_request_body(
                 });
             }
             TaskBody::InvariantCheck {
-                artifact: artifact_ref(handoff)?,
+                artifact: artifact_ref(predecessor)?,
                 invariant_set: InvariantSetRef {
                     id: set.id.clone(),
                     revision: set.revision,
@@ -1053,14 +1197,15 @@ pub fn build_request_body(
                 })
             })?;
             // The review base is the recorded fork point: the
-            // acknowledged handoff's base — the same durable start the
-            // producing workspace pinned.
-            let handoff = durable.handoff.as_ref().ok_or_else(|| {
+            // acknowledged handoff's (or adopted head's) base — the
+            // same durable start the producing workspace pinned.
+            let predecessor = durable.predecessor.as_ref().ok_or_else(|| {
                 refusal(DispatchRefusal::ReviewSourceUnavailable {
-                    detail: "no acknowledged handoff records the review base".into(),
+                    detail: "no acknowledged handoff or adopted head records the review base"
+                        .into(),
                 })
             })?;
-            let wire = wire_target(&durable.work, target, handoff)?;
+            let wire = wire_target(&durable.work, target, predecessor)?;
             // Prior-review context: the newest sealed round across all
             // targets, with its occurrence set and exact-set judgment —
             // read back fresh because the gather collected identities
