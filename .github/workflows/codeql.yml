@@ -19,6 +19,15 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Same allowlist policy as rust.yml (issue #556): the nightly run
+    # already full-scans, so a docs-only PR skips both matrix legs.
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.github/workflows/codeql.yml'
+      - '**/build.rs'
   schedule:
     # Nightly, off the hour: GitHub queues a large number of jobs
     # scheduled on round times, which delays them.
