@@ -24,6 +24,13 @@ on:
     # scheduled on round times, which delays them.
     - cron: '41 5 * * *'
 
+# Superseded heads cancel the prior run (issue #554). The nightly run
+# sits in its own group: a push to main must not cancel it, and the
+# nightly itself never cancels anything.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Jobs grant their own GITHUB_TOKEN permissions; the default is none.
 permissions: {}
 

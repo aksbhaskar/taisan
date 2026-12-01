@@ -33,6 +33,11 @@ on:
   push:
     branches: [main]
 
+# Same supersede policy as the Rust workflow (issue #554).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Jobs grant their own GITHUB_TOKEN permissions; the default is none.
 permissions: {}
 
