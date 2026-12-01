@@ -512,24 +512,34 @@ fn retained_tail(tail: &str, serialized_budget: u64) -> String {
     }
     // Binary search the longest suffix (fewest leading bytes
     // dropped) whose rendered cost fits: the cost is non-increasing
-    // in `start`.
+    // in `start`. Only char-boundary positions are evaluated — a mid
+    // inside a multi-byte char says nothing about feasibility, so it
+    // rounds to a boundary instead of counting as infeasible (a
+    // non-monotone probe would skip the smallest feasible start).
     let mut lo = 0usize; // infeasible: cost(tail[lo..]) > budget
     let mut hi = tail.len(); // feasible: the empty suffix always fits
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
-        if tail.is_char_boundary(mid) && cost(&tail[mid..]) <= serialized_budget {
-            hi = mid;
+        let mut probe = mid;
+        while !tail.is_char_boundary(probe) {
+            probe -= 1;
+        }
+        if probe <= lo {
+            probe = mid;
+            while !tail.is_char_boundary(probe) {
+                probe += 1;
+            }
+            if probe >= hi {
+                break;
+            }
+        }
+        if cost(&tail[probe..]) <= serialized_budget {
+            hi = probe;
         } else {
-            lo = mid;
+            lo = probe;
         }
     }
-    // Advance to a char boundary — dropping more bytes can only
-    // shrink the rendered cost.
-    let mut start = hi;
-    while !tail.is_char_boundary(start) {
-        start += 1;
-    }
-    tail[start..].to_string()
+    tail[hi..].to_string()
 }
 
 /// The in-sandbox relay entry point — `taisan-verifier
@@ -794,5 +804,25 @@ mod tests {
                 .contains("result bound")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_multi_byte_tail_keeps_the_largest_fitting_window() {
+        // The retained window is the largest suffix whose canonical
+        // cost fits the share — a probe landing inside a multi-byte
+        // char must not shrink it past a feasible boundary start.
+        assert_eq!(retained_tail("ééé", 4), "éé");
+        assert_eq!(retained_tail("ééé", 2), "é");
+        assert_eq!(retained_tail("ééé", 1), "");
+        assert_eq!(retained_tail("ééé", 6), "ééé");
+        // A probe rounding *up* to a boundary inside a multi-byte char
+        // still lands the smallest feasible start.
+        assert_eq!(retained_tail("aéa", 2), "a");
+        assert_eq!(retained_tail("ああ", 3), "あ");
+        // Escaped members cost their wire rendering: `\n` renders as
+        // `\u000a` (6 bytes) under the canonical form.
+        assert_eq!(retained_tail("ab\n", 6), "\n");
+        assert_eq!(retained_tail("ab\n", 7), "b\n");
+        assert_eq!(retained_tail("ab\n", 8), "ab\n");
     }
 }
