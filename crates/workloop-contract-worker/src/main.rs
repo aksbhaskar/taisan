@@ -380,17 +380,39 @@ fn git_commit_produced(ws: &Path, remote: bool) {
         status.success()
     };
     // Locally the manifest is written after the commit on purpose, so
-    // the slot must never enter the produced revision — sweep a
-    // leftover `artifact.json` (file or symlink; a directory is user
-    // content) from an earlier run before the staging pass can carry
-    // it. Remote custody keeps the slot for the force-add gate below.
+    // the produced revision must never carry — or touch — the slot.
+    // A tracked `artifact.json` is repository content the shim never
+    // rewrites (WC-ART-03): "tracked" means present in HEAD — the
+    // committed tree is the repository content — so it is restored to
+    // its committed bytes and a staged deletion or a stale overwrite
+    // never reaches the commit. An untracked leftover (file or
+    // symlink; a directory is user content) is swept outright.
+    // Remote custody keeps the slot for the force-add gate below.
     if !remote {
-        let slot = ws.join("artifact.json");
-        let lingering = std::fs::symlink_metadata(&slot)
-            .map(|m| !m.is_dir())
-            .unwrap_or(false);
-        if lingering && std::fs::remove_file(&slot).is_err() {
-            eprintln!("failed to sweep a stale manifest slot before commit");
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["cat-file", "-e", "HEAD:artifact.json"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if tracked {
+            if !run(&[
+                "restore",
+                "--source=HEAD",
+                "--worktree",
+                "--",
+                "artifact.json",
+            ]) {
+                eprintln!("failed to restore the tracked manifest slot before commit");
+            }
+        } else {
+            let slot = ws.join("artifact.json");
+            let lingering = std::fs::symlink_metadata(&slot)
+                .map(|m| !m.is_dir())
+                .unwrap_or(false);
+            if lingering && std::fs::remove_file(&slot).is_err() {
+                eprintln!("failed to sweep a stale manifest slot before commit");
+            }
         }
     }
     if !run(&["add", "-A"]) {
