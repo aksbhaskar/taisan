@@ -39,7 +39,15 @@
 # out of that directory. cargo-dist 0.34.0 cannot
 # express permissions for its built-in jobs, so
 # `[workspace.metadata.dist].allow-dirty = ["ci"]` keeps
-# `dist generate` from clobbering this patch.
+# `dist generate` from clobbering this patch. The pull_request trigger
+# carries no paths filter — the `main` ruleset requires the `plan`
+# check, and a trigger-level filter leaves it `Expected` forever on
+# non-dist PRs (issue #560, superseding #556's trigger-level filter).
+# The `plan` job instead short-circuits through its `gate` step: on a
+# pull_request it diffs the PR's merge commit against the reported base
+# SHA and skips dist install/plan/upload when no dist-surface path
+# changed, emitting an empty manifest that skips every downstream job;
+# a fetch or diff failure fails toward running the full plan.
 # See docs/distribution.md "Release flow".
 #
 # Copyright 2022-2024, axodotdev
@@ -84,14 +92,11 @@ permissions:
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
 on:
+  # Hand-patched (see header note): no paths filter here — the `main`
+  # ruleset requires the `plan` check, so the workflow must run on every
+  # PR for the check to report. The plan job short-circuits itself via a
+  # git-diff gate when no dist-surface path changed instead (issue #560).
   pull_request:
-    # The plan job only inspects the dist configuration surface, so a PR
-    # that cannot change it skips the run (issue #556).
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'dist-*'
-      - '.github/workflows/release.yml'
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
@@ -112,7 +117,7 @@ jobs:
     # the release itself is created by `gh release create` in `host`.
     runs-on: "ubuntu-22.04"
     outputs:
-      val: ${{ steps.plan.outputs.manifest }}
+      val: ${{ steps.plan.outputs.manifest || steps.noop.outputs.manifest }}
       tag: ${{ !github.event.pull_request && github.ref_name || '' }}
       tag-flag: ${{ !github.event.pull_request && format('--tag={0}', github.ref_name) || '' }}
       publishing: ${{ !github.event.pull_request }}
@@ -123,13 +128,52 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      # Hand-patched (see header note): the required `plan` check must
+      # report on every PR, so the trigger cannot filter by path
+      # (issue #560). Gate inside the job instead: a PR that changes no
+      # dist-surface path skips dist entirely and reports success in
+      # seconds. The surface is the same set #556 filtered on —
+      # root-level Cargo.toml, Cargo.lock, dist-* (the `*` does not
+      # cross `/`, matching the removed filter's minimatch semantics),
+      # and this workflow file. On pull_request, HEAD is the merge
+      # commit whose first parent is the base, so `git diff BASE_SHA
+      # HEAD` names exactly the PR's changes — the gate asserts that
+      # shape before trusting the diff. A fetch, first-parent mismatch,
+      # or diff failure fails toward changed=true — running the full
+      # plan is the safe direction.
+      - name: Check for dist-surface changes
+        id: gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUBLISHING: ${{ !github.event.pull_request }}
+        run: |
+          if [ "$PUBLISHING" = "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # cat-file reads the parent headers off the commit object —
+          # `git rev-parse HEAD^1` cannot resolve past the depth-1
+          # shallow boundary checkout leaves behind.
+          if ! git fetch --depth 1 origin "$BASE_SHA" || \
+             [ "$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -1)" != "$BASE_SHA" ] || \
+             ! changed_files=$(git diff --name-only "$BASE_SHA" HEAD); then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if printf '%s\n' "$changed_files" | grep -Eq '^(Cargo\.toml|Cargo\.lock|dist-[^/]*|\.github/workflows/release\.yml)$'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install dist
+        if: steps.gate.outputs.changed == 'true'
         # Hand-patched (see header note): install via the committed
         # script, which verifies the installer's sha256 against a pinned
         # digest before executing it — dist's emitted `curl | sh` does no
         # verification.
         run: bash .github/scripts/install-dist.sh
       - name: Cache dist
+        if: steps.gate.outputs.changed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-dist-cache
@@ -140,6 +184,7 @@ jobs:
       # (PRs run on the *source* but secrets are usually on the *target* -- that's *good*
       # but also really annoying to build CI around when it needs secrets to work right.)
       - id: plan
+        if: steps.gate.outputs.changed == 'true'
         env:
           # The tag name must reach the shell via env (see header note).
           RELEASE_TAG: ${{ !github.event.pull_request && github.ref_name || '' }}
@@ -159,7 +204,17 @@ jobs:
           echo "dist ran successfully"
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+      # Hand-patched (see header note): when the gate finds no
+      # dist-surface change the job still has to emit a `val` output the
+      # downstream jobs' `if:` expressions can evaluate — `{}` leaves
+      # every artifacts_matrix / announcement lookup null, so all of
+      # them skip (issue #560).
+      - id: noop
+        name: No dist-surface changes
+        if: steps.gate.outputs.changed == 'false'
+        run: echo "manifest={}" >> "$GITHUB_OUTPUT"
       - name: "Upload dist-manifest.json"
+        if: steps.gate.outputs.changed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-plan-dist-manifest

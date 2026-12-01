@@ -1,17 +1,14 @@
 name: Rust
 
 on:
+  # No paths filter: the `main` ruleset requires the `checks` job, so
+  # the workflow must run on every PR for the check to report — a
+  # trigger-level filter leaves it `Expected` forever (issue #560,
+  # same defect as release.yml's plan check). The allowlist #556 chose
+  # (not paths-ignore, because doc tests read docs/** markdown) now
+  # lives in the checks job's `gate` step, which short-circuits the
+  # job when no allowlisted path changed.
   pull_request:
-    # Allowlist, not paths-ignore: doc tests read docs/** markdown, so an
-    # ignore-list would silently change what those tests cover (issue #556).
-    # A docs-only PR skips this workflow entirely.
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain*'
-      - '.github/workflows/rust.yml'
-      - '**/build.rs'
   push:
     branches: [main]
 
@@ -37,7 +34,51 @@ jobs:
           # resolve them via `git cat-file`, which a depth-1 checkout cannot.
           fetch-depth: 0
 
+      # Same gate as release.yml's plan job (issue #560): the required
+      # `checks` job must report on every PR, so the former paths
+      # allowlist is evaluated here instead — a PR touching none of the
+      # allowlisted paths (crates/**, root Cargo.toml, Cargo.lock,
+      # rust-toolchain*, this workflow file, **/build.rs — same
+      # minimatch semantics where `*` does not cross `/`) skips the
+      # toolchain/build/test steps and reports success in seconds. On
+      # pull_request, HEAD is the merge commit whose first parent is the
+      # base; a fetch, first-parent mismatch, or diff failure fails
+      # toward changed=true — running the full suite is the safe
+      # direction.
+      - name: Check for code-surface changes
+        id: gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if [ "$IS_PR" != "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # No fetch here: checkout is fetch-depth: 0, and a
+          # `git fetch --depth 1` would mark BASE_SHA as a shallow
+          # boundary — `merge-base --is-ancestor` in the doc tests
+          # resolves non-head slice revisions through full history
+          # and would fail on the truncated traversal. The commit is
+          # already present; cat-file -e asserts it and cat-file -p
+          # reads the parent headers off the commit object for the
+          # merge-shape check (`git rev-parse HEAD^1` cannot resolve
+          # past a shallow boundary if fetch-depth ever drops below
+          # the base).
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || \
+             [ "$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -1)" != "$BASE_SHA" ] || \
+             ! changed_files=$(git diff --name-only "$BASE_SHA" HEAD); then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if printf '%s\n' "$changed_files" | grep -Eq '(^crates/|^Cargo\.toml$|^Cargo\.lock$|^rust-toolchain[^/]*$|^\.github/workflows/rust\.yml$|(^|/)build\.rs$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Rust toolchain
+        if: steps.gate.outputs.changed == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           # The input defaults to `stable`; pass it explicitly so the
@@ -49,6 +90,7 @@ jobs:
       # restored cargo cache plus a full workspace build/test/clippy
       # otherwise exhausts the SSD (os error 28 / ld bus error).
       - name: Free runner disk space
+        if: steps.gate.outputs.changed == 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           df -h /
@@ -57,12 +99,15 @@ jobs:
       # actions/cache restore-key prefix could restore a stale target/
       # against a moved lockfile (issue #556).
       - name: Cache cargo registry and target
+        if: steps.gate.outputs.changed == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
+        if: steps.gate.outputs.changed == 'true'
         run: cargo fmt --all -- --check
 
       - name: Build
+        if: steps.gate.outputs.changed == 'true'
         run: cargo build --locked --workspace
 
       # The reference isolation profile declares bwrap: installs it so
@@ -71,6 +116,7 @@ jobs:
       # unprivileged user namespaces via AppArmor by default; the
       # sysctl lifts that restriction for the runner only.
       - name: Install the sandbox primitive
+        if: steps.gate.outputs.changed == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
@@ -80,7 +126,9 @@ jobs:
       # Contract tests spawn target/debug/workloop-fixture-worker, so build
       # must run before test in the same job.
       - name: Test
+        if: steps.gate.outputs.changed == 'true'
         run: cargo test --locked --workspace
 
       - name: Clippy
+        if: steps.gate.outputs.changed == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
