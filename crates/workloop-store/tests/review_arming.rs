@@ -876,6 +876,78 @@ fn a_mid_scan_deadline_stops_the_arm_sweep() {
     );
 }
 
+// --- A failing arm cannot abort the timed sweep --------------------------
+
+#[test]
+fn a_failing_arm_does_not_abort_the_service_pass() {
+    let store = store();
+    // A binding whose Work points at a spec revision that was never
+    // written: dispatch on its terminal bound Execution errors
+    // (`review successor Work has no spec`) mid-evaluation.
+    let (broken_work, broken_execution) = submit(&store, "broken");
+    set_execution_state(
+        &store,
+        &broken_execution,
+        ExecutionState::Queued,
+        ExecutionState::Failed,
+    );
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&broken_work)?.expect("work exists");
+            work.spec += 1;
+            tx.apply(&Effect::UpdateWork { work, expected: 1 })
+        })
+        .unwrap();
+    bind_change(&store, &broken_work);
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-broken"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+
+    // A second, healthy arm on another change.
+    let (good_work, good_execution) = submit(&store, "good");
+    set_execution_state(
+        &store,
+        &good_execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    bind_change_for(&store, &good_work, "cr-2");
+    let mut second = request(Some("work/w-good"), "bbb");
+    second.change.change_request = ChangeRequestId::trusted("cr-2");
+    arm_review(&store, &config(), &second, NOW).unwrap();
+
+    // The corrupt arm's failure rolls back only its own attempt: the
+    // pass completes, the failure is recorded as a deferred decision,
+    // and the healthy arm still arms.
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    let broken = arm_for(&store, "cr-1").unwrap();
+    assert!(
+        broken.state.is_open(),
+        "a failed evaluation leaves the arm open: {:?}",
+        broken.state
+    );
+    assert!(
+        decisions(&store, &broken.arm_id)
+            .iter()
+            .any(|d| d.decision == "deferred" && d.reason.as_deref() == Some("eval_error")),
+        "the failed evaluation must record an eval_error decision"
+    );
+    assert_eq!(
+        arm_latest(&store, "cr-2").unwrap().state,
+        ArmState::Armed,
+        "the failing arm must not take the healthy arm's pass with it"
+    );
+    assert_eq!(report.armed, 1);
+    // Eval failures are surfaced on their own counter, never folded
+    // into the honest-deferral count — the phase report names them.
+    assert_eq!(report.deferred, 0);
+    assert_eq!(report.failed_ids, vec![broken.arm_id.clone()]);
+}
+
 // --- D4: an unbound drop still reaches the operator ------------------------
 
 #[test]
@@ -1248,6 +1320,50 @@ fn a_delivery_identity_with_unvalidated_bytes_is_rejected() {
         "control bytes in the delivery identity must be rejected: {outcome:?}"
     );
     assert!(open_arm(&store).is_none());
+}
+
+#[test]
+fn a_request_with_unvalidated_branch_or_author_bytes_is_rejected() {
+    // The same bare-string guard the delivery identity gets applies to
+    // every string the request persists — the arm row's author, and the
+    // branch evidence adopt_change writes into change_bindings.
+    for (author, source_branch, target_branch) in [
+        (
+            Some("human-author".to_string()),
+            Some("contrib/evil\nbranch".to_string()),
+            Some("main".to_string()),
+        ),
+        (
+            Some("human-author".to_string()),
+            Some("contrib/ok".to_string()),
+            Some("main\u{0}".to_string()),
+        ),
+        (
+            Some("bad\u{7}author".to_string()),
+            Some("contrib/ok".to_string()),
+            Some("main".to_string()),
+        ),
+    ] {
+        let store = store();
+        let mut req = request(None, "aaa");
+        req.author = author;
+        req.source_branch = source_branch;
+        req.target_branch = target_branch;
+        let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+        let ArmOutcome::Rejected { reason } = outcome else {
+            panic!("unvalidated bytes in bare-string evidence must be rejected: {outcome:?}")
+        };
+        // The refusal names the field kind only — it never echoes the
+        // offending bytes (a control byte must not ride the reason back).
+        assert!(
+            !reason.chars().any(char::is_control),
+            "the refusal reason must not echo offending bytes: {reason:?}"
+        );
+        assert!(
+            open_arm(&store).is_none(),
+            "a rejected request must not write an arm"
+        );
+    }
 }
 
 #[test]

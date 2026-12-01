@@ -273,6 +273,11 @@ pub struct ArmServiceReport {
     /// The pass stopped on the deadline with arms unvisited — the next
     /// pass continues where this one stopped.
     pub deferred_scan: bool,
+    /// Arms whose evaluation failed this pass (rollback per arm). Each
+    /// keeps an `eval_conflict`/`eval_error` decision row and stays open
+    /// for the next pass — the ids keep a permanently failing arm
+    /// visible in the phase report instead of silent inside `deferred`.
+    pub failed_ids: Vec<String>,
 }
 
 // --- entry ---------------------------------------------------------------
@@ -296,14 +301,27 @@ pub(crate) fn arm_review_tx(
     now_unix_seconds: i64,
 ) -> Result<ArmOutcome, StoreError> {
     // Boundary validation: the request carries typed identities, but
-    // the bare strings it embeds (delivery identity) are transport data
-    // re-checked here so a trusted-constructor caller cannot slip
-    // unvalidated bytes into durable records.
+    // the bare strings it embeds (delivery identity, author, host-read
+    // branch evidence) are transport data re-checked here so a
+    // trusted-constructor caller cannot slip unvalidated bytes into
+    // durable records — the arm row itself, and the change_bindings
+    // adopt_change writes from the same fields.
     if let Some(delivery) = &req.delivery
         && let Err(e) = check_opaque("delivery source", &delivery.source)
             .and_then(|()| check_opaque("delivery event_id", &delivery.event_id))
     {
         return Ok(ArmOutcome::Rejected { reason: e });
+    }
+    for (kind, value) in [
+        ("author", &req.author),
+        ("source branch", &req.source_branch),
+        ("target branch", &req.target_branch),
+    ] {
+        if let Some(value) = value
+            && let Err(e) = check_opaque(kind, value)
+        {
+            return Ok(ArmOutcome::Rejected { reason: e });
+        }
     }
     if req.event_head.repository != req.change.repository {
         return Ok(ArmOutcome::Rejected {
@@ -582,13 +600,47 @@ pub fn service_review_arms(
             }
             report.scanned += 1;
             let mut arm = arm;
-            evaluate(tx, config, &mut arm, now_unix_seconds)?;
-            match arm.state {
-                ArmState::Armed => report.armed += 1,
-                ArmState::Deferred => report.deferred += 1,
-                ArmState::Dropped => report.dropped += 1,
-                ArmState::Skipped => report.skipped += 1,
-                _ => {}
+            // Each evaluation runs in its own savepoint, like
+            // `reevaluate_open_arms`: a failure on one arm rolls back
+            // only that item — earlier arms' outcomes still commit and
+            // the rest of the sweep runs, so a single corrupt arm
+            // cannot disable the timed pass.
+            tx.begin_attempt()?;
+            match evaluate(tx, config, &mut arm, now_unix_seconds) {
+                Ok(()) => {
+                    tx.commit_attempt()?;
+                    match arm.state {
+                        ArmState::Armed => report.armed += 1,
+                        ArmState::Deferred => report.deferred += 1,
+                        ArmState::Dropped => report.dropped += 1,
+                        ArmState::Skipped => report.skipped += 1,
+                        _ => {}
+                    }
+                }
+                Err(
+                    StoreError::ConstraintConflict { .. }
+                    | StoreError::StateConflict { .. }
+                    | StoreError::NoFreeSlot,
+                ) => {
+                    tx.revert_attempt()?;
+                    record_decision(
+                        tx,
+                        &arm.arm_id,
+                        arm.source,
+                        "deferred",
+                        Some("eval_conflict"),
+                    )?;
+                    report.failed_ids.push(arm.arm_id.clone());
+                }
+                Err(_) => {
+                    // Any other evaluation failure rolls back only this
+                    // arm's attempt: the arm stays open for the next
+                    // pass and the decision row keeps the failure
+                    // visible.
+                    tx.revert_attempt()?;
+                    record_decision(tx, &arm.arm_id, arm.source, "deferred", Some("eval_error"))?;
+                    report.failed_ids.push(arm.arm_id.clone());
+                }
             }
         }
         Ok(report)

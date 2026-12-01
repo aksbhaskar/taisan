@@ -1086,9 +1086,14 @@ pub fn run_pass<H: HostDriver>(
                         .conflicts
                         .iter()
                         .map(|id| format!("{}:sweep_conflict", id.0))
+                        .chain(
+                            arms.failed_ids
+                                .iter()
+                                .map(|id| format!("{id}:arm_eval_failed")),
+                        )
                         .collect();
                     p.reason = Some(format!(
-                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={}{})",
+                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{})",
                         r.stops_recorded,
                         r.terminal_failures,
                         r.completed,
@@ -1097,6 +1102,7 @@ pub fn run_pass<H: HostDriver>(
                         arms.deferred,
                         arms.dropped,
                         arms.skipped,
+                        arms.failed_ids.len(),
                         if arms.deferred_scan {
                             " cut=tick.deadline"
                         } else {
@@ -1752,6 +1758,99 @@ mod tests {
             execution(&store, &execution_id).state,
             ExecutionState::Queued,
             "a deadline never admits new work; the item waits for the next pass"
+        );
+    }
+
+    #[test]
+    fn a_failed_review_arm_is_named_in_the_sweep_report() {
+        use workloop_core::arm::{
+            ArmOutcome, ArmRequest, ArmSource, BindingProvenance, ChangeBinding, arm_review,
+        };
+        let store = SqliteStore::in_memory(2).unwrap();
+        // A binding whose Work points at a spec revision that was never
+        // written — the arm's evaluation fails inside phase 5, is
+        // isolated to that arm, and surfaces by id in the report.
+        let (work, execution) = submit(&store, "k-broken-arm");
+        store
+            .transact(|tx| {
+                let mut e = tx.execution(&execution)?.unwrap();
+                e.state = ExecutionState::Failed;
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&work)?.unwrap();
+                w.spec += 1;
+                tx.apply(&Effect::UpdateWork {
+                    work: w,
+                    expected: 1,
+                })
+            })
+            .unwrap();
+        let repo = config().host.repository.clone();
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertChangeBinding {
+                    binding: ChangeBinding {
+                        repository: repo.clone(),
+                        change_request: "cr-broken".into(),
+                        work_id: work.clone(),
+                        target_branch: Some("main".into()),
+                        base: None,
+                        target_revision: None,
+                        provenance: BindingProvenance::Lane,
+                        recorded_seq: seq,
+                    },
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+        let outcome = arm_review(
+            &store,
+            &config(),
+            &ArmRequest {
+                change: ChangeRequestRef {
+                    repository: repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-broken"),
+                    display_number: None,
+                },
+                event_head: CommitRevision::new(repo, "aaa").unwrap(),
+                source: ArmSource::Webhook,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW - 400),
+                source_branch: Some("work/w-broken".into()),
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+            },
+            NOW - 400,
+        )
+        .unwrap();
+        let ArmOutcome::Recorded { arm_id } = outcome else {
+            panic!("the arm must record pending: {outcome:?}")
+        };
+
+        let report = run(&store, &settings(), None, &mut || NOW);
+        let sweep = &report.phases[4];
+        assert_eq!(sweep.status, "completed", "{:?}", report.phases);
+        assert!(
+            sweep
+                .held
+                .iter()
+                .any(|h| h == &format!("{arm_id}:arm_eval_failed")),
+            "the failed arm must be named in the phase report: {:?}",
+            sweep.held
+        );
+        assert!(
+            sweep.reason.as_deref().unwrap_or("").contains("failed=1"),
+            "the reason must carry the failed count: {:?}",
+            sweep.reason
         );
     }
 
