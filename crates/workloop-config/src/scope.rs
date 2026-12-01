@@ -398,6 +398,23 @@ fn first_match(
     // across them could ever match.
     let canonical_root = canonicalize_path(root, Path::new("."));
     let canonical = canonicalize_path(&canonical_root, path);
+    // A canonical form still carrying `..` is not resolved: resolution
+    // stopped before a component that does not exist yet, so where the
+    // `..` climbs is undetermined until that component exists — a later
+    // `mkdir` resolves it as a plain directory, a planted symlink
+    // resolves it somewhere else entirely. The deny direction keeps the
+    // match: a spelling that might reach the rule still denies, and the
+    // lexical arm sees the folded form too. The allow direction must
+    // not grant a path whose physical target it cannot prove —
+    // `missing/../x` would otherwise match an allow entry `missing`
+    // while resolving to `x` once `missing` is created.
+    if !match_lexical
+        && canonical
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
     let lexical = match_lexical.then(|| normalize_path(&canonical_root, path));
     entries
         .iter()

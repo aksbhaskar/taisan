@@ -1022,10 +1022,11 @@ fn attached_short_option_values_are_deny_checked() {
         refusal.reason,
         RefusalReason::PathMatchRefused { .. }
     ));
-    // The suffix scan is bounded at 32 candidates: a value glued past
-    // an option name of 32 chars still lands (its start is the last
-    // emitted suffix), while one past a 33-char name is beyond the
-    // bound — the bounded residual, and the bound must not deny it.
+    // The suffix scan is bounded at 32 candidates, but the bound fails
+    // closed: a value glued past an option-name run the scan cannot
+    // reach is never reported clear — a value-taking option letter can
+    // sit at any position in the cluster (`ssh -<flags>Fpath`), so an
+    // unchecked tail refuses rather than allowing.
     let at_bound = format!("cat -{}secret", "a".repeat(32));
     let refusal = evaluate_command(&at_bound, &policy)
         .expect_err("a value at the suffix bound must still deny");
@@ -1033,8 +1034,31 @@ fn attached_short_option_values_are_deny_checked() {
         refusal.reason,
         RefusalReason::ForbiddenPath { .. }
     ));
-    let past_bound = format!("cat -{}secret", "a".repeat(33));
-    assert!(evaluate_command(&past_bound, &policy).is_ok());
+    for name_len in [33usize, 64] {
+        let glued = format!("cat -{}secret", "a".repeat(name_len));
+        let refusal = evaluate_command(&glued, &policy)
+            .expect_err("a glued value past the scan bound must refuse");
+        assert!(
+            matches!(refusal.reason, RefusalReason::PathMatchRefused { .. }),
+            "{glued:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The same fail-closed bound applies when the path arrives
+    // slash-bearing deep in a cluster: the unchecked tail refuses
+    // before the segment can report allowed.
+    let deep = format!("ssh -{}Fsecret/config example", "v".repeat(64));
+    let refusal = evaluate_command(&deep, &guard_policy(root.path(), &["ssh"], &["secret"]))
+        .expect_err("a glued value deep in a cluster must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+    // A `/`-starting suffix ends the option-name region even past the
+    // suffix bound: a region that fits the scan clears, and a clean
+    // tail stays allowed.
+    let fits = format!("cat -{}a/public", "a".repeat(32));
+    assert!(evaluate_command(&fits, &policy).is_ok());
     // Cluster tails that hit nothing forbidden stay allowed — the
     // candidates are deny-only, so `-Wunused` does not trip a `secret`
     // rule on its `sed`/`ed`/`d` tails.

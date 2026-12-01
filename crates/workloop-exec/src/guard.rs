@@ -44,8 +44,10 @@ pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 /// The most attached-value suffixes one `-`-form option token yields as
 /// deny candidates. A plausible glued option name is short (getopt uses
-/// one char; `-MF`, `-include`, `-classpath` stay under ~16), so suffixes
-/// past this bound are option-noise rather than attainable spellings.
+/// one char; `-MF`, `-include`, `-classpath` stay under ~16), so the
+/// scan covers that region; an option-name region that runs past the
+/// bound cannot be cleared — the token refuses rather than reporting
+/// the unchecked tail not-forbidden.
 const MAX_GLUED_OPTION_SUFFIXES: usize = 32;
 
 /// The closed set of wrappers whose options and env assignments are
@@ -1058,20 +1060,43 @@ fn check_paths(
         // option-name region — the run between `-` and the first `/`,
         // since option names carry no separator — is a deny candidate,
         // the same aggressive posture as `=` values: a suffix denies
-        // only when it lands on a forbidden rule. `-` and a bare `-x`
-        // carry no tail; `--`-spellings take their value by `=`
-        // (handled above) or as the next operand. Suffixes past the
-        // first `/` sit inside the path itself and would over-deny
-        // (`-Ia/secret` is `a/secret`, not `secret`), so the scan ends
-        // at the first `/`-starting suffix.
+        // only when it lands on a forbidden rule. The scan is bounded at
+        // MAX_GLUED_OPTION_SUFFIXES, but a value-taking option letter
+        // can sit at any position in the cluster (`ssh -<flags>Fpath`),
+        // so an option-name region that runs past the bound leaves the
+        // tail unchecked — the token refuses rather than reporting it
+        // not-forbidden. `-` and a bare `-x` carry no tail;
+        // `--`-spellings take their value by `=` (handled above) or as
+        // the next operand. Suffixes past the first `/` sit inside the
+        // path itself and would over-deny (`-Ia/secret` is `a/secret`,
+        // not `secret`), so the scan ends at the first `/`-starting
+        // suffix.
         if token.starts_with('-') && !token.starts_with("--") {
             let mut emitted = false;
-            for (index, _) in token.char_indices().skip(2).take(MAX_GLUED_OPTION_SUFFIXES) {
-                deny(&token[index..])?;
-                emitted = true;
+            for (scanned, (index, _)) in token.char_indices().skip(2).enumerate() {
                 if token.as_bytes()[index] == b'/' {
+                    // The `/`-starting suffix ends the option-name
+                    // region even past the suffix bound: the region was
+                    // fully scanned, so nothing is left unchecked.
+                    deny(&token[index..])?;
+                    emitted = true;
                     break;
                 }
+                if scanned >= MAX_GLUED_OPTION_SUFFIXES {
+                    return Err(refusal(
+                        segment,
+                        segment_index,
+                        segment.argv.first().cloned().unwrap_or_default(),
+                        RefusalReason::PathMatchRefused {
+                            path: token.to_string(),
+                            detail: format!(
+                                "option tail exceeds the {MAX_GLUED_OPTION_SUFFIXES} glued-suffix bound"
+                            ),
+                        },
+                    ));
+                }
+                deny(&token[index..])?;
+                emitted = true;
             }
             if emitted {
                 continue;

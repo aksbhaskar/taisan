@@ -180,6 +180,77 @@ fn allow_list_requires_physical_containment_not_a_lexical_spelling() {
 }
 
 #[test]
+fn an_unresolved_parent_dir_climb_does_not_match_the_allow_list() {
+    let root = Root::new("allow-dotdot");
+    // `missing` does not exist at evaluation time, so `missing/../secret`
+    // keeps its `..` unresolved: the spelling sits lexically under the
+    // `missing` entry, but once `missing` exists the path resolves to
+    // `root/secret` — outside it. The allow direction must not grant a
+    // path whose physical target is undetermined.
+    let allowed = vec!["missing".to_string()];
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("missing/../secret/file"),
+        &allowed
+    ));
+    let decision = evaluate_path(
+        root.path(),
+        Path::new("missing/../secret/file"),
+        &allowed,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(decision, PathDecision::NotAllowed);
+    // A glob allow entry must not match the unresolved spelling either.
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("missing/../secret/file"),
+        &["missing/**".to_string()]
+    ));
+    // The deny direction still reasons about the folded spelling: the
+    // lexical arm denies a `..` that would land on the forbidden tree.
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("missing/../secret/file"),
+        &["secret".to_string()]
+    ));
+    // Pinned consequence: an unresolved `..` that lands on a forbidden
+    // rule is Forbidden outright, not Escalate — the suppressed allow
+    // match was unproven, so no scoped-permission conflict is recorded.
+    let decision = evaluate_path(
+        root.path(),
+        Path::new("missing/../secret/file"),
+        &allowed,
+        &["secret".to_string()],
+    )
+    .unwrap();
+    assert!(matches!(decision, PathDecision::Forbidden { .. }));
+    // PathScope::evaluate takes the same suppression path.
+    let scope = PathScope::new(root.path(), allowed.clone(), Vec::new());
+    let decision = scope.evaluate("missing/../secret/file").unwrap();
+    assert_eq!(decision, PathDecision::NotAllowed);
+    // Once `missing` exists as a real directory the canonical resolution
+    // is honest again: the path physically lands on `root/secret`, which
+    // a `secret` allow entry covers.
+    std::fs::create_dir_all(root.path().join("missing")).unwrap();
+    assert!(path_allowed(
+        root.path(),
+        Path::new("missing/../secret/file"),
+        &["secret".to_string()]
+    ));
+    // And a `..` spelling that stays resolvable — every component on its
+    // left exists — still matches the same way it always did.
+    let decision = evaluate_path(
+        root.path(),
+        Path::new("public/../public/file"),
+        &["public".to_string()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(decision, PathDecision::Allowed);
+}
+
+#[test]
 fn scoped_permission_overlapping_a_global_forbidden_rule_escalates() {
     let root = Root::new("conflict");
     let allowed = vec!["secret".to_string()];
