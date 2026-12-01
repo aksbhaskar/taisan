@@ -1425,6 +1425,10 @@ impl ExecutorService {
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // BSD-derived platforms inherit the listener's
+                    // O_NONBLOCK on the accepted socket — session I/O
+                    // needs a blocking stream.
+                    let _ = stream.set_nonblocking(false);
                     let service = Arc::clone(self);
                     std::thread::spawn(move || {
                         let _ = service.serve_stream(&mut stream);

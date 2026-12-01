@@ -356,7 +356,8 @@ fn git_rev_parse(ws: &Path, rev: &str) -> Option<String> {
 /// Stage everything and commit on the managed branch — the produced
 /// commit a real Worker leaves for handoff. A no-op outside a git
 /// worktree; inside one a failed add/commit is a worker-side failure.
-fn git_commit_produced(ws: &Path) {
+/// `remote` selects the remote-custody manifest gate below.
+fn git_commit_produced(ws: &Path, remote: bool) {
     let is_repo = Command::new("git")
         .arg("-C")
         .arg(ws)
@@ -366,32 +367,92 @@ fn git_commit_produced(ws: &Path) {
     if !is_repo {
         return;
     }
-    for argv in [
-        vec!["add", "-A"],
-        vec![
-            "-c",
-            "user.email=contract-worker@localhost",
-            "-c",
-            "user.name=contract-worker",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "contract worker produced",
-        ],
-    ] {
+    let run = |argv: &[&str]| -> bool {
         let status = Command::new("git")
             .arg("-C")
             .arg(ws)
-            .args(&argv)
+            .args(argv)
             .status()
             .unwrap_or_else(|e| {
                 eprintln!("git {argv:?} failed to spawn: {e}");
                 std::process::exit(1);
             });
-        if !status.success() {
-            eprintln!("git {argv:?} failed: {status}");
-            std::process::exit(1);
+        status.success()
+    };
+    // Locally the manifest is written after the commit on purpose, so
+    // the produced revision must never carry — or touch — the slot.
+    // A tracked `artifact.json` is repository content the shim never
+    // rewrites (WC-ART-03): "tracked" means present in HEAD — the
+    // committed tree is the repository content — so it is restored to
+    // its committed bytes and a staged deletion or a stale overwrite
+    // never reaches the commit. An untracked leftover (file or
+    // symlink; a directory is user content) is swept outright.
+    // Remote custody keeps the slot for the force-add gate below.
+    if !remote {
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["cat-file", "-e", "HEAD:artifact.json"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if tracked {
+            if !run(&[
+                "restore",
+                "--source=HEAD",
+                "--worktree",
+                "--",
+                "artifact.json",
+            ]) {
+                eprintln!("failed to restore the tracked manifest slot before commit");
+            }
+        } else {
+            let slot = ws.join("artifact.json");
+            let lingering = std::fs::symlink_metadata(&slot)
+                .map(|m| !m.is_dir())
+                .unwrap_or(false);
+            if lingering && std::fs::remove_file(&slot).is_err() {
+                eprintln!("failed to sweep a stale manifest slot before commit");
+            }
         }
+    }
+    if !run(&["add", "-A"]) {
+        eprintln!("git add -A failed");
+        std::process::exit(1);
+    }
+    // Under remote custody the produced commit must carry the declared
+    // manifest — `add -A` honors `.gitignore`, and a managed repository
+    // that ignores `artifact.json` would otherwise produce a commit the
+    // handoff's descriptor can never resolve. The slot is staged by
+    // force under the same regular-file gate the descriptor
+    // declaration applies, so commit and descriptor cover the same
+    // bytes; anything else (a symlink, a directory, an absent slot) is
+    // left to the plain sweep. `.gitignore` decides repository
+    // content, never evidence. The gate is remote-only: locally the
+    // manifest is written after the commit on purpose, and a leftover
+    // `artifact.json` from an earlier run must not be captured into a
+    // later produced revision.
+    let manifest_regular = remote
+        && std::fs::symlink_metadata(ws.join("artifact.json"))
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+    // A failed force-add does not abort the commit: the missing
+    // manifest resolves `Missing` under the declared descriptor — a
+    // loud verdict, not a silent no-op.
+    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
+        eprintln!("git add of the manifest slot failed — produced state may be incomplete");
+    }
+    if !run(&[
+        "-c",
+        "user.email=contract-worker@localhost",
+        "-c",
+        "user.name=contract-worker",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "contract worker produced",
+    ]) {
+        eprintln!("git commit failed");
+        std::process::exit(1);
     }
 }
 
@@ -441,32 +502,41 @@ fn run_request(args: &Args, ws: &Path) {
             std::process::exit(2);
         }
     }
-    if args.git_commit && !read_only {
-        git_commit_produced(ws);
-    }
+    let remote = remote_invocation();
+    // A producing run leaves real workspace content — `produced.txt`
+    // bound to this invocation — so the produced commit carries a
+    // delta beyond the artifact manifest itself (the same shape the
+    // reference shim writes).
     if args.mode == "clean-exit" && !read_only {
-        // The manifest is the Worker's own handoff file: it binds this
-        // exact request and invocation, and it lands after the
-        // produced commit so a `git add -A` can never capture it into
-        // the produced revision.
-        let file = declared_file(args.file.clone()).unwrap_or_else(|_| {
-            eprintln!("--file must stay inside the workspace");
-            std::process::exit(2);
-        });
-        let Some(path) = resolve_inside(ws, &file) else {
-            eprintln!("--file escapes the workspace");
-            std::process::exit(2);
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("artifact parent");
-        }
-        let manifest = serde_json::json!({
-            "format_version": "taisan.worker.artifact/1",
-            "worker": "workloop-contract-worker",
-            "request_id": request.get("request_id").cloned().unwrap_or(serde_json::Value::Null),
-            "invocation_id": request.get("invocation_id").cloned().unwrap_or(serde_json::Value::Null),
-        });
-        std::fs::write(&path, manifest.to_string()).expect("write artifact");
+        let request_id = request
+            .get("request_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let invocation_id = request
+            .get("invocation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        std::fs::write(
+            ws.join("produced.txt"),
+            format!("produced by {request_id}/{invocation_id}\n"),
+        )
+        .expect("write produced.txt");
+    }
+    // Under remote custody the bound manifest is declared output — it
+    // must land inside the produced commit, so it is written before
+    // the commit sweeps the tree, and the produced commit is always
+    // made: the endpoint's `worker_argv` carries no `--git-commit`
+    // flag, the custody contract itself requires it. Locally the
+    // ordering is unchanged: the manifest lands after the commit so a
+    // `git add -A` can never capture it into the produced revision.
+    if remote && args.mode == "clean-exit" && !read_only {
+        write_bound_manifest(args, ws, &request);
+    }
+    if (args.git_commit || remote) && !read_only {
+        git_commit_produced(ws, remote);
+    }
+    if !remote && args.mode == "clean-exit" && !read_only {
+        write_bound_manifest(args, ws, &request);
     }
     let log_path = out.join("runtime.log");
     std::fs::write(&log_path, format!("contract worker run {request_path}\n"))
@@ -565,6 +635,12 @@ fn run_request(args: &Args, ws: &Path) {
             std::fs::write(&report_path, bytes).expect("write report.json");
         }
     }
+    // A producing remote run closes with the custody manifest —
+    // `report.json` and `handoff.json` are both on disk before the
+    // process exits or (for `hang`) parks.
+    if remote && !read_only {
+        write_remote_handoff(&request, &out, ws);
+    }
     // `hang` is the only behavior left: the report is already on disk
     // — the stop paths collect it after the proven stop.
     if args.mode == "hang" {
@@ -572,6 +648,81 @@ fn run_request(args: &Args, ws: &Path) {
             std::thread::sleep(Duration::from_secs(3600));
         }
     }
+}
+
+/// Whether this run answers to the executor transport: the remote
+/// endpoint marks every Worker it launches with
+/// `TAISAN_REMOTE_INVOCATION=1`; only then does the remote custody
+/// contract apply — declared outputs live in the produced commit and
+/// `out/handoff.json` names it. A local launch never sees the marker.
+fn remote_invocation() -> bool {
+    std::env::var_os("TAISAN_REMOTE_INVOCATION").is_some()
+}
+
+/// The `taisan.worker.artifact/1` manifest bound to this exact
+/// request and invocation.
+fn write_bound_manifest(args: &Args, ws: &Path, request: &serde_json::Value) {
+    let file = declared_file(args.file.clone()).unwrap_or_else(|_| {
+        eprintln!("--file must stay inside the workspace");
+        std::process::exit(2);
+    });
+    let Some(path) = resolve_inside(ws, &file) else {
+        eprintln!("--file escapes the workspace");
+        std::process::exit(2);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("artifact parent");
+    }
+    let manifest = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "workloop-contract-worker",
+        "request_id": request.get("request_id").cloned().unwrap_or(serde_json::Value::Null),
+        "invocation_id": request.get("invocation_id").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    std::fs::write(&path, manifest.to_string()).expect("write artifact");
+}
+
+/// `out/handoff.json`: the `taisan.remote.handoff/1` manifest the
+/// endpoint's collection requires for a producing role — the produced
+/// commit plus the descriptor set the produced tree carries. Built
+/// from the request bytes and the observed HEAD alone — this
+/// implementation's own construction, nothing shared with the host's
+/// worker shim.
+fn write_remote_handoff(request: &serde_json::Value, out_dir: &Path, ws: &Path) {
+    let Some(produced) = git_rev_parse(ws, "HEAD") else {
+        eprintln!("handoff.json: no produced HEAD — manifest unwritten");
+        return;
+    };
+    let mut artifacts = Vec::new();
+    let manifest_path = ws.join("artifact.json");
+    let regular = std::fs::symlink_metadata(&manifest_path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if regular {
+        match std::fs::read(&manifest_path) {
+            Ok(bytes) => artifacts.push(serde_json::json!({
+                "path": "artifact.json",
+                "bytes": bytes.len(),
+                "claimed_sha256": tagged_sha256_hex("artifact-v1", &bytes),
+            })),
+            Err(e) => eprintln!("handoff.json: artifact.json unreadable: {e}"),
+        }
+    }
+    let handoff = serde_json::json!({
+        "format_version": "taisan.remote.handoff/1",
+        "request_id": request.get("request_id").cloned().unwrap_or(serde_json::Value::Null),
+        "invocation_id": request.get("invocation_id").cloned().unwrap_or(serde_json::Value::Null),
+        "repository": {
+            "host": request.pointer("/repository/host").cloned().unwrap_or(serde_json::Value::Null),
+            "repository": request.pointer("/repository/repository").cloned().unwrap_or(serde_json::Value::Null),
+        },
+        "base_commit": request.pointer("/base/object").and_then(|v| v.as_str()).unwrap_or(""),
+        "produced_commit": produced,
+        "artifacts": artifacts,
+    });
+    let mut bytes = Vec::new();
+    canonical_json(&handoff, &mut bytes);
+    std::fs::write(out_dir.join("handoff.json"), bytes).expect("write handoff.json");
 }
 
 fn main() {
