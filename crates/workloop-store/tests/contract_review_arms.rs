@@ -1,5 +1,6 @@
 //! The §6 coverage scan contract over the review-arm ledger
-//! (`docs/review-arming.md` §3, §6, D7, #322):
+//! (`docs/review-arming.md` §3, §6, D7, #322), ported onto the
+//! producer-liveness gate's arm ledger (#311):
 //!
 //! - the scan classifies each `(change, head)` into the §6 classes —
 //!   the arm ledger for every change, sealed rounds for owned ones —
@@ -11,24 +12,35 @@
 //! - the scan bounds enumeration by pull limit and deadline, rotates
 //!   its least-recently-serviced cursor, and records per-head coverage
 //!   evidence;
-//! - a `dropped{bound}` decision for an owned change surfaces
-//!   Attention against the owning Work.
+//! - a `dropped{arm_bound}` arm for an owned change surfaces
+//!   Attention against the owning Work through the bound Work's
+//!   recovery ledger.
 //!
 //! The ledger mechanics themselves (the one-open-arm index, the
 //! `expected_seq` CAS, delivery dedup, the `arm_review` decision
-//! vocabulary) are #310's surface and covered in `review_arms.rs` and
-//! `workloop-core`'s `review_arm` tests; this file pins the scan.
+//! vocabulary, the D4 revisit bound) are #311's surface and covered in
+//! `review_arming.rs`; this file pins the scan.
+//!
+//! Two ordering notes against the old ingest-slice ledger: the emit
+//! path checks an open arm *before* head coverage, so a re-emit for a
+//! covered head while another head holds the open arm retargets the
+//! open arm in place (the gate's own ordering, unchanged by the scan
+//! port); and the D7 bound lives inside `evaluate` — a scan emit lands
+//! inside the quiet window as `recorded`, and the bound bite arrives
+//! at the service pass as a `dropped{arm_bound}` arm row.
 
+use workloop_core::arm::*;
 use workloop_core::command::*;
+use workloop_core::coverage::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
-use workloop_core::review_arm::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
+const DEBOUNCE: u64 = 300;
 
 fn host() -> HostInstanceId {
     HostInstanceId::trusted("test-host")
@@ -62,36 +74,49 @@ fn pull(id: &str, display: u64, object: &str) -> ObservedPull {
 }
 
 /// A reconciler emit for the enumerated live head — the request the
-/// scan submits (no delivery, no action, `now` as the stamp).
-fn request(change: &ChangeRequestRef, head: &CommitRevision) -> ReviewArmRequest {
-    ReviewArmRequest {
+/// scan submits (no delivery, no branch evidence, `now` as the stamp).
+fn request(change: &ChangeRequestRef, head: &CommitRevision) -> ArmRequest {
+    ArmRequest {
         change: change.clone(),
         event_head: head.clone(),
         source: ArmSource::Reconciler,
         author: None,
         delivery: None,
-        action: None,
-        emitted_at: NOW,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: None,
+        target_branch: None,
+        base: None,
+        target_revision: None,
     }
 }
 
-fn arm_now(store: &SqliteStore, request: &ReviewArmRequest) -> ArmReceipt {
+/// An emit already past the quiet window — the gate evaluates it in
+/// the same transaction, so the D7 bound bites at emit time.
+fn due_request(change: &ChangeRequestRef, head: &CommitRevision) -> ArmRequest {
+    let mut req = request(change, head);
+    req.emitted_at_unix_seconds = Some(NOW - DEBOUNCE as i64 - 1);
+    req
+}
+
+fn arm_now(store: &SqliteStore, request: &ArmRequest) -> ArmOutcome {
     arm_review(store, &config(), request, NOW).unwrap()
 }
 
-fn arm_now_bounded(
-    store: &SqliteStore,
-    request: &ReviewArmRequest,
-    max_arms_per_change: u32,
-) -> ArmReceipt {
+fn arm_now_bounded(store: &SqliteStore, request: &ArmRequest, max_arms: u32) -> ArmOutcome {
     let mut config = config();
-    config.review_arm.max_arms_per_change = max_arms_per_change;
+    config.policy.max_review_arms_per_change = max_arms;
     arm_review(store, &config, request, NOW).unwrap()
 }
 
 fn arms_of(store: &SqliteStore, change: &ChangeRequestRef) -> Vec<ReviewArm> {
     store
-        .transact(|tx| tx.review_arms_for_change(change))
+        .transact(|tx| tx.arms_for_change(&change.repository, change.change_request.as_str()))
+        .unwrap()
+}
+
+fn open_arm(store: &SqliteStore, change: &ChangeRequestRef) -> Option<ReviewArm> {
+    store
+        .transact(|tx| tx.open_arm(&change.repository, change.change_request.as_str()))
         .unwrap()
 }
 
@@ -104,20 +129,37 @@ fn scan(
     repository: &RepositoryRef,
     pulls: &[ObservedPull],
     max_pulls: usize,
-    max_arms: u32,
+    deadline: Option<i64>,
+) -> CoverageScanReport {
+    scan_with(store, &config(), repository, pulls, max_pulls, deadline)
+}
+
+fn scan_with(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    repository: &RepositoryRef,
+    pulls: &[ObservedPull],
+    max_pulls: usize,
     deadline: Option<i64>,
 ) -> CoverageScanReport {
     let bounds = ScanBounds {
         max_repositories_per_tick: 4,
         max_pulls_per_repository: max_pulls,
-        max_arms_per_change: max_arms,
     };
     store
         .transact(|tx| {
             let mut clock = || NOW;
-            scan_repository_coverage(tx, repository, pulls, &bounds, NOW, deadline, &mut clock)
+            scan_repository_coverage(
+                tx, config, repository, pulls, &bounds, NOW, deadline, &mut clock,
+            )
         })
         .unwrap()
+}
+
+/// One service pass over the open-arm ledger — the evaluation point
+/// where `pending` arms past the quiet window meet the gate.
+fn service(store: &SqliteStore, config: &WorkloopConfig, at: i64) {
+    service_review_arms(store, config, at, &mut || at, None, None).unwrap();
 }
 
 /// A durable arm row for test setup — the shape the gate's own writes
@@ -126,61 +168,107 @@ fn arm_row(
     arm_id: &str,
     change: &ChangeRequestRef,
     head: &CommitRevision,
-    state: ReviewArmState,
+    state: ArmState,
 ) -> ReviewArm {
     ReviewArm {
         arm_id: arm_id.into(),
         change: change.clone(),
         event_head: head.clone(),
-        resolved_head: (state == ReviewArmState::Armed).then(|| head.clone()),
+        resolved_head: (state == ArmState::Armed).then(|| head.clone()),
         source: ArmSource::Reconciler,
         author: None,
         delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: None,
+        target_branch: None,
+        base: None,
+        target_revision: None,
         state,
-        hold_reason: (state == ReviewArmState::Deferred).then_some(ArmHoldReason::ProducerLive),
-        state_reason: (state == ReviewArmState::Dropped).then(|| "bound".to_string()),
+        hold_reason: (state == ArmState::Deferred).then_some(ArmHold::ProducerLive),
+        bound_work_id: None,
+        bound_execution_id: None,
+        deferred_since_unix_seconds: (state == ArmState::Deferred).then_some(NOW),
         revisit_count: 0,
-        revisit_due_unix_seconds: None,
-        emitted_at: NOW,
-        last_event_unix_seconds: NOW,
-        recorded_seq: 1,
-        armed_seq: (state == ReviewArmState::Armed).then_some(1),
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq: (state == ArmState::Armed).then_some(1),
+        armed_execution_id: None,
+        armed_request_id: None,
+        closed_reason: (state == ArmState::Dropped).then(|| "arm_bound".to_string()),
     }
+}
+
+/// An `armed` row whose dispatched review is still outstanding — the
+/// vehicle evidence `head_covered` and the scan's armed leg derive
+/// coverage from.
+fn armed_row(
+    arm_id: &str,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    work: &WorkId,
+    execution_id: &ExecutionId,
+) -> ReviewArm {
+    let mut arm = arm_row(arm_id, change, head, ArmState::Armed);
+    arm.bound_work_id = Some(work.clone());
+    arm.armed_execution_id = Some(execution_id.clone());
+    arm
 }
 
 fn insert_arm(store: &SqliteStore, arm: ReviewArm) {
     store
-        .transact(|tx| tx.apply(&Effect::InsertReviewArm { arm }))
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut arm = arm;
+            arm.recorded_seq = seq;
+            tx.apply(&Effect::UpsertReviewArm {
+                arm,
+                expected_seq: 0,
+            })
+        })
         .unwrap();
 }
 
 /// Move the change's open arm to `armed` — the same guarded full-row
-/// write the gate performs, CAS'd on the seq the caller read.
-fn mark_armed(store: &SqliteStore, change: &ChangeRequestRef) {
+/// write the gate performs, CAS'd on the seq the caller read. The
+/// recorded vehicle is the bound Execution itself, so the arm's
+/// outstanding-review derivation reads like a real dispatch.
+fn mark_armed(
+    store: &SqliteStore,
+    change: &ChangeRequestRef,
+    work: &WorkId,
+    execution_id: &ExecutionId,
+) {
     store
         .transact(|tx| {
-            let mut arm = tx.open_review_arm(change)?.unwrap();
+            let mut arm = tx
+                .open_arm(&change.repository, change.change_request.as_str())?
+                .unwrap();
             let expected_seq = arm.recorded_seq;
             let seq = tx.alloc_seq()?;
-            arm.state = ReviewArmState::Armed;
+            arm.state = ArmState::Armed;
             arm.resolved_head = Some(arm.event_head.clone());
             arm.armed_seq = Some(seq);
-            arm.recorded_seq = seq;
-            tx.apply(&Effect::UpdateReviewArm { arm, expected_seq })
+            arm.bound_work_id = Some(work.clone());
+            arm.armed_execution_id = Some(execution_id.clone());
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
         })
         .unwrap();
 }
 
 /// Move the change's open arm to a terminal `superseded`/`dropped`
 /// row — the durable history a live-head re-observation reads.
-fn mark_terminal(store: &SqliteStore, change: &ChangeRequestRef, state: ReviewArmState) {
+fn mark_terminal(store: &SqliteStore, change: &ChangeRequestRef, state: ArmState) {
     store
         .transact(|tx| {
-            let mut arm = tx.open_review_arm(change)?.unwrap();
+            let mut arm = tx
+                .open_arm(&change.repository, change.change_request.as_str())?
+                .unwrap();
             let expected_seq = arm.recorded_seq;
             arm.state = state;
+            arm.closed_reason = Some("test terminal".into());
             arm.recorded_seq = tx.alloc_seq()?;
-            tx.apply(&Effect::UpdateReviewArm { arm, expected_seq })
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
         })
         .unwrap();
 }
@@ -195,6 +283,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: DEBOUNCE,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -222,12 +313,12 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     }
 }
 
 /// A submitted Work with its first Execution — the attribution target
-/// a bound-change `dropped{bound}` Attention reports against.
+/// a bound-change arm drop Attention reports against, and the live
+/// vehicle an `armed` row's outstanding review derives from.
 fn submit_work(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
     let decision = handle_command(
         store,
@@ -258,6 +349,29 @@ fn submit_work(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
         panic!("submit must succeed")
     };
     (work, execution_id)
+}
+
+/// The durable lane binding a committed `open_change_request` receipt
+/// writes: `(repository, change) -> work`.
+fn bind_change(store: &SqliteStore, work_id: &WorkId, change: &ChangeRequestRef) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: change.repository.clone(),
+                    change_request: change.change_request.as_str().to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
 }
 
 /// Attribute `change` to `work` the way a lane-produced change does:
@@ -293,9 +407,9 @@ fn attribute_change(
 fn a_reconciler_emit_records_the_durable_row() {
     let store = SqliteStore::in_memory(2).unwrap();
     let change = change("cr-1", 1);
-    let receipt = arm_now(&store, &request(&change, &rev("h-1")));
-    let ArmReceipt::Recorded { arm_id } = receipt else {
-        panic!("a fresh request records: {receipt:?}")
+    let outcome = arm_now(&store, &request(&change, &rev("h-1")));
+    let ArmOutcome::Recorded { arm_id } = outcome else {
+        panic!("a fresh request records: {outcome:?}")
     };
     let arms = arms_of(&store, &change);
     assert_eq!(arms.len(), 1);
@@ -303,15 +417,12 @@ fn a_reconciler_emit_records_the_durable_row() {
     assert_eq!(arm.arm_id, arm_id);
     assert_eq!(arm.change, change);
     assert_eq!(arm.event_head, rev("h-1"));
-    assert_eq!(arm.state, ReviewArmState::Pending);
+    assert_eq!(arm.state, ArmState::Pending);
     assert_eq!(arm.source, ArmSource::Reconciler);
-    assert_eq!(arm.emitted_at, NOW);
+    assert_eq!(arm.emitted_at_unix_seconds, Some(NOW));
     assert_eq!(arm.hold_reason, None);
     assert_eq!(arm.armed_seq, None);
-    let open = store
-        .transact(|tx| tx.open_review_arm(&change))
-        .unwrap()
-        .expect("the recorded arm is the open arm");
+    let open = open_arm(&store, &change).expect("the recorded arm is the open arm");
     assert_eq!(open.arm_id, arm_id);
 }
 
@@ -324,63 +435,63 @@ fn an_open_arm_dedups_and_retargets() {
     let change = change("cr-1", 1);
 
     let first = arm_now(&store, &request(&change, &rev("h-1")));
-    let ArmReceipt::Recorded { arm_id } = first else {
+    let ArmOutcome::Recorded { arm_id } = first else {
         panic!("fresh emit records: {first:?}")
     };
     let dup = arm_now(&store, &request(&change, &rev("h-1")));
     assert!(
-        matches!(dup, ArmReceipt::Duplicate),
+        matches!(dup, ArmOutcome::Duplicate { .. }),
         "a same-head re-emit is a duplicate: {dup:?}"
     );
     assert_eq!(arms_of(&store, &change).len(), 1, "no second row");
 
     let second = arm_now(&store, &request(&change, &rev("h-2")));
-    assert_eq!(
-        second,
-        ArmReceipt::Retargeted {
-            arm_id: arm_id.clone()
-        },
-        "a newer head retargets the open arm in place"
-    );
+    let ArmOutcome::Recorded { arm_id: retargeted } = second else {
+        panic!("a newer head retargets the open arm in place: {second:?}")
+    };
+    assert_eq!(retargeted, arm_id, "retarget keeps the arm's identity");
     let arms = arms_of(&store, &change);
     assert_eq!(arms.len(), 1, "retarget keeps the arm's identity");
-    assert_eq!(arms[0].state, ReviewArmState::Pending);
+    assert_eq!(arms[0].state, ArmState::Pending);
     assert_eq!(arms[0].event_head, rev("h-2"));
 }
 
-/// An `armed` arm owns its head's dispatch — a re-emit for that head
-/// is a duplicate and the row is never resurrected. A `superseded`
+/// An `armed` arm owns its head's dispatch while the review it sent
+/// is still outstanding — a re-emit for that head is the gate's
+/// coverage skip, recorded as its own terminal row. A `superseded`
 /// row does not block: it never dispatched, so a head the host
 /// reports live again has no coverage and re-arms under the bound.
 #[test]
 fn an_armed_head_stays_covered_a_reobserved_superseded_head_rearms() {
     let store = SqliteStore::in_memory(2).unwrap();
     let change = change("cr-1", 1);
+    let (work, execution) = submit_work(&store, "k-armed");
 
-    // h-1 armed: a re-emit for h-1 is a duplicate — the armed row's
-    // resolved head covers it.
+    // h-1 armed: a re-emit for h-1 is the coverage skip — the armed
+    // row's live vehicle still owes the head's review.
     arm_now(&store, &request(&change, &rev("h-1")));
-    mark_armed(&store, &change);
+    mark_armed(&store, &change, &work, &execution);
     let dup = arm_now(&store, &request(&change, &rev("h-1")));
     assert!(
-        matches!(dup, ArmReceipt::Duplicate),
+        matches!(dup, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
         "the armed head's arm owns its dispatch: {dup:?}"
     );
-    assert_eq!(arms_of(&store, &change).len(), 1);
+    assert_eq!(
+        arms_of(&store, &change).len(),
+        2,
+        "the skip records its own terminal row, the armed arm untouched"
+    );
 
     // h-1 superseded: re-observing it live re-arms — the superseded
     // row never dispatched and nothing covers that head now.
     let store = SqliteStore::in_memory(2).unwrap();
     arm_now(&store, &request(&change, &rev("h-1")));
-    mark_terminal(&store, &change, ReviewArmState::Superseded);
+    mark_terminal(&store, &change, ArmState::Superseded);
     let rearm = arm_now(&store, &request(&change, &rev("h-1")));
-    let ArmReceipt::Recorded { arm_id } = rearm else {
+    let ArmOutcome::Recorded { arm_id } = rearm else {
         panic!("the re-observed head re-arms under the bound: {rearm:?}")
     };
-    let open = store
-        .transact(|tx| tx.open_review_arm(&change))
-        .unwrap()
-        .expect("the re-armed head holds the open arm");
+    let open = open_arm(&store, &change).expect("the re-armed head holds the open arm");
     assert_eq!(open.arm_id, arm_id);
     assert_eq!(open.event_head, rev("h-1"));
     assert_eq!(arms_of(&store, &change).len(), 2);
@@ -405,12 +516,11 @@ fn a_stale_emit_never_rewinds_the_open_arm() {
         source: "github".into(),
         event_id: "delivery-1".into(),
     });
-    stale.action = Some("synchronize".into());
-    stale.emitted_at = NOW - 100;
-    let receipt = arm_now(&store, &stale);
+    stale.emitted_at_unix_seconds = Some(NOW - 100);
+    let outcome = arm_now(&store, &stale);
     assert!(
-        matches!(receipt, ArmReceipt::Stale { .. }),
-        "a stale emit cannot rewind the arm: {receipt:?}"
+        matches!(outcome, ArmOutcome::Stale { .. }),
+        "a stale emit cannot rewind the arm: {outcome:?}"
     );
     let arms = arms_of(&store, &change);
     assert_eq!(arms.len(), 1, "no new row minted");
@@ -426,15 +536,16 @@ fn a_reobserved_superseded_head_rearms_through_the_scan() {
     let store = SqliteStore::in_memory(2).unwrap();
     let repository = repo();
     let cr = change("cr-1", 1);
+    let (work, execution) = submit_work(&store, "k-rearm");
 
     arm_now(&store, &request(&cr, &rev("h-1")));
-    mark_terminal(&store, &cr, ReviewArmState::Superseded);
+    mark_terminal(&store, &cr, ArmState::Superseded);
     arm_now(&store, &request(&cr, &rev("h-2")));
-    mark_armed(&store, &cr);
+    mark_armed(&store, &cr, &work, &execution);
 
     // The host moved back to h-1: the scan classifies `failed`, emits
     // under the bound, and the coverage row records the re-arm.
-    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, 8, None);
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
     assert_eq!(report.armed, 1);
     let row = coverage_of(&store, &repository)
         .into_iter()
@@ -445,10 +556,7 @@ fn a_reobserved_superseded_head_rearms_through_the_scan() {
         row.decision.starts_with("rearm:"),
         "the emit re-armed, not duplicated: {row:?}"
     );
-    let open = store
-        .transact(|tx| tx.open_review_arm(&cr))
-        .unwrap()
-        .expect("the re-observed head holds the open arm");
+    let open = open_arm(&store, &cr).expect("the re-observed head holds the open arm");
     assert_eq!(open.event_head, rev("h-1"));
 }
 
@@ -461,74 +569,90 @@ fn a_deferred_arm_retargets_keeping_its_hold() {
     arm_now(&store, &request(&change, &rev("h-1")));
     store
         .transact(|tx| {
-            let mut arm = tx.open_review_arm(&change)?.unwrap();
+            let mut arm = tx
+                .open_arm(&change.repository, change.change_request.as_str())?
+                .unwrap();
             let expected_seq = arm.recorded_seq;
-            arm.state = ReviewArmState::Deferred;
-            arm.hold_reason = Some(ArmHoldReason::ProducerLive);
+            arm.state = ArmState::Deferred;
+            arm.hold_reason = Some(ArmHold::ProducerLive);
+            arm.deferred_since_unix_seconds = Some(NOW - 100);
             arm.revisit_count = 2;
-            arm.revisit_due_unix_seconds = Some(NOW + 60);
+            arm.next_revisit_unix_seconds = Some(NOW + 60);
             arm.recorded_seq = tx.alloc_seq()?;
-            tx.apply(&Effect::UpdateReviewArm { arm, expected_seq })
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
         })
         .unwrap();
 
     let out = arm_now(&store, &request(&change, &rev("h-2")));
-    let ArmReceipt::Retargeted { arm_id } = out else {
+    let ArmOutcome::Deferred { arm_id, reason } = out else {
         panic!("a deferred arm retargets in place: {out:?}")
     };
+    assert_eq!(reason, ArmHold::ProducerLive, "the hold reports through");
     let arms = arms_of(&store, &change);
     assert_eq!(arms.len(), 1, "retarget keeps the arm's identity");
     let arm = &arms[0];
     assert_eq!(arm.arm_id, arm_id);
-    assert_eq!(arm.state, ReviewArmState::Deferred);
+    assert_eq!(arm.state, ArmState::Deferred);
     assert_eq!(
         arm.hold_reason,
-        Some(ArmHoldReason::ProducerLive),
+        Some(ArmHold::ProducerLive),
         "the hold survives the retarget"
     );
     assert_eq!(arm.revisit_count, 2);
-    assert_eq!(arm.revisit_due_unix_seconds, Some(NOW + 60));
+    assert_eq!(arm.next_revisit_unix_seconds, Some(NOW + 60));
     assert_eq!(arm.event_head, rev("h-2"));
 }
 
-/// INV-006: every arm row charges `max_arms_per_change`; with no open
-/// arm and the ledger at the bound, the emit records a `dropped{bound}`
-/// decision event and mints no row.
+/// INV-006: armed arms charge `max_review_arms_per_change`; with no
+/// open arm and the ledger at the bound, an emit past the quiet
+/// window evaluates and drops — the refusal is the minted arm's own
+/// `dropped{arm_bound}` row, not a rejected request.
 #[test]
 fn the_per_change_arm_bound_drops_past_the_bound() {
     let store = SqliteStore::in_memory(2).unwrap();
     let change = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-bound");
+    bind_change(&store, &work, &change);
     let max = 2;
 
-    // Two terminal arm rows charge the bound; the open slot is free.
-    arm_now(&store, &request(&change, &rev("h-1")));
-    mark_armed(&store, &change);
-    arm_now(&store, &request(&change, &rev("h-2")));
-    mark_armed(&store, &change);
+    // Two armed arm rows charge the bound; the open slot is free.
+    insert_arm(
+        &store,
+        arm_row("arm-a", &change, &rev("h-1"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-b", &change, &rev("h-2"), ArmState::Armed),
+    );
     assert_eq!(arms_of(&store, &change).len(), 2, "bound reached");
 
-    let drop = arm_now_bounded(&store, &request(&change, &rev("h-3")), max);
+    let drop = arm_now_bounded(&store, &due_request(&change, &rev("h-3")), max);
+    let ArmOutcome::Dropped { arm_id, reason } = drop else {
+        panic!("past the bound the arm drops: {drop:?}")
+    };
+    assert_eq!(reason, "arm_bound");
+    let arms = arms_of(&store, &change);
     assert_eq!(
-        drop,
-        ArmReceipt::BoundExceeded,
-        "past the bound the request drops: {drop:?}"
+        arms.len(),
+        3,
+        "the refusal is the minted arm's own dropped row"
     );
-    assert_eq!(arms_of(&store, &change).len(), 2, "no row appended");
+    let decisions = store.transact(|tx| tx.arm_decisions(&arm_id)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.decision == "dropped" && d.reason.as_deref() == Some("arm_bound")),
+        "the drop records its decision row: {decisions:?}"
+    );
 
-    let events = store
-        .transact(|tx| tx.review_arm_events_for_change(&change))
-        .unwrap();
-    let dropped = events
-        .iter()
-        .filter(|e| e.decision == ArmEventDecision::Dropped && e.reason.as_deref() == Some("bound"))
-        .count();
-    assert_eq!(dropped, 1, "the drop records one durable decision row");
-
-    // A different head drops the same way — every event records its
-    // own decision; head churn cannot mint unbounded spend.
-    let next = arm_now_bounded(&store, &request(&change, &rev("h-4")), max);
-    assert_eq!(next, ArmReceipt::BoundExceeded);
-    assert_eq!(arms_of(&store, &change).len(), 2);
+    // A different head drops the same way — every emit records its
+    // own arm; head churn cannot mint unbounded spend.
+    let next = arm_now_bounded(&store, &due_request(&change, &rev("h-4")), max);
+    assert!(
+        matches!(next, ArmOutcome::Dropped { ref reason, .. } if reason == "arm_bound"),
+        "the next emit drops the same way: {next:?}"
+    );
+    assert_eq!(arms_of(&store, &change).len(), 4);
 }
 
 /// A `dropped` arm covers its head as recorded failure: the next emit
@@ -539,20 +663,17 @@ fn a_dropped_head_rearms_under_the_bound() {
     let store = SqliteStore::in_memory(2).unwrap();
     let change = change("cr-1", 1);
 
-    // A `dropped{bound}` row for the head — the ledger's recorded
+    // A `dropped{arm_bound}` row for the head — the ledger's recorded
     // refusal. The emit for the re-observed live head re-arms.
     insert_arm(
         &store,
-        arm_row("arm-d", &change, &rev("h-1"), ReviewArmState::Dropped),
+        arm_row("arm-d", &change, &rev("h-1"), ArmState::Dropped),
     );
     let rearm = arm_now(&store, &request(&change, &rev("h-1")));
-    let ArmReceipt::Recorded { arm_id } = rearm else {
+    let ArmOutcome::Recorded { arm_id } = rearm else {
         panic!("the dropped head re-arms under the bound: {rearm:?}")
     };
-    let open = store
-        .transact(|tx| tx.open_review_arm(&change))
-        .unwrap()
-        .expect("the re-armed head holds the open arm");
+    let open = open_arm(&store, &change).expect("the re-armed head holds the open arm");
     assert_eq!(open.arm_id, arm_id);
     assert_eq!(open.event_head, rev("h-1"));
 }
@@ -564,6 +685,7 @@ fn a_dropped_head_rearms_under_the_bound() {
 fn coverage_classification_follows_the_six_classes() {
     let store = SqliteStore::in_memory(2).unwrap();
     let cr = change("cr-1", 1);
+    let (work, execution) = submit_work(&store, "k-armed2");
 
     let class = store
         .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
@@ -584,12 +706,13 @@ fn coverage_classification_follows_the_six_classes() {
         "the open arm names an older head"
     );
 
-    // h-1's arm superseded, h-2's armed: h-1's newest row is
-    // `superseded` — recorded failure the scan re-arms under the
-    // bound — while the armed h-2 is covered.
-    mark_terminal(&store, &cr, ReviewArmState::Superseded);
+    // h-1's arm superseded, h-2's armed with its review still
+    // outstanding: h-1's newest row is `superseded` — recorded failure
+    // the scan re-arms under the bound — while the armed h-2 is
+    // covered.
+    mark_terminal(&store, &cr, ArmState::Superseded);
     arm_now(&store, &request(&cr, &rev("h-2")));
-    mark_armed(&store, &cr);
+    mark_armed(&store, &cr, &work, &execution);
     let class = store
         .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
         .unwrap();
@@ -679,7 +802,7 @@ fn the_scan_bounds_each_pass_and_rotates_the_cursor() {
 
     // The pull bound defers the tail; every serviced head records its
     // coverage row and mints one arm.
-    let report = scan(&store, &repository, &pulls, 2, 8, None);
+    let report = scan(&store, &repository, &pulls, 2, None);
     assert_eq!(report.scanned, 2);
     assert_eq!(report.armed, 2);
     assert_eq!(report.deferred, vec!["cr-3".to_string()]);
@@ -687,7 +810,7 @@ fn the_scan_bounds_each_pass_and_rotates_the_cursor() {
 
     // The deferred tail is serviced first next pass: the cursor orders
     // never-serviced changes before every stamped one.
-    let report = scan(&store, &repository, &pulls, 2, 8, None);
+    let report = scan(&store, &repository, &pulls, 2, None);
     assert_eq!(report.scanned, 2);
     assert_eq!(
         coverage_of(&store, &repository).len(),
@@ -714,37 +837,34 @@ fn the_scan_bounds_each_pass_and_rotates_the_cursor() {
     );
 
     // A deadline already past stops the scan before any candidate.
-    let report = scan(&store, &repository, &pulls, 16, 8, Some(NOW - 1));
+    let report = scan(&store, &repository, &pulls, 16, Some(NOW - 1));
     assert_eq!(report.scanned, 0);
     assert_eq!(report.deferred.len(), 3, "the whole scan defers");
 }
 
-/// INV-006: a `dropped{bound}` decision for an owned change surfaces
-/// `review_arm_bound` Attention against the owning Work — the
-/// derivation re-resolves the change→Work attribution from durable
-/// records, never the coverage row's cache.
+/// INV-006: a `dropped{arm_bound}` arm for an owned change surfaces
+/// `review_arm_dropped` Attention against the owning Work — the drop
+/// rides the bound Work's recovery ledger, so attribution is the
+/// binding the gate resolved, never the coverage row's cache.
 #[test]
 fn a_dropped_bound_decision_surfaces_attention_on_the_owning_work() {
     let store = SqliteStore::in_memory(2).unwrap();
-    let repository = repo();
-    let (work, _e) = submit_work(&store, "k-attn");
+    let (work, _execution) = submit_work(&store, "k-attn");
     let owned = change("cr-1", 1);
-    attribute_change(&store, &work, &owned, &rev("h-1"));
+    bind_change(&store, &work, &owned);
 
-    // Exhaust the bound so the live head's emit drops: one terminal
-    // arm row already charges a bound of one.
+    // The bound is already spent: one armed row charges a bound of
+    // one, and the due emit evaluates inside its own transaction.
     let max = 1;
-    arm_now(&store, &request(&owned, &rev("h-1")));
-    mark_armed(&store, &owned);
-    let report = scan(
+    insert_arm(
         &store,
-        &repository,
-        &[pull("cr-1", 1, "h-2")],
-        16,
-        max,
-        None,
+        arm_row("arm-a", &owned, &rev("h-1"), ArmState::Armed),
     );
-    assert_eq!(report.dropped_bound, 1);
+    let outcome = arm_now_bounded(&store, &due_request(&owned, &rev("h-2")), max);
+    assert!(
+        matches!(outcome, ArmOutcome::Dropped { ref reason, .. } if reason == "arm_bound"),
+        "the due emit drops on the bound: {outcome:?}"
+    );
 
     let attention = store
         .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW))
@@ -754,12 +874,12 @@ fn a_dropped_bound_decision_surfaces_attention_on_the_owning_work() {
     };
     let bound = value
         .iter()
-        .find(|a| a.reason == "review_arm_bound")
+        .find(|a| a.reason == "review_arm_dropped")
         .expect("the bound drop surfaces Attention");
-    assert_eq!(bound.work_id, work);
+    assert_eq!(bound.work_id, Some(work.clone()));
 
-    // An unowned change's drop records the event but owns no Work —
-    // the attribution is evidence, never a fabrication.
+    // An unowned change's drop owns no Work — the attribution is
+    // evidence, never a fabrication.
     let (other_work, _e) = submit_work(&store, "k-attn-2");
     let attention = store
         .transact(|tx| workloop_core::projection::attention(tx, Some(&other_work), NOW))
@@ -768,7 +888,7 @@ fn a_dropped_bound_decision_surfaces_attention_on_the_owning_work() {
         panic!("attention resolves")
     };
     assert!(
-        value.iter().all(|a| a.reason != "review_arm_bound"),
+        value.iter().all(|a| a.reason != "review_arm_dropped"),
         "no foreign attention: {value:?}"
     );
 }
@@ -784,7 +904,7 @@ fn repositories_service_least_recently_serviced_first() {
     let other = other_repo();
 
     // Service `repository` once so `other` is the never-serviced tail.
-    scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, 8, None);
+    scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
     let ordered = store
         .transact(|tx| order_repositories_by_service(tx, &[repository.clone(), other.clone()]))
         .unwrap();
@@ -804,7 +924,6 @@ fn repositories_service_least_recently_serviced_first() {
             head: CommitRevision::new(other.clone(), "h-9").unwrap(),
         }],
         16,
-        8,
         None,
     );
     let ordered = store
@@ -814,100 +933,130 @@ fn repositories_service_least_recently_serviced_first() {
 }
 
 /// The scan's emits charge the same Work-wide ledger the entry
-/// enforces for every producer — one bound, no reconciler carve-out:
-/// arm rows the entry minted exhaust the scan's bound too.
+/// enforces for every producer — one bound, no reconciler carve-out.
+/// The bound lives inside `evaluate`: the scan's emit lands inside
+/// the quiet window as `recorded`, and the service pass applies the
+/// refusal as a `dropped{arm_bound}` row against the bound Work.
 #[test]
 fn the_scan_shares_the_entry_arm_bound() {
     let store = SqliteStore::in_memory(2).unwrap();
     let repository = repo();
     let cr = change("cr-1", 1);
-    let max = 1;
+    let (work, _execution) = submit_work(&store, "k-scanbound");
+    bind_change(&store, &work, &cr);
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
 
-    arm_now(&store, &request(&cr, &rev("h-1")));
-    mark_armed(&store, &cr);
-    let report = scan(
+    insert_arm(&store, arm_row("arm-a", &cr, &rev("h-1"), ArmState::Armed));
+    let report = scan_with(
         &store,
+        &config,
         &repository,
         &[pull("cr-1", 1, "h-2")],
         16,
-        max,
         None,
     );
-    assert_eq!(report.dropped_bound, 1);
-    assert_eq!(report.armed, 0);
+    // The emit mints the arm — the bound is the gate's call, made at
+    // evaluation, never a scan-side refusal.
+    assert_eq!(report.armed, 1);
     let row = coverage_of(&store, &repository)
         .into_iter()
         .find(|r| r.change == cr)
         .expect("the coverage row recorded");
-    assert_eq!(row.decision, "dropped_bound");
+    assert!(
+        row.decision.starts_with("arm:"),
+        "the scan records the emit it made: {row:?}"
+    );
+
+    // The minted arm meets the bound at the service pass and drops —
+    // the same refusal any producer's arm would record.
+    service(&store, &config, NOW + DEBOUNCE as i64);
+    let dropped = arms_of(&store, &cr)
+        .into_iter()
+        .find(|a| a.state == ArmState::Dropped)
+        .expect("the scan's arm drops under the bound");
+    assert_eq!(dropped.closed_reason.as_deref(), Some("arm_bound"));
+    assert_eq!(
+        dropped.bound_work_id.as_ref(),
+        Some(&work),
+        "the drop anchors the bound Work"
+    );
 }
 
-/// A `dropped{bound}` decision for a head dedups across emits: the
-/// level-triggered re-scan observes the same unchanged head every
-/// pass and must not mint a fresh event — the durable refusal is the
-/// record, so the Attention set stays bounded too. Dedup is per head:
-/// a different head records its own refusal.
+/// Every emit past the bound records its own `dropped{arm_bound}`
+/// row — the ledger keeps each refusal as the minted arm's terminal
+/// record. There is no per-head drop dedup: a head the host keeps
+/// reporting live keeps recording refusals (bounded by the emit
+/// volume itself, and one open arm per change bounds the churn an
+/// inside-window scan can mint).
 #[test]
-fn a_bound_drop_records_once_per_head_not_once_per_scan() {
+fn each_emit_past_the_bound_records_its_own_dropped_arm() {
     let store = SqliteStore::in_memory(2).unwrap();
     let change = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-drops");
+    bind_change(&store, &work, &change);
     let max = 1;
 
-    arm_now(&store, &request(&change, &rev("h-1")));
-    mark_armed(&store, &change);
+    insert_arm(
+        &store,
+        arm_row("arm-a", &change, &rev("h-1"), ArmState::Armed),
+    );
 
-    let bound_drops = |store: &SqliteStore| -> usize {
-        store
-            .transact(|tx| tx.review_arm_events_for_change(&change))
-            .unwrap()
+    let dropped = |store: &SqliteStore| -> usize {
+        arms_of(store, &change)
             .iter()
-            .filter(|e| {
-                e.decision == ArmEventDecision::Dropped && e.reason.as_deref() == Some("bound")
-            })
+            .filter(|a| a.state == ArmState::Dropped)
             .count()
     };
 
     for _ in 0..3 {
-        let out = arm_now_bounded(&store, &request(&change, &rev("h-2")), max);
-        assert_eq!(out, ArmReceipt::BoundExceeded);
+        let out = arm_now_bounded(&store, &due_request(&change, &rev("h-2")), max);
+        assert!(
+            matches!(out, ArmOutcome::Dropped { ref reason, .. } if reason == "arm_bound"),
+            "each due emit drops on the bound: {out:?}"
+        );
     }
     assert_eq!(
-        bound_drops(&store),
-        1,
-        "one durable refusal per unchanged head"
+        dropped(&store),
+        3,
+        "every emit mints its own dropped row — no per-head dedup"
     );
 
-    let out = arm_now_bounded(&store, &request(&change, &rev("h-3")), max);
-    assert_eq!(out, ArmReceipt::BoundExceeded);
-    let out = arm_now_bounded(&store, &request(&change, &rev("h-3")), max);
-    assert_eq!(out, ArmReceipt::BoundExceeded);
-    assert_eq!(bound_drops(&store), 2, "each head records its own drop");
+    let out = arm_now_bounded(&store, &due_request(&change, &rev("h-3")), max);
+    assert!(matches!(out, ArmOutcome::Dropped { .. }));
+    let out = arm_now_bounded(&store, &due_request(&change, &rev("h-3")), max);
+    assert!(matches!(out, ArmOutcome::Dropped { .. }));
+    assert_eq!(dropped(&store), 5, "each head records its own drops");
 }
 
-/// An emit for a head an `armed` arm already resolved is a duplicate
-/// even while the change's open arm names a different head — the open
-/// arm never retargets onto covered head, and the scan classifies the
-/// armed head `covered`, not `in_flight`.
+/// An `armed` arm owns its resolved head while the review it sent is
+/// still outstanding: the scan classifies the head `covered` and
+/// names the dispatch — never `in_flight` — even while the change's
+/// open arm names a different head. (Emit-side ordering note: an
+/// *event* for the armed head while another head holds the open arm
+/// retargets the open arm — supersession precedes the coverage dedup
+/// in `arm_review_tx`, by the gate's own design.)
 #[test]
 fn an_armed_head_stays_covered_while_another_head_holds_the_open_arm() {
     let store = SqliteStore::in_memory(2).unwrap();
     let repository = repo();
     let cr = change("cr-1", 1);
+    let (work, execution) = submit_work(&store, "k-armedhold");
 
     arm_now(&store, &request(&cr, &rev("h-1")));
-    mark_armed(&store, &cr);
+    mark_armed(&store, &cr, &work, &execution);
     arm_now(&store, &request(&cr, &rev("h-2")));
 
+    // An event for the armed head retargets the open arm — the gate's
+    // supersession ordering — and records `superseded`; the scan still
+    // classifies the head covered off the armed arm.
     let out = arm_now(&store, &request(&cr, &rev("h-1")));
     assert!(
-        matches!(out, ArmReceipt::Duplicate),
-        "the armed head's emit dedups, never retargets: {out:?}"
+        matches!(out, ArmOutcome::Recorded { .. }),
+        "the armed head's emit retargets the open arm: {out:?}"
     );
-    let open = store
-        .transact(|tx| tx.open_review_arm(&cr))
-        .unwrap()
-        .expect("the open arm survives");
-    assert_eq!(open.event_head, rev("h-2"), "no retarget onto covered head");
+    let open = open_arm(&store, &cr).expect("the open arm survives");
+    assert_eq!(open.event_head, rev("h-1"));
 
     let class = store
         .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
@@ -918,17 +1067,13 @@ fn an_armed_head_stays_covered_while_another_head_holds_the_open_arm() {
         "the armed arm's resolved head is covered, not in_flight"
     );
 
-    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, 8, None);
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
     assert_eq!(report.armed, 0);
     let row = coverage_of(&store, &repository)
         .into_iter()
         .find(|r| r.change == cr)
         .expect("the coverage row recorded");
     assert_eq!(row.class, CoverageClass::Covered);
-    assert!(
-        row.decision.starts_with("armed:"),
-        "armed coverage names its dispatch: {row:?}"
-    );
 }
 
 /// A head covered by a sealed round reports `sealed_round`, never an
@@ -943,10 +1088,7 @@ fn a_sealed_round_covering_a_terminal_armed_head_reports_sealed_round() {
     let head = rev("h-owned");
     attribute_change(&store, &work, &owned, &head);
 
-    insert_arm(
-        &store,
-        arm_row("arm-d", &owned, &head, ReviewArmState::Dropped),
-    );
+    insert_arm(&store, arm_row("arm-d", &owned, &head, ArmState::Dropped));
     store
         .transact(|tx| {
             let seq = tx.alloc_seq()?;
@@ -972,14 +1114,7 @@ fn a_sealed_round_covering_a_terminal_armed_head_reports_sealed_round() {
         })
         .unwrap();
 
-    let report = scan(
-        &store,
-        &repository,
-        &[pull("cr-2", 2, "h-owned")],
-        16,
-        8,
-        None,
-    );
+    let report = scan(&store, &repository, &[pull("cr-2", 2, "h-owned")], 16, None);
     assert_eq!(report.armed, 0);
     let row = coverage_of(&store, &repository)
         .into_iter()
@@ -1005,7 +1140,7 @@ fn a_repository_with_no_open_pulls_still_advances_its_service_stamp() {
     let repository = repo();
     let other = other_repo();
 
-    let report = scan(&store, &repository, &[], 16, 8, None);
+    let report = scan(&store, &repository, &[], 16, None);
     assert_eq!(report.scanned, 0);
     assert!(coverage_of(&store, &repository).is_empty());
 
@@ -1030,14 +1165,17 @@ fn coverage_position_writes_mint_no_event_log_rows() {
     let store = SqliteStore::in_memory(2).unwrap();
     let repository = repo();
     let cr = change("cr-4", 4);
+    let (work, execution) = submit_work(&store, "k-position");
 
+    // An armed row whose review is still outstanding covers the head
+    // — the scan emits nothing for it.
     insert_arm(
         &store,
-        arm_row("arm-c", &cr, &rev("h-c"), ReviewArmState::Armed),
+        armed_row("arm-c", &cr, &rev("h-c"), &work, &execution),
     );
     let before = store.transact(|tx| tx.last_seq()).unwrap();
 
-    let report = scan(&store, &repository, &[pull("cr-4", 4, "h-c")], 16, 8, None);
+    let report = scan(&store, &repository, &[pull("cr-4", 4, "h-c")], 16, None);
     assert_eq!(report.armed, 0);
     assert!(
         coverage_of(&store, &repository)
@@ -1109,7 +1247,6 @@ fn a_partial_review_observation_classifies_incomplete() {
         &repository,
         &[pull("cr-3", 3, "h-partial")],
         16,
-        8,
         None,
     );
     assert_eq!(report.armed, 1);

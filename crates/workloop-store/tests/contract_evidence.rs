@@ -89,6 +89,7 @@ fn insert_work(work_id: &str) -> Effect {
             approved_spec: 1,
             source_gate: SourceGate::NotApplicable,
             policy: WorkPolicy::default(),
+            provenance: WorkProvenance::Lane,
             created_seq: 0,
             change_binding: None,
         },

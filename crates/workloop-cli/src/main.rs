@@ -204,8 +204,13 @@ enum Commands {
         execution: Option<String>,
     },
     Acknowledge {
-        #[command(flatten)]
-        target: WorkTarget,
+        /// Omit `--work`/`--expected-version` to acknowledge an unbound
+        /// Attention (an `att:arm:` review-arm drop); when one is given
+        /// the other is required — the pair is the Work scope.
+        #[arg(long, requires = "expected_version")]
+        work: Option<String>,
+        #[arg(long, requires = "work")]
+        expected_version: Option<u64>,
         #[arg(long)]
         attention: String,
     },
@@ -854,13 +859,15 @@ fn run(cli: Cli) -> i32 {
             expected_work_version: target.expected_version,
             execution_id: execution.map(ExecutionId),
         })),
-        Commands::Acknowledge { target, attention } => {
-            mutation(request(CommandBody::Acknowledge {
-                work_id: WorkId(target.work),
-                expected_work_version: target.expected_version,
-                attention_id: attention,
-            }))
-        }
+        Commands::Acknowledge {
+            work,
+            expected_version,
+            attention,
+        } => mutation(request(CommandBody::Acknowledge {
+            work_id: work.map(WorkId),
+            expected_work_version: expected_version,
+            attention_id: attention,
+        })),
         Commands::JudgeFindings {
             target,
             head,
@@ -2560,7 +2567,9 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
-            review_arm: Default::default(),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
         }
     }
 
@@ -2916,7 +2925,6 @@ mod tests {
         assert!(err.contains("sandbox primitive"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     /// The adopt binding's change identity is the host's durable native
     /// id verbatim; the display number is explicit metadata supplied
     /// through its own flag — never derived from the id.
@@ -2940,5 +2948,66 @@ mod tests {
         let r = adopt_change_ref("cr-7", None, &repo).unwrap();
         assert_eq!(r.change_request.as_str(), "cr-7");
         assert_eq!(r.display_number, None);
+    }
+
+    /// The work-less ack path (#311 verdict fix): `--attention` alone
+    /// parses to the unbound `(None, None)` scope, and a half-specified
+    /// Work scope is a usage error before the command ever reaches the
+    /// store — the same all-or-nothing rule `decide_acknowledge`
+    /// enforces on the body.
+    #[test]
+    fn acknowledge_parses_the_unbound_scope_and_requires_the_work_pair() {
+        let cli = Cli::try_parse_from(["taisan", "acknowledge", "--attention", "att:arm:a:b:c"])
+            .expect("the work-less acknowledge parses");
+        let Commands::Acknowledge {
+            work,
+            expected_version,
+            attention,
+        } = cli.command
+        else {
+            panic!("acknowledge subcommand")
+        };
+        assert_eq!(work, None);
+        assert_eq!(expected_version, None);
+        assert_eq!(attention, "att:arm:a:b:c");
+
+        for args in [
+            ["taisan", "acknowledge", "--attention", "x", "--work", "w-1"],
+            [
+                "taisan",
+                "acknowledge",
+                "--attention",
+                "x",
+                "--expected-version",
+                "3",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "a half-specified Work scope is a usage error: {args:?}"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "taisan",
+            "acknowledge",
+            "--attention",
+            "x",
+            "--work",
+            "w-1",
+            "--expected-version",
+            "3",
+        ])
+        .expect("the paired Work scope parses");
+        let Commands::Acknowledge {
+            work,
+            expected_version,
+            ..
+        } = cli.command
+        else {
+            panic!("acknowledge subcommand")
+        };
+        assert_eq!(work.as_deref(), Some("w-1"));
+        assert_eq!(expected_version, Some(3));
     }
 }

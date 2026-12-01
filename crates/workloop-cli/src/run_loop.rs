@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use workloop_config::{Installation, LoopConfig, ReconcileSettings, RetentionConfig};
+use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{ExecutionId, ExecutionState, WorkId};
 use workloop_core::observation::HostActionStatus;
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::projection::{self, QueryResult};
-use workloop_core::review_arm::{CoverageReport, ScanBounds};
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::work::{
     WorkloopConfig, consume_due_recovery_intents, dispatch_scan, sweep_scoped,
@@ -332,7 +332,7 @@ impl HostDriver for FixtureGithub {
             clock,
             deadline,
             &reconcile.repositories,
-            &scan_bounds(reconcile, config),
+            &scan_bounds(reconcile),
         )
     }
 }
@@ -390,21 +390,20 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
             clock,
             deadline,
             &reconcile.repositories,
-            &scan_bounds(reconcile, config),
+            &scan_bounds(reconcile),
         )
     }
 }
 
 /// The reconciler's §6 bounds, projected from the validated
-/// installation settings. The per-change arm bound is the single D7
-/// `review_arm.max_arms_per_change` — the Work-wide ledger's own
-/// configured bound, so the scan's re-arms charge exactly what
-/// webhook and lane producers are charged.
-fn scan_bounds(reconcile: &ReconcileSettings, config: &WorkloopConfig) -> ScanBounds {
+/// installation settings. The per-change arm bound is not a scan
+/// bound: `arm_review` charges the gate's own D7
+/// `policy.max_review_arms_per_change`, so the scan's re-arms pay
+/// exactly what webhook and lane producers are charged.
+fn scan_bounds(reconcile: &ReconcileSettings) -> ScanBounds {
     ScanBounds {
         max_repositories_per_tick: reconcile.max_repositories_per_tick,
         max_pulls_per_repository: reconcile.max_pulls_per_repository,
-        max_arms_per_change: config.review_arm.max_arms_per_change,
     }
 }
 
@@ -1064,19 +1063,51 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else {
             let now = clock();
-            let result = sweep_scoped(pass.store, pass.config, now, scope);
+            // The deferred-arm bounded revisit rides this phase (D4):
+            // `service_review_arms` is the no-event fallback that
+            // releases or drops deferrals the assessment path did not
+            // already re-evaluate this pass.
+            let result = sweep_scoped(pass.store, pass.config, now, scope).and_then(|r| {
+                workloop_core::arm::service_review_arms(
+                    pass.store,
+                    pass.config,
+                    now,
+                    &mut *clock,
+                    Some(deadline),
+                    scope,
+                )
+                .map(|arms| (r, arms))
+            });
             push!(match result {
-                Ok(r) => {
+                Ok((r, arms)) => {
                     let mut p = PhaseReport::completed(name);
-                    p.processed = r.examined;
+                    p.processed = r.examined + arms.scanned as usize;
                     p.held = r
                         .conflicts
                         .iter()
                         .map(|id| format!("{}:sweep_conflict", id.0))
+                        .chain(
+                            arms.failed_ids
+                                .iter()
+                                .map(|id| format!("{id}:arm_eval_failed")),
+                        )
                         .collect();
                     p.reason = Some(format!(
-                        "stops_recorded={} terminal_failures={} completed={}",
-                        r.stops_recorded, r.terminal_failures, r.completed
+                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{})",
+                        r.stops_recorded,
+                        r.terminal_failures,
+                        r.completed,
+                        arms.scanned,
+                        arms.armed,
+                        arms.deferred,
+                        arms.dropped,
+                        arms.skipped,
+                        arms.failed_ids.len(),
+                        if arms.deferred_scan {
+                            " cut=tick.deadline"
+                        } else {
+                            ""
+                        }
                     ));
                     p
                 }
@@ -1394,14 +1425,15 @@ fn outbox_held(reconciled: &ReconcileReport, applied: &OutboxReport) -> (Vec<Str
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use workloop_core::arm::{ArmSource, ArmState};
     use workloop_core::command::*;
+    use workloop_core::coverage::CoverageClass;
     use workloop_core::domain::*;
     use workloop_core::identity::*;
     use workloop_core::observation::{
         ArtifactFact, BranchState, CheckConclusion, Completeness, HostActionStatus, IssueState,
         NormalizedEffectFact, Observation, ObservationFact, ProcessStateFact,
     };
-    use workloop_core::review_arm::{ArmSource, CoverageClass, ReviewArmState};
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
     use workloop_github::api::{
@@ -1415,6 +1447,9 @@ mod tests {
     fn config() -> WorkloopConfig {
         WorkloopConfig {
             placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
             host: workloop_core::work::HostTemplate {
                 adapter: AdapterId::trusted("fixture"),
                 repository: RepositoryRef::new(
@@ -1448,7 +1483,6 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
-            review_arm: Default::default(),
         }
     }
 
@@ -1724,6 +1758,99 @@ mod tests {
             execution(&store, &execution_id).state,
             ExecutionState::Queued,
             "a deadline never admits new work; the item waits for the next pass"
+        );
+    }
+
+    #[test]
+    fn a_failed_review_arm_is_named_in_the_sweep_report() {
+        use workloop_core::arm::{
+            ArmOutcome, ArmRequest, ArmSource, BindingProvenance, ChangeBinding, arm_review,
+        };
+        let store = SqliteStore::in_memory(2).unwrap();
+        // A binding whose Work points at a spec revision that was never
+        // written — the arm's evaluation fails inside phase 5, is
+        // isolated to that arm, and surfaces by id in the report.
+        let (work, execution) = submit(&store, "k-broken-arm");
+        store
+            .transact(|tx| {
+                let mut e = tx.execution(&execution)?.unwrap();
+                e.state = ExecutionState::Failed;
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&work)?.unwrap();
+                w.spec += 1;
+                tx.apply(&Effect::UpdateWork {
+                    work: w,
+                    expected: 1,
+                })
+            })
+            .unwrap();
+        let repo = config().host.repository.clone();
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertChangeBinding {
+                    binding: ChangeBinding {
+                        repository: repo.clone(),
+                        change_request: "cr-broken".into(),
+                        work_id: work.clone(),
+                        target_branch: Some("main".into()),
+                        base: None,
+                        target_revision: None,
+                        provenance: BindingProvenance::Lane,
+                        recorded_seq: seq,
+                    },
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+        let outcome = arm_review(
+            &store,
+            &config(),
+            &ArmRequest {
+                change: ChangeRequestRef {
+                    repository: repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-broken"),
+                    display_number: None,
+                },
+                event_head: CommitRevision::new(repo, "aaa").unwrap(),
+                source: ArmSource::Webhook,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW - 400),
+                source_branch: Some("work/w-broken".into()),
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+            },
+            NOW - 400,
+        )
+        .unwrap();
+        let ArmOutcome::Recorded { arm_id } = outcome else {
+            panic!("the arm must record pending: {outcome:?}")
+        };
+
+        let report = run(&store, &settings(), None, &mut || NOW);
+        let sweep = &report.phases[5];
+        assert_eq!(sweep.status, "completed", "{:?}", report.phases);
+        assert!(
+            sweep
+                .held
+                .iter()
+                .any(|h| h == &format!("{arm_id}:arm_eval_failed")),
+            "the failed arm must be named in the phase report: {:?}",
+            sweep.held
+        );
+        assert!(
+            sweep.reason.as_deref().unwrap_or("").contains("failed=1"),
+            "the reason must carry the failed count: {:?}",
+            sweep.reason
         );
     }
 
@@ -2290,7 +2417,7 @@ mod tests {
         assert_eq!(arms[0].change, change);
         assert_eq!(arms[0].event_head.object, "head-1");
         assert_eq!(arms[0].source, ArmSource::Reconciler);
-        assert_eq!(arms[0].state, ReviewArmState::Pending);
+        assert_eq!(arms[0].state, ArmState::Pending);
 
         let rows = store
             .transact(|tx| tx.review_coverage(&repository))

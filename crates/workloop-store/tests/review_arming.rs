@@ -1,0 +1,2131 @@
+//! The producer-liveness arming gate (`docs/review-arming.md`, #311):
+//! deferral on a live bound producer, immediate arming on a settled
+//! one, proof-pending `binding_unresolvable` re-resolution, head
+//! supersession, the D4 bounded revisit + drop Attention, the D6 quiet
+//! window, the D7 per-change bound, the D1 reviewer-axis skip, and the
+//! D2 adopted review-only Work.
+
+use std::collections::BTreeSet;
+
+use workloop_core::arm::*;
+use workloop_core::command::*;
+use workloop_core::domain::*;
+use workloop_core::identity::*;
+use workloop_core::observation::*;
+use workloop_core::store::*;
+use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
+use workloop_store::sqlite::SqliteStore;
+
+const NOW: i64 = 1_700_000_000;
+const DEBOUNCE: u64 = 300;
+const REVISIT: u64 = 3600;
+
+fn host() -> HostInstanceId {
+    HostInstanceId::trusted("test-host")
+}
+
+fn repo() -> RepositoryRef {
+    RepositoryRef::new(host(), RepositoryId::trusted("local-repo"))
+}
+
+fn rev(object: &str) -> CommitRevision {
+    CommitRevision::new(repo(), object).unwrap()
+}
+
+fn change() -> ChangeRequestRef {
+    ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    }
+}
+
+fn publisher() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    }
+}
+
+fn config() -> WorkloopConfig {
+    WorkloopConfig {
+        placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: REVISIT,
+        review_arm_debounce_seconds: DEBOUNCE,
+        host: HostTemplate {
+            adapter: AdapterId::trusted("fixture"),
+            repository: repo(),
+            contract_version: 1,
+            actors: vec![RoleBinding {
+                role: ActorRole::Publication,
+                actor: publisher(),
+                credential_ref: CredentialRef::trusted("cred-publication"),
+            }],
+        },
+        declared_capabilities: BTreeSet::from([
+            HostCapability::RepositoryRead,
+            HostCapability::PushRef,
+            HostCapability::ChangeRequestCreate,
+            HostCapability::ChangeRequestRead,
+            HostCapability::ChangeRequestUpdate,
+            HostCapability::ChecksRead,
+            HostCapability::ReviewFindingsRead,
+        ]),
+        lanes: LanePolicy::default(),
+        required_checks: vec![],
+        allowed_effects: AllowedEffects {
+            workspace_write: true,
+            host_write: true,
+            network: false,
+        },
+        budget: ExecutionBudget::default(),
+        policy: WorkPolicy::default(),
+    }
+}
+
+fn store() -> SqliteStore {
+    SqliteStore::in_memory(1).unwrap()
+}
+
+/// A lane Work whose bound Execution starts `queued`.
+fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let decision = handle_command(
+        store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Submit {
+                intent: "change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = decision
+    else {
+        panic!("submit must succeed: {decision:?}")
+    };
+    (work, execution_id)
+}
+
+fn set_execution_state(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    from: ExecutionState,
+    to: ExecutionState,
+) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            execution.state = to;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+}
+
+/// The durable lane binding a committed `open_change_request` receipt
+/// writes: `(repository, change) -> work`.
+fn bind_change(store: &SqliteStore, work_id: &WorkId) {
+    bind_change_for(store, work_id, change().change_request.as_str());
+}
+
+fn bind_change_for(store: &SqliteStore, work_id: &WorkId, change_request: &str) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: change_request.to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// Mark a recorded Invocation resolved — the producing writer is no
+/// longer live.
+fn settle_invocation(store: &SqliteStore, execution_id: &ExecutionId, id: &str) {
+    store
+        .transact(|tx| {
+            let mut invocation = tx
+                .invocations_for_execution(execution_id)?
+                .into_iter()
+                .find(|i| i.id.0 == id)
+                .expect("invocation exists");
+            invocation.state = InvocationState::Done;
+            tx.apply(&Effect::UpdateInvocation {
+                invocation,
+                expected_state: InvocationState::Running,
+            })
+        })
+        .unwrap();
+}
+
+fn insert_invocation(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    id: &str,
+    role: InvocationRole,
+    state: InvocationState,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(id.into()),
+                    request_id: format!("{}:{id}", execution_id.0),
+                    execution_id: execution_id.clone(),
+                    role,
+                    state,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+}
+
+fn insert_intent(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    action: HostAction,
+    status: HostActionStatus,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action,
+                    payload_digest: format!("digest-{action_id}"),
+                    status,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+}
+
+fn request(source_branch: Option<&str>, head: &str) -> ArmRequest {
+    ArmRequest {
+        change: change(),
+        event_head: rev(head),
+        source: ArmSource::Webhook,
+        author: Some("human-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: source_branch.map(str::to_string),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+    }
+}
+
+fn open_arm(store: &SqliteStore) -> Option<ReviewArm> {
+    store
+        .transact(|tx| tx.open_arm(&repo(), change().change_request.as_str()))
+        .unwrap()
+}
+
+fn decisions(store: &SqliteStore, arm_id: &str) -> Vec<ArmDecision> {
+    store.transact(|tx| tx.arm_decisions(arm_id)).unwrap()
+}
+
+/// The arm waits out the quiet window, then the service pass evaluates it.
+fn service(store: &SqliteStore, at: i64) -> ArmServiceReport {
+    service_with(store, &config(), at)
+}
+
+fn service_with(store: &SqliteStore, config: &WorkloopConfig, at: i64) -> ArmServiceReport {
+    service_review_arms(store, config, at, &mut || at, None, None).unwrap()
+}
+
+fn service_scoped(store: &SqliteStore, scope: &WorkId, at: i64) -> ArmServiceReport {
+    service_review_arms(store, &config(), at, &mut || at, None, Some(scope)).unwrap()
+}
+
+fn arm_for(store: &SqliteStore, change_request: &str) -> Option<ReviewArm> {
+    store
+        .transact(|tx| tx.open_arm(&repo(), change_request))
+        .unwrap()
+}
+
+/// The newest arm for a change regardless of state — `open_arm` only
+/// sees pending/deferred arms.
+fn arm_latest(store: &SqliteStore, change_request: &str) -> Option<ReviewArm> {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change_request)?
+                .into_iter()
+                .last())
+        })
+        .unwrap()
+}
+
+fn arms_for_change(store: &SqliteStore) -> Vec<ReviewArm> {
+    store
+        .transact(|tx| tx.arms_for_change(&repo(), change().change_request.as_str()))
+        .unwrap()
+}
+
+// --- AC: no bound live producer arms immediately -------------------------
+
+#[test]
+fn an_arm_with_no_bound_live_producer_arms_after_the_quiet_window() {
+    let store = store();
+    let (work, execution) = submit(&store, "a");
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    bind_change(&store, &work);
+
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-other"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    // D6: the quiet window holds the fresh arm pending — nothing mints.
+    let ArmOutcome::Recorded { arm_id } = outcome else {
+        panic!("fresh arm must record pending, got {outcome:?}")
+    };
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.arm_id, arm_id);
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(arm.resolved_head, Some(rev("aaa")));
+    // A Review request was minted under the bound waiting Execution (D3).
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.execution_id == execution),
+        "a Review request must be minted: {requests:?}"
+    );
+    let reasons: Vec<String> = decisions(&store, &arm_id)
+        .iter()
+        .map(|d| d.decision.clone())
+        .collect();
+    let reasons: Vec<&str> = reasons.iter().map(String::as_str).collect();
+    assert!(reasons.contains(&"recorded") && reasons.contains(&"armed"));
+}
+
+// --- AC: a bound live producer defers, and releases on settle ------------
+
+#[test]
+fn an_arm_defers_while_the_bound_producer_is_live_and_releases_on_settle() {
+    let store = store();
+    let (work, execution) = submit(&store, "b");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Running,
+    );
+    insert_invocation(
+        &store,
+        &execution,
+        "coding-1",
+        InvocationRole::Coding,
+        InvocationState::Running,
+    );
+
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::ProducerLive));
+    assert_eq!(arm.bound_work_id.as_ref(), Some(&work));
+
+    // The producer settles into `waiting` with its writer resolved;
+    // the next service pass releases the arm against the verified
+    // live head.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Running,
+        ExecutionState::Waiting,
+    );
+    settle_invocation(&store, &execution, "coding-1");
+    let report = service(&store, NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(report.armed, 1);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let ds: Vec<String> = decisions(&store, &arm.arm_id)
+        .iter()
+        .map(|d| d.decision.clone())
+        .collect();
+    let ds: Vec<&str> = ds.iter().map(String::as_str).collect();
+    assert!(ds.contains(&"deferred") && ds.contains(&"released") && ds.contains(&"armed"));
+}
+
+// --- AC: release binds the verified live head, not the deferred sha ------
+
+#[test]
+fn a_released_arm_binds_the_newest_observed_head_only() {
+    let store = store();
+    let (work, execution) = submit(&store, "c");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Running,
+    );
+    insert_invocation(
+        &store,
+        &execution,
+        "coding-1",
+        InvocationRole::Coding,
+        InvocationState::Running,
+    );
+
+    arm_review(&store, &config(), &request(None, "old-head"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(open_arm(&store).unwrap().state, ArmState::Deferred);
+
+    // A newer head supersedes the deferred arm's recorded head in place.
+    let outcome = arm_review(&store, &config(), &request(None, "new-head"), NOW + 10).unwrap();
+    assert!(matches!(
+        outcome,
+        ArmOutcome::Deferred { .. } | ArmOutcome::Recorded { .. }
+    ));
+
+    // The verified live head also advances by host observation.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: Some(execution.clone()),
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("new-head"),
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Running,
+        ExecutionState::Waiting,
+    );
+    settle_invocation(&store, &execution, "coding-1");
+    service(&store, NOW + DEBOUNCE as i64 + 30);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(
+        arm.resolved_head,
+        Some(rev("new-head")),
+        "the released arm must bind the newest head only"
+    );
+}
+
+// --- AC: binding_unresolvable is proof-pending, never a silent deferral --
+
+#[test]
+fn an_unresolvable_binding_defers_with_reason_and_re_resolves_on_the_binding_write() {
+    let store = store();
+    let (work, execution) = submit(&store, "d");
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    // No binding yet; the lane's open intent is still outstanding — the
+    // publish→bind race is plausible, so the arm is proof-pending.
+    insert_intent(
+        &store,
+        &work,
+        "open-1",
+        HostAction::OpenChangeRequest {
+            source_branch: "work/w-unknown".into(),
+            target_branch: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+        },
+        HostActionStatus::Pending,
+    );
+
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-unknown"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::BindingUnresolvable));
+    let all = decisions(&store, &arm.arm_id);
+    let deferred = all
+        .iter()
+        .find(|d| d.decision == "deferred")
+        .expect("the deferral must record a decision");
+    assert_eq!(deferred.reason.as_deref(), Some("binding_unresolvable"));
+    assert_eq!(deferred.source, ArmSource::Webhook);
+
+    // The binding write lands (the open receipt applied) — the next
+    // pass resolves the arm against the now-bound Work.
+    bind_change(&store, &work);
+    insert_intent(
+        &store,
+        &work,
+        "open-2",
+        HostAction::OpenChangeRequest {
+            source_branch: format!("work/{}", work.0),
+            target_branch: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+        },
+        HostActionStatus::Applied,
+    );
+    service(&store, NOW + DEBOUNCE as i64 + 10);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(arm.bound_work_id.as_ref(), Some(&work));
+}
+
+// --- AC: a dead/unknowable producer cannot hold a deferral forever -------
+
+#[test]
+fn an_uncertain_deferral_past_the_revisit_bound_drops_with_attention() {
+    let store = store();
+    let (work, execution) = submit(&store, "e");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Uncertain,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::ProducerLive));
+
+    // Still unknowable past the revisit bound: D4 drops with a reason
+    // and the bound Work's recovery ledger carries the Attention record.
+    let report = service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    assert_eq!(report.dropped, 1);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Dropped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("producer_unknown"));
+    let recovery = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        recovery
+            .iter()
+            .any(|d| d.classification == "review_arm_dropped:producer_unknown"),
+        "the dropped arm must record on the bound Work's ledger: {recovery:?}"
+    );
+    // The projection derives the named Attention for the bound Work.
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 10000))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().any(|v| v.reason == "review_arm_dropped"),
+        "the dropped arm must surface as Attention: {views:?}"
+    );
+}
+
+// --- D6: the quiet window defers dispatch ---------------------------------
+
+#[test]
+fn a_fresh_arm_stays_pending_inside_the_quiet_window() {
+    let store = store();
+    let (work, execution) = submit(&store, "f");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    // Inside the window the service pass must not evaluate the arm.
+    let report = service(&store, NOW + DEBOUNCE as i64 - 1);
+    assert_eq!(report.scanned, 0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.armed, 1);
+}
+
+// --- D1: a devin-only reviewer axis never arms ----------------------------
+
+#[test]
+fn a_devin_only_reviewer_axis_records_the_axis_skip() {
+    let store = store();
+    let (work, _execution) = submit(&store, "g");
+    bind_change(&store, &work);
+    let mut config = config();
+    config.reviewer = workloop_core::stage::Reviewer::Devin;
+
+    let outcome = arm_review(&store, &config, &request(None, "aaa"), NOW).unwrap();
+    let ArmOutcome::Skipped { reason, .. } = outcome else {
+        panic!("devin axis must skip: {outcome:?}")
+    };
+    assert_eq!(reason, "reviewer_axis");
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// --- D7: bounded review spend per change ---------------------------------
+
+#[test]
+fn the_per_change_arm_bound_drops_further_arms() {
+    let store = store();
+    let (work, execution) = submit(&store, "h");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+
+    arm_review(&store, &config, &request(None, "aaa"), NOW).unwrap();
+    service_with(&store, &config, NOW + DEBOUNCE as i64);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+
+    let all_arms = store
+        .transact(|tx| tx.arms_for_change(&repo(), change().change_request.as_str()))
+        .unwrap();
+    assert_eq!(
+        all_arms
+            .iter()
+            .filter(|a| a.state == ArmState::Armed)
+            .count(),
+        1,
+        "one armed arm must charge the bound: {all_arms:?}"
+    );
+    // A second, newer head would spend arm two — the bound refuses it.
+    let outcome = arm_review(&store, &config, &request(None, "bbb"), NOW + 100).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service_with(&store, &config, NOW + 100 + DEBOUNCE as i64);
+    let arm2 = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .last()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        arm2.state,
+        ArmState::Dropped,
+        "arm2 must drop under the per-change bound, got {:?} hold={:?}",
+        arm2.state,
+        arm2.hold_reason
+    );
+    assert_eq!(arm2.closed_reason.as_deref(), Some("arm_bound"));
+}
+
+// --- D2: a positively unowned change adopts a review-only Work ------------
+
+#[test]
+fn a_foreign_change_adopts_a_review_only_work_and_arms() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+
+    let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let bound = arm
+        .bound_work_id
+        .expect("the adopted binding records a work");
+    let work = store
+        .transact(|tx| tx.work(&bound))
+        .unwrap()
+        .expect("adopted work exists");
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("adopted binding exists");
+    assert_eq!(binding.provenance, BindingProvenance::Adopted);
+    assert_eq!(binding.base, Some(rev("base-0")));
+    assert_eq!(binding.target_revision, Some(rev("main-tip")));
+    // The review vehicle dispatched under the adopted Work.
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == bound),
+        "the adopted review must mint a Review request: {requests:?}"
+    );
+}
+
+#[test]
+fn a_foreign_change_without_base_evidence_is_a_capability_skip() {
+    let store = store();
+    // No base revision: the adopted review could never prove its diff —
+    // a recorded capability skip, not a deferral.
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contributor/feature"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("capability"));
+}
+
+// --- Idempotent delivery --------------------------------------------------
+
+#[test]
+fn a_repeated_delivery_is_a_recorded_duplicate() {
+    let store = store();
+    let (work, execution) = submit(&store, "i");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    let mut req = request(None, "aaa");
+    req.delivery = Some(DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: "delivery-1".into(),
+    });
+
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    let outcome = arm_review(&store, &config(), &req, NOW + 1).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Duplicate { .. }));
+}
+
+// --- The timed sweep honors the tick deadline mid-scan -------------------
+
+#[test]
+fn a_mid_scan_deadline_stops_the_arm_sweep() {
+    let store = store();
+    // Two open arms on distinct changes, both past the quiet window.
+    let mut second = request(Some("work/w-b"), "aaa");
+    second.change.change_request = ChangeRequestId::trusted("cr-2");
+    for req in [request(Some("work/w-a"), "aaa"), second] {
+        arm_review(&store, &config(), &req, NOW).unwrap();
+    }
+    // The deadline lands between items: the first arm evaluates, the
+    // second stays pending, and the report marks the cut.
+    let base = NOW + DEBOUNCE as i64;
+    let mut ticks = [base, base + 100].into_iter();
+    let mut clock = move || ticks.next().unwrap_or(base + 100);
+    let report =
+        service_review_arms(&store, &config(), base, &mut clock, Some(base + 50), None).unwrap();
+    assert!(
+        report.deferred_scan,
+        "a mid-scan deadline cut must be reported: {report:?}"
+    );
+    assert_eq!(report.scanned, 1);
+    assert_eq!(arm_for(&store, "cr-1").unwrap().state, ArmState::Deferred);
+    assert_eq!(
+        arm_for(&store, "cr-2").unwrap().state,
+        ArmState::Pending,
+        "the unvisited tail must wait for the next pass"
+    );
+}
+
+// --- A failing arm cannot abort the timed sweep --------------------------
+
+#[test]
+fn a_failing_arm_does_not_abort_the_service_pass() {
+    let store = store();
+    // A binding whose Work points at a spec revision that was never
+    // written: dispatch on its terminal bound Execution errors
+    // (`review successor Work has no spec`) mid-evaluation.
+    let (broken_work, broken_execution) = submit(&store, "broken");
+    set_execution_state(
+        &store,
+        &broken_execution,
+        ExecutionState::Queued,
+        ExecutionState::Failed,
+    );
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&broken_work)?.expect("work exists");
+            work.spec += 1;
+            tx.apply(&Effect::UpdateWork { work, expected: 1 })
+        })
+        .unwrap();
+    bind_change(&store, &broken_work);
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-broken"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+
+    // A second, healthy arm on another change.
+    let (good_work, good_execution) = submit(&store, "good");
+    set_execution_state(
+        &store,
+        &good_execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    bind_change_for(&store, &good_work, "cr-2");
+    let mut second = request(Some("work/w-good"), "bbb");
+    second.change.change_request = ChangeRequestId::trusted("cr-2");
+    arm_review(&store, &config(), &second, NOW).unwrap();
+
+    // The corrupt arm's failure rolls back only its own attempt: the
+    // pass completes, the failure is recorded as a deferred decision,
+    // and the healthy arm still arms.
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    let broken = arm_for(&store, "cr-1").unwrap();
+    assert!(
+        broken.state.is_open(),
+        "a failed evaluation leaves the arm open: {:?}",
+        broken.state
+    );
+    assert!(
+        decisions(&store, &broken.arm_id)
+            .iter()
+            .any(|d| d.decision == "deferred" && d.reason.as_deref() == Some("eval_error")),
+        "the failed evaluation must record an eval_error decision"
+    );
+    assert_eq!(
+        arm_latest(&store, "cr-2").unwrap().state,
+        ArmState::Armed,
+        "the failing arm must not take the healthy arm's pass with it"
+    );
+    assert_eq!(report.armed, 1);
+    // Eval failures are surfaced on their own counter, never folded
+    // into the honest-deferral count — the phase report names them.
+    assert_eq!(report.deferred, 0);
+    assert_eq!(report.failed_ids, vec![broken.arm_id.clone()]);
+}
+
+// --- D4: an unbound drop still reaches the operator ------------------------
+
+#[test]
+fn an_unbound_drop_surfaces_in_the_global_attention_scan() {
+    let store = store();
+    // A lane-plausible branch whose binding never lands — D4 drops it
+    // past the revisit bound with no Work to anchor a ledger record.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-foreign"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::BindingUnresolvable));
+
+    let report = service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    assert_eq!(report.dropped, 1);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Dropped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("binding_unresolvable"));
+
+    // The global attention scan carries the standing arm record.
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, None, NOW + 10000))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    let item = views
+        .iter()
+        .find(|v| v.reason == "review_arm_dropped")
+        .unwrap_or_else(|| panic!("the unbound drop must surface as Attention: {views:?}"));
+    assert!(item.work_id.is_none());
+    assert!(item.attention_id.contains(&arm.arm_id));
+}
+
+// --- Armed-arm coverage: an outstanding review covers, a discharged one re-arms ---
+
+#[test]
+fn an_armed_review_that_resolved_without_a_complete_round_re_arms() {
+    let store = store();
+    let (work, execution) = submit(&store, "cov-1");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // While the minted request is still pending, a same-head re-emit
+    // dedups to covered.
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 5).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "an outstanding armed review must cover its head: {outcome:?}"
+    );
+
+    // The review resolved without a sealed round: request consumed,
+    // invocation done, execution back to waiting.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+
+    // The head is uncovered again: a re-emit records a fresh arm and
+    // the next pass re-arms it — §6's bounded re-arm for `failed`
+    // coverage.
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 10).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "a discharged armed review must not cover its head: {outcome:?}"
+    );
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arms = arms_for_change(&store);
+    assert_eq!(arms.last().unwrap().state, ArmState::Armed);
+}
+
+#[test]
+fn a_paused_vehicle_covers_while_live_and_frees_the_head_when_terminal() {
+    let store = store();
+    let (work, execution) = submit(&store, "cov-2");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Paused,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert!(
+        arm.armed_request_id.is_none(),
+        "the paused vehicle records next_role, not a request"
+    );
+
+    // The recorded next_role keeps the head covered while the
+    // Execution lives.
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 5).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "{outcome:?}"
+    );
+
+    // The vehicle dies before the resume dispatches the review — the
+    // head frees and a fresh arm dispatches a successor.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Paused,
+        ExecutionState::Failed,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 10).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_ne!(
+        rearmed.armed_execution_id, arm.armed_execution_id,
+        "the re-arm must mint a successor vehicle"
+    );
+}
+
+#[test]
+fn a_refused_armed_review_frees_the_head_for_rearm() {
+    let store = store();
+    let (work, execution) = submit(&store, "cov-3");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // A dispatch refusal is terminal for the request row: the
+    // supervisor's refuse_dispatch consumes it with no Invocation
+    // ever recorded. The dead vehicle must not cover the head.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Ready,
+        ExecutionState::Paused,
+    );
+
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 5).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "a refused armed review must free its head: {outcome:?}"
+    );
+
+    // The successor re-arms on the next pass.
+    service(&store, NOW + 5 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+}
+
+// --- A re-affirmed deferral writes nothing --------------------------------
+
+#[test]
+fn a_reaffirmed_deferral_writes_nothing() {
+    let store = store();
+    let (work, execution) = submit(&store, "noop");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Running,
+    );
+    insert_invocation(
+        &store,
+        &execution,
+        "coding-1",
+        InvocationRole::Coding,
+        InvocationState::Running,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    let recorded_seq = arm.recorded_seq;
+    let decision_count = decisions(&store, &arm.arm_id).len();
+
+    // Two unrelated observations each re-evaluate the arm inside the
+    // ingest transaction; the re-affirmed hold writes nothing.
+    for i in 0..2 {
+        handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(work.clone()),
+                subject_execution_id: Some(execution.clone()),
+                fact: ObservationFact::ChangeHead {
+                    change: change(),
+                    head: rev("aaa"),
+                },
+                observed_unix_seconds: NOW + 100 + i,
+            },
+            NOW + 100 + i,
+        )
+        .unwrap();
+    }
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(
+        arm.recorded_seq, recorded_seq,
+        "a re-affirmed deferral must not re-stamp the row"
+    );
+    assert_eq!(
+        decisions(&store, &arm.arm_id).len(),
+        decision_count,
+        "a re-affirmed deferral must not append a decision row"
+    );
+
+    // Fresher evidence still re-writes: a newer observed head updates
+    // the arm's resolved head and lands a decision row.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: Some(execution.clone()),
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("bbb"),
+            },
+            observed_unix_seconds: NOW + 200,
+        },
+        NOW + 200,
+    )
+    .unwrap();
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.resolved_head, Some(rev("bbb")));
+    assert_ne!(arm.recorded_seq, recorded_seq);
+    assert!(decisions(&store, &arm.arm_id).len() > decision_count);
+}
+
+// --- A delayed emit never rewinds the open arm -----------------------------
+
+#[test]
+fn a_delayed_emit_for_an_older_head_never_retargets_the_open_arm() {
+    let store = store();
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    // A newer head retargets the open arm in place; its stamp anchors
+    // the quiet window.
+    let mut newer = request(None, "bbb");
+    newer.emitted_at_unix_seconds = Some(NOW + 10);
+    let outcome = arm_review(&store, &config(), &newer, NOW + 10).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.event_head, rev("bbb"));
+    assert_eq!(arm.last_head_update_unix_seconds, NOW + 10);
+
+    // The delayed event for the older head — emitted before the
+    // retarget, delivered after — is evidence for its own revision: a
+    // `stale` decision, never a head rewind or a window re-anchor.
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 20).unwrap();
+    let ArmOutcome::Stale { arm_id } = outcome else {
+        panic!("a delayed older-head emit must be stale: {outcome:?}")
+    };
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.arm_id, arm_id);
+    assert_eq!(
+        arm.event_head,
+        rev("bbb"),
+        "the stale emit must not rewind the recorded head"
+    );
+    assert_eq!(
+        arm.last_head_update_unix_seconds,
+        NOW + 10,
+        "the stale emit must not re-anchor the quiet window"
+    );
+    let ds: Vec<String> = decisions(&store, &arm_id)
+        .iter()
+        .map(|d| d.decision.clone())
+        .collect();
+    assert!(
+        ds.contains(&"stale".to_string()),
+        "the stale emit must record its own decision row: {ds:?}"
+    );
+}
+
+// --- Ingest boundary guards ------------------------------------------------
+
+#[test]
+fn an_event_head_naming_a_foreign_repository_is_rejected() {
+    let store = store();
+    let mut req = request(None, "aaa");
+    req.event_head = CommitRevision::new(
+        RepositoryRef::new(host(), RepositoryId::trusted("other-repo")),
+        "aaa",
+    )
+    .unwrap();
+    let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+    let ArmOutcome::Rejected { .. } = outcome else {
+        panic!("a cross-repository head must be rejected: {outcome:?}")
+    };
+    assert!(
+        open_arm(&store).is_none(),
+        "a rejected request must not write an arm"
+    );
+}
+
+#[test]
+fn a_delivery_identity_with_unvalidated_bytes_is_rejected() {
+    let store = store();
+    let mut req = request(None, "aaa");
+    req.delivery = Some(DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook\n".into(),
+        event_id: "delivery-1".into(),
+    });
+    let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Rejected { .. }),
+        "control bytes in the delivery identity must be rejected: {outcome:?}"
+    );
+    assert!(open_arm(&store).is_none());
+}
+
+#[test]
+fn a_request_with_unvalidated_branch_or_author_bytes_is_rejected() {
+    // The same bare-string guard the delivery identity gets applies to
+    // every string the request persists — the arm row's author, and the
+    // branch evidence adopt_change writes into change_bindings.
+    for (author, source_branch, target_branch) in [
+        (
+            Some("human-author".to_string()),
+            Some("contrib/evil\nbranch".to_string()),
+            Some("main".to_string()),
+        ),
+        (
+            Some("human-author".to_string()),
+            Some("contrib/ok".to_string()),
+            Some("main\u{0}".to_string()),
+        ),
+        (
+            Some("bad\u{7}author".to_string()),
+            Some("contrib/ok".to_string()),
+            Some("main".to_string()),
+        ),
+    ] {
+        let store = store();
+        let mut req = request(None, "aaa");
+        req.author = author;
+        req.source_branch = source_branch;
+        req.target_branch = target_branch;
+        let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+        let ArmOutcome::Rejected { reason } = outcome else {
+            panic!("unvalidated bytes in bare-string evidence must be rejected: {outcome:?}")
+        };
+        // The refusal names the field kind only — it never echoes the
+        // offending bytes (a control byte must not ride the reason back).
+        assert!(
+            !reason.chars().any(char::is_control),
+            "the refusal reason must not echo offending bytes: {reason:?}"
+        );
+        assert!(
+            open_arm(&store).is_none(),
+            "a rejected request must not write an arm"
+        );
+    }
+}
+
+#[test]
+fn a_delivery_reused_under_different_content_is_rejected() {
+    let store = store();
+    let mut req = request(None, "aaa");
+    req.delivery = Some(DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: "delivery-1".into(),
+    });
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    let arm_id = open_arm(&store).unwrap().arm_id;
+
+    // Identical content under the recorded delivery is a replay.
+    let outcome = arm_review(&store, &config(), &req, NOW + 1).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Duplicate { .. }));
+
+    // Different content under the same delivery identity is a producer
+    // conflict — refused, never folded into the recorded arm.
+    let mut conflicting = req.clone();
+    conflicting.event_head = rev("bbb");
+    let outcome = arm_review(&store, &config(), &conflicting, NOW + 2).unwrap();
+    let ArmOutcome::Rejected { reason } = outcome else {
+        panic!("conflicting delivery content must be rejected: {outcome:?}")
+    };
+    assert!(
+        reason.contains("delivery"),
+        "the refusal must name the delivery conflict: {reason}"
+    );
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.arm_id, arm_id);
+    assert_eq!(
+        arm.event_head,
+        rev("aaa"),
+        "the conflicting emit must not rewrite the arm"
+    );
+}
+
+// --- A scoped pass services only the scoped Work's arms -------------------
+
+#[test]
+fn a_scoped_service_pass_leaves_foreign_and_unbound_arms_alone() {
+    let store = store();
+    let (work1, exec1) = submit(&store, "scope-1");
+    let (work2, exec2) = submit(&store, "scope-2");
+    bind_change_for(&store, &work1, "cr-1");
+    bind_change_for(&store, &work2, "cr-2");
+    for (exec, inv) in [(&exec1, "coding-1"), (&exec2, "coding-2")] {
+        set_execution_state(
+            &store,
+            exec,
+            ExecutionState::Queued,
+            ExecutionState::Running,
+        );
+        insert_invocation(
+            &store,
+            exec,
+            inv,
+            InvocationRole::Coding,
+            InvocationState::Running,
+        );
+    }
+    let mut req2 = request(None, "ccc");
+    req2.change.change_request = ChangeRequestId::trusted("cr-2");
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    arm_review(&store, &config(), &req2, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    for change_request in ["cr-1", "cr-2"] {
+        let arm = arm_for(&store, change_request).unwrap();
+        assert_eq!(arm.state, ArmState::Deferred, "{change_request}");
+    }
+    // An unbound arm past its quiet window: due for an unscoped pass,
+    // but no bound Work can scope it.
+    let mut req3 = request(Some("work/w-foreign"), "ddd");
+    req3.change.change_request = ChangeRequestId::trusted("cr-3");
+    arm_review(&store, &config(), &req3, NOW).unwrap();
+
+    // Both bound producers settle — under an unscoped pass both arms
+    // would release now.
+    for (exec, inv) in [(&exec1, "coding-1"), (&exec2, "coding-2")] {
+        set_execution_state(
+            &store,
+            exec,
+            ExecutionState::Running,
+            ExecutionState::Waiting,
+        );
+        settle_invocation(&store, exec, inv);
+    }
+
+    let report = service_scoped(&store, &work1, NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(
+        report.scanned, 1,
+        "only the scoped Work's arm evaluates: {report:?}"
+    );
+    assert_eq!(arm_latest(&store, "cr-1").unwrap().state, ArmState::Armed);
+    assert_eq!(
+        arm_for(&store, "cr-2").unwrap().state,
+        ArmState::Deferred,
+        "a foreign arm waits for an unscoped pass"
+    );
+    assert_eq!(
+        arm_for(&store, "cr-3").unwrap().state,
+        ArmState::Pending,
+        "an unbound arm waits for an unscoped pass"
+    );
+}
+
+// --- An evaluation failure is contained to its arm ------------------------
+
+#[test]
+fn an_evaluation_failure_rolls_back_only_that_arms_attempt() {
+    let store = store();
+    let (work1, exec1) = submit(&store, "eval-err-1");
+    let (work2, exec2) = submit(&store, "eval-err-2");
+    bind_change_for(&store, &work1, "cr-1");
+    bind_change_for(&store, &work2, "cr-2");
+    for (exec, inv) in [(&exec1, "coding-1"), (&exec2, "coding-2")] {
+        set_execution_state(
+            &store,
+            exec,
+            ExecutionState::Queued,
+            ExecutionState::Running,
+        );
+        insert_invocation(
+            &store,
+            exec,
+            inv,
+            InvocationRole::Coding,
+            InvocationState::Running,
+        );
+    }
+    let mut req2 = request(None, "ccc");
+    req2.change.change_request = ChangeRequestId::trusted("cr-2");
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    arm_review(&store, &config(), &req2, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm1 = arm_for(&store, "cr-1").unwrap();
+    assert_eq!(arm1.state, ArmState::Deferred);
+    let seq_before = arm1.recorded_seq;
+
+    // The first bound producer fails with its writer settled — the
+    // arm would dispatch a review successor — but the Work's spec
+    // pointer is corrupt, so the evaluation errors mid-attempt. The
+    // second producer settles cleanly and its arm still releases.
+    set_execution_state(
+        &store,
+        &exec1,
+        ExecutionState::Running,
+        ExecutionState::Failed,
+    );
+    settle_invocation(&store, &exec1, "coding-1");
+    set_execution_state(
+        &store,
+        &exec2,
+        ExecutionState::Running,
+        ExecutionState::Waiting,
+    );
+    settle_invocation(&store, &exec2, "coding-2");
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work1)?.unwrap();
+            let expected = work.version;
+            work.spec = 99;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+
+    // The ingest still commits — the contained failure never rolls
+    // back the recorded observation — and the other arm's evaluation
+    // still lands.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work2.clone()),
+            subject_execution_id: Some(exec2.clone()),
+            fact: ObservationFact::ChangeHead {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-2"),
+                    display_number: Some(2),
+                },
+                head: rev("ddd"),
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+
+    let arm1 = arm_for(&store, "cr-1").unwrap();
+    assert_eq!(
+        arm1.state,
+        ArmState::Deferred,
+        "the failed attempt must not rewrite the arm"
+    );
+    assert_eq!(
+        arm1.recorded_seq, seq_before,
+        "the reverted attempt must not re-stamp the arm"
+    );
+    let ds = decisions(&store, &arm1.arm_id);
+    let eval_error = ds
+        .iter()
+        .find(|d| d.reason.as_deref() == Some("eval_error"))
+        .expect("the contained failure must record an eval_error decision");
+    assert_eq!(eval_error.decision, "deferred");
+    assert_eq!(
+        arm_latest(&store, "cr-2").unwrap().state,
+        ArmState::Armed,
+        "the sibling arm's evaluation still commits"
+    );
+}
+
+// --- Schema v21 migration -------------------------------------------------
+
+/// A v20 store — `works` without `provenance`, no arm ledger — migrates
+/// forward: the existing row decodes to `lane` provenance and the new
+/// tables serve the arm surface.
+#[test]
+fn a_v20_store_migrates_the_arm_ledger() {
+    let dir = std::env::temp_dir().join(format!("workloop-arming-mig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let (work, _) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        submit(&store, "m")
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE change_bindings; DROP TABLE review_arms; \
+             DROP TABLE review_arm_decisions; \
+             DROP TABLE review_coverage; \
+             DROP TABLE review_repository_service; \
+             ALTER TABLE works DROP COLUMN provenance; \
+             PRAGMA user_version=20;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the v20 work row survives migration");
+    assert_eq!(migrated.provenance, WorkProvenance::Lane);
+    bind_change(&store, &work);
+    assert!(
+        store
+            .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+            .unwrap()
+            .is_some(),
+        "the migrated schema must serve the binding surface"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A v21 store — the ingest-slice arm ledger (#310's split host/repository
+/// identity, bare-string heads, JSON author) — upgrades to the gate shape:
+/// the rows carry over re-encoded through the codec's helpers and the
+/// per-event `review_arm_events` log retires (delivery dedup lives on the
+/// arm row's `delivery` column).
+#[test]
+fn a_v21_store_carries_its_arms_into_the_gate_shape() {
+    let dir = std::env::temp_dir().join(format!("workloop-arming-v21-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE review_arms; DROP TABLE change_bindings; \
+             DROP TABLE review_arm_decisions; \
+             DROP TABLE review_coverage; \
+             DROP TABLE review_repository_service; \
+             CREATE TABLE review_arms ( \
+                 arm_id TEXT PRIMARY KEY, \
+                 host TEXT NOT NULL, \
+                 repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, \
+                 display_number INTEGER, \
+                 event_head TEXT NOT NULL, \
+                 resolved_head TEXT, \
+                 source TEXT NOT NULL, \
+                 author TEXT, \
+                 delivery TEXT, \
+                 state TEXT NOT NULL, \
+                 hold_reason TEXT, \
+                 state_reason TEXT, \
+                 revisit_count INTEGER NOT NULL DEFAULT 0, \
+                 revisit_due_unix_seconds INTEGER, \
+                 emitted_at INTEGER NOT NULL, \
+                 last_event_unix_seconds INTEGER NOT NULL, \
+                 recorded_seq INTEGER NOT NULL, \
+                 armed_seq INTEGER); \
+             CREATE TABLE review_arm_events ( \
+                 recorded_seq INTEGER PRIMARY KEY, \
+                 arm_id TEXT, host TEXT NOT NULL, repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, event_head TEXT NOT NULL, \
+                 source TEXT NOT NULL, action TEXT, author TEXT, \
+                 emitted_at INTEGER NOT NULL, decision TEXT NOT NULL, \
+                 reason TEXT, delivery_scope TEXT, delivery_host TEXT, \
+                 delivery_source TEXT, delivery_event_id TEXT); \
+             INSERT INTO review_arms (arm_id, host, repository, change_request, \
+                 display_number, event_head, resolved_head, source, author, \
+                 delivery, state, hold_reason, state_reason, revisit_count, \
+                 revisit_due_unix_seconds, emitted_at, last_event_unix_seconds, \
+                 recorded_seq, armed_seq) \
+             VALUES ('arm-v21-deferred', 'test-host', 'local-repo', 'cr-1', 1, \
+                 'aaa', NULL, 'webhook', '{\"host\":\"test-host\",\"actor\":\"alice\"}', \
+                 NULL, 'deferred', 'producer_live', 'still live', 2, 1700003600, \
+                 1700000000, 1700000050, 42, NULL), \
+                ('arm-v21-armed', 'test-host', 'local-repo', 'cr-2', NULL, \
+                 'ccc', 'bbb', 'lane_emit', NULL, NULL, 'armed', NULL, \
+                 'dispatch recorded', 0, NULL, 1700000001, 1700000100, 43, 99); \
+             INSERT INTO review_arm_events (recorded_seq, arm_id, host, \
+                 repository, change_request, event_head, source, emitted_at, \
+                 decision) \
+             VALUES (1, 'arm-v21-deferred', 'test-host', 'local-repo', 'cr-1', \
+                 'aaa', 'webhook', 1700000000, 'recorded'); \
+             PRAGMA user_version=21;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let version: i64 = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(version, 25, "the v21 upgrade lands on the current format");
+    let deferred = store
+        .transact(|tx| tx.open_arm(&repo(), "cr-1"))
+        .unwrap()
+        .expect("the v21 deferred arm carries over");
+    assert_eq!(deferred.arm_id, "arm-v21-deferred");
+    assert_eq!(deferred.event_head, rev("aaa"));
+    assert_eq!(deferred.state, ArmState::Deferred);
+    assert_eq!(deferred.hold_reason, Some(ArmHold::ProducerLive));
+    assert_eq!(deferred.author.as_deref(), Some("alice"));
+    assert_eq!(deferred.emitted_at_unix_seconds, Some(1_700_000_000));
+    assert_eq!(deferred.last_head_update_unix_seconds, 1_700_000_050);
+    assert_eq!(deferred.next_revisit_unix_seconds, Some(1_700_003_600));
+    assert_eq!(deferred.revisit_count, 2);
+    assert_eq!(deferred.closed_reason.as_deref(), Some("still live"));
+    assert_eq!(deferred.recorded_seq, 42);
+    let armed = store
+        .transact(|tx| tx.arms_for_change(&repo(), "cr-2"))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the v21 armed arm carries over");
+    assert_eq!(armed.state, ArmState::Armed);
+    assert_eq!(armed.resolved_head, Some(rev("bbb")));
+    assert_eq!(armed.armed_seq, Some(99));
+    assert_eq!(armed.author, None);
+    let events_gone: bool = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type='table' AND name='review_arm_events')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(!events_gone, "the ingest-side event log retires at v25");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- Supersession moves the delivery-dedup identity to the newer event ----
+//
+// INV-001: the open arm's recorded content after supersession is the
+// newer event's, so its delivery identity replaces the superseded one —
+// a faithful at-least-once retry of the superseded delivery is `stale`
+// evidence for its own revision, never a "delivery identity reused"
+// conflict, and a retry of the superseding delivery dedups.
+
+#[test]
+fn a_superseding_event_moves_delivery_dedup_to_the_newer_delivery() {
+    let store = store();
+    let delivery = |event_id: &str| DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: event_id.into(),
+    };
+    let mut first = request(None, "aaa");
+    first.delivery = Some(delivery("d1"));
+    arm_review(&store, &config(), &first, NOW).unwrap();
+
+    let mut newer = request(None, "bbb");
+    newer.delivery = Some(delivery("d2"));
+    newer.emitted_at_unix_seconds = Some(NOW + 10);
+    let outcome = arm_review(&store, &config(), &newer, NOW + 10).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.event_head, rev("bbb"));
+    assert_eq!(
+        arm.delivery,
+        Some(delivery("d2")),
+        "the superseding delivery becomes the recorded one"
+    );
+
+    // A faithful retry of the newer delivery dedups against the arm.
+    let outcome = arm_review(&store, &config(), &newer, NOW + 20).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Duplicate { .. }),
+        "{outcome:?}"
+    );
+
+    // A faithful retry of the superseded delivery — the at-least-once
+    // replay the dedup exists for — predates the recorded head update:
+    // stale evidence for its own revision, never a false conflict.
+    let outcome = arm_review(&store, &config(), &first, NOW + 30).unwrap();
+    let ArmOutcome::Stale { arm_id } = outcome else {
+        panic!("a replayed superseded delivery must be stale, not a delivery conflict: {outcome:?}")
+    };
+    assert_eq!(arm_id, arm.arm_id);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.event_head, rev("bbb"));
+    assert_eq!(arm.delivery, Some(delivery("d2")));
+}
+
+// --- An unbound arm drop is acknowledgeable --------------------------------
+//
+// INV-002: every surfaced Attention must be acknowledgeable. An unbound
+// `att:arm:` item carries no Work, so `acknowledge` without a Work
+// scope writes the same ack row under the arm's own scope, and the
+// derivable-only rule still gates the id.
+
+fn global_attention(store: &SqliteStore) -> Vec<workloop_core::projection::AttentionView> {
+    let result = store
+        .transact(|tx| workloop_core::projection::attention(tx, None, NOW + 10000))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = result else {
+        panic!("attention query must resolve")
+    };
+    views
+}
+
+fn acknowledge(key: &str, body: CommandBody) -> CommandRequest {
+    CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: key.into(),
+        body,
+    }
+}
+
+#[test]
+fn an_unbound_arm_drop_is_acknowledged_without_a_work_scope() {
+    let store = store();
+    // The wedge the projection covers: an unbound arm drops past the
+    // revisit bound and surfaces in the global scan with `work_id: None`.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-foreign"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(
+        open_arm(&store).unwrap().hold_reason,
+        Some(ArmHold::BindingUnresolvable)
+    );
+    service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Dropped);
+
+    let attention_id = global_attention(&store)
+        .iter()
+        .find(|v| v.reason == "review_arm_dropped")
+        .expect("the unbound drop surfaces")
+        .attention_id
+        .clone();
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "ack-unbound",
+            CommandBody::Acknowledge {
+                work_id: None,
+                expected_work_version: None,
+                attention_id: attention_id.clone(),
+            },
+        ),
+        NOW + 20000,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "the unbound ack must be accepted: {decision:?}"
+    );
+    assert!(
+        !global_attention(&store)
+            .iter()
+            .any(|v| v.attention_id == attention_id),
+        "the acknowledged item retires from the global scan"
+    );
+}
+
+#[test]
+fn an_unbound_acknowledgement_still_requires_a_derivable_id() {
+    let store = store();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "ack-bogus",
+            CommandBody::Acknowledge {
+                work_id: None,
+                expected_work_version: None,
+                attention_id: "att:arm:nope:review_arm_dropped:x".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Rejected { .. }),
+        "an id the scan does not derive is refused: {decision:?}"
+    );
+
+    // A mismatched pair — a Work without its version — is a request
+    // error, never an unbound ack.
+    let (work, _) = submit(&store, "ack-pair");
+    let work = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("work exists");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "ack-half",
+            CommandBody::Acknowledge {
+                work_id: Some(work.id.clone()),
+                expected_work_version: None,
+                attention_id: "att:x".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Rejected { reason, .. } = decision else {
+        panic!("a half-scoped ack is invalid: {decision:?}")
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+}
+
+// --- An adopted review-only Work can complete ------------------------------
+//
+// INV-003: the adopted Work never mints a producing writer or
+// write-scoped stage intents, so the writer and `push_ref` /
+// `open_change_request` gates cannot apply to it — its completion is
+// the review lane's discharge alone: a sealed complete round on the
+// bound change's current target.
+
+#[test]
+fn an_adopted_work_succeeds_on_its_review_lane_evidence() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let work_id = arm.bound_work_id.clone().unwrap();
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+    let execution = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .expect("the adopted Work has a live Execution");
+    let request_id = arm
+        .armed_request_id
+        .clone()
+        .expect("the armed review minted a request");
+
+    // The review vehicle resolves: request consumed, Review Invocation
+    // done, Execution waiting on evidence.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+
+    // The review delivers: a sealed complete round on the bound
+    // change's current target (head + the adopted binding's recorded
+    // target-branch revision).
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("aaa"),
+                    base: None,
+                    target_revision: Some(rev("main-tip")),
+                },
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW + 500,
+        },
+        NOW + 500,
+    )
+    .unwrap();
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 600).unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "an adopted review-only Work completes on the review lane alone: {e:?} {report:?}"
+    );
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("succeeded")
+    );
+}
+
+/// The negative half of INV-003: waiving the writer and stage-effect
+/// gates for an adopted Work never waives the review lane itself — a
+/// discharged review that sealed no round leaves the adopted Work
+/// waiting, not succeeded.
+#[test]
+fn an_adopted_work_without_a_sealed_round_stays_waiting() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    let work_id = arm.bound_work_id.clone().unwrap();
+    let execution = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 600).unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "no sealed round means the review lane is undischarged: {e:?} {report:?}"
+    );
+}
+
+/// The unbound ack replays the same recorded decision under its
+/// idempotency key — `Some(T)` serializes as `T`, so the Option-shaped
+/// body keeps the work-scoped canonical payload byte-identical.
+#[test]
+fn an_unbound_acknowledgement_replays_the_same_decision() {
+    let store = store();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-foreign"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    let attention_id = global_attention(&store)
+        .iter()
+        .find(|v| v.reason == "review_arm_dropped")
+        .expect("the unbound drop surfaces")
+        .attention_id
+        .clone();
+    let request = acknowledge(
+        "ack-replay",
+        CommandBody::Acknowledge {
+            work_id: None,
+            expected_work_version: None,
+            attention_id,
+        },
+    );
+
+    let first = handle_command(&store, &config(), &request, NOW + 20000).unwrap();
+    let second = handle_command(&store, &config(), &request, NOW + 20010).unwrap();
+    assert_eq!(
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&second).unwrap(),
+        "the replay returns the recorded decision byte-for-byte"
+    );
+    assert!(
+        matches!(first, CommandDecision::Accepted { .. }),
+        "{first:?}"
+    );
+}

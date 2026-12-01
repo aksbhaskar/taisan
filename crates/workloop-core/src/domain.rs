@@ -367,10 +367,21 @@ pub struct WorkPolicy {
     /// Work-wide automatic-execution ceiling from first dispatch,
     /// excluding recorded human-decision waiting.
     pub automatic_time_limit_seconds: u64,
+    /// Bounded review spend per change request: the maximum number of
+    /// armed review passes the deferred-arm gate may record for one
+    /// `(repository, change_request)` pair. `recovery.max_review_arms_per_change`
+    /// in the recovery policy; rows written before the bound existed
+    /// decode to the documented default.
+    #[serde(default = "default_max_review_arms_per_change")]
+    pub max_review_arms_per_change: u32,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
     vec![10, 30, 90]
+}
+
+fn default_max_review_arms_per_change() -> u32 {
+    8
 }
 
 impl Default for WorkPolicy {
@@ -383,6 +394,7 @@ impl Default for WorkPolicy {
             effect_reconcile_seconds: 600,
             no_progress_seconds: 1800,
             automatic_time_limit_seconds: 4 * 3600,
+            max_review_arms_per_change: default_max_review_arms_per_change(),
         }
     }
 }
@@ -682,6 +694,18 @@ pub struct SpecSnapshot {
     pub recorded_seq: EventSequence,
 }
 
+/// Where a Work's change came from. `Lane` Work was submitted through
+/// `submit`/`decide_submit` and produces host writes through recorded
+/// intents. `Adopted` Work was created by the review-arm gate for a
+/// change the lane did not open; it exists to carry review-round
+/// evidence and write-capable stage effects refuse under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkProvenance {
+    Lane,
+    Adopted,
+}
+
 /// The immutable adoption record for a Work that converges an
 /// already-open change request (#382): recorded at acceptance from the
 /// `adopt` Command, never derived from remote evidence — the binding is
@@ -724,6 +748,11 @@ pub struct Work {
     pub source_gate: SourceGate,
     /// The immutable recovery policy recorded at acceptance.
     pub policy: WorkPolicy,
+    /// Whether this Work produces lane changes or carries an adopted
+    /// (unowned) change for review evidence. Rows written before
+    /// provenance was tracked decode to `lane`.
+    #[serde(default = "default_provenance")]
+    pub provenance: WorkProvenance,
     pub created_seq: EventSequence,
     /// Set when the Work was admitted by `adopt` rather than `submit`:
     /// the immutable binding to the already-open change request this
@@ -765,6 +794,10 @@ pub struct AdoptedArtifact {
     pub manifest_digest: String,
     /// The durable sequence the row was recorded at.
     pub recorded_seq: EventSequence,
+}
+
+fn default_provenance() -> WorkProvenance {
+    WorkProvenance::Lane
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

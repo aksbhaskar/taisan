@@ -24,7 +24,6 @@ use workloop_core::identity::{
 use workloop_core::placement::{
     BoundEndpoint, PLACEMENT_SCHEMA_VERSION, PlacementPolicy, PlacementTarget, TRANSPORT_KINDS,
 };
-use workloop_core::review_arm::ReviewArmConfig;
 use workloop_core::work::{HostTemplate, WorkloopConfig};
 use workloop_selector::SelectionPolicy;
 
@@ -148,8 +147,8 @@ impl Default for ReconcileConfig {
 /// The validated reconciler surface: concrete repository scope plus
 /// the §6 bounds the `review_coverage` phase enforces. The D7 arm
 /// bound is not reconciler configuration — it is the single
-/// `review_arm.max_arms_per_change` the Work-wide ledger enforces for
-/// every producer.
+/// `policy.max_review_arms_per_change` the Work-wide ledger enforces
+/// for every producer.
 #[derive(Debug, Clone)]
 pub struct ReconcileSettings {
     pub repositories: Vec<RepositoryRef>,
@@ -267,11 +266,6 @@ pub struct Installation {
     /// Retention sweep policy; absent means the approved defaults.
     #[serde(default)]
     pub retention: Option<RetentionConfig>,
-    /// Review-arming knobs (`docs/review-arming.md` D6/D7, #310): the
-    /// dispatch-side debounce window, the deferred-arm revisit cadence,
-    /// and the per-change arm bound. Absent means the approved defaults.
-    #[serde(default)]
-    pub review_arm: Option<ReviewArmConfig>,
     /// Review coverage reconciler policy (`docs/review-arming.md` §6);
     /// absent means the approved defaults over the managed repository
     /// set (bound repository + selector allowlist).
@@ -298,6 +292,24 @@ pub struct Installation {
     /// v0.3 all-local placement — no new mandatory configuration.
     #[serde(default)]
     pub placement: Option<serde_json::Value>,
+    /// The reviewer axis of the executor × reviewer matrix
+    /// (`devin`/`shadow`/`both`; `docs/review-arming.md` D1). Absent
+    /// names `both` — the pre-arming behavior where every review
+    /// vehicle may dispatch. An unknown value is refused at
+    /// `workloop_config` resolution through `validate_review_matrix`,
+    /// never silently degraded.
+    #[serde(default = "default_reviewer")]
+    pub reviewer: String,
+    /// Bounded revisit interval for deferred review arms (D4): a
+    /// deferral still unresolved past this interval drops with
+    /// Attention. Absent names the one-hour bound.
+    #[serde(default = "default_review_arm_revisit_seconds")]
+    pub review_arm_revisit_seconds: u64,
+    /// Dispatch-side quiet window for review arms (D6): an arm waits
+    /// this long after its last head update before the gate evaluates
+    /// it. Absent names the five-minute window.
+    #[serde(default = "default_review_arm_debounce_seconds")]
+    pub review_arm_debounce_seconds: u64,
 }
 
 /// The validated Worker credential/egress surface returned by
@@ -537,6 +549,15 @@ fn default_capacity() -> u32 {
 }
 fn default_workspace_root() -> String {
     "workspaces".into()
+}
+fn default_reviewer() -> String {
+    "both".into()
+}
+fn default_review_arm_revisit_seconds() -> u64 {
+    3600
+}
+fn default_review_arm_debounce_seconds() -> u64 {
+    300
 }
 
 fn uuidish() -> String {
@@ -808,10 +829,12 @@ fn load_or_create_with(
         policy: None,
         loop_config: None,
         retention: None,
-        review_arm: None,
         reconcile: None,
         selector: None,
         placement: None,
+        reviewer: default_reviewer(),
+        review_arm_revisit_seconds: default_review_arm_revisit_seconds(),
+        review_arm_debounce_seconds: default_review_arm_debounce_seconds(),
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("config dir: {e}"))?;
@@ -1377,6 +1400,18 @@ impl Installation {
                     .into(),
             );
         }
+        let placement = self.executor_placement();
+        // The reviewer axis validates against the executor axis the
+        // placement resolves to (`docs/review-arming.md` D1): an
+        // unsupported or unknown cell is a configuration error, never
+        // a silent reviewer downgrade (#21).
+        let executor_axis = match &placement {
+            Ok(p) if p.uses_remote() => "remote",
+            _ => "local",
+        };
+        let (_, reviewer) =
+            workloop_core::stage::validate_review_matrix(executor_axis, &self.reviewer)
+                .map_err(|e| format!("installation reviewer: {e:?}"))?;
         Ok(WorkloopConfig {
             host: HostTemplate {
                 adapter,
@@ -1394,8 +1429,10 @@ impl Installation {
             }),
             budget: self.budget.clone().unwrap_or_default(),
             policy: self.policy.clone().unwrap_or_default(),
-            placement: self.executor_placement(),
-            review_arm: self.review_arm.clone().unwrap_or_default(),
+            placement,
+            reviewer,
+            review_arm_revisit_seconds: self.review_arm_revisit_seconds,
+            review_arm_debounce_seconds: self.review_arm_debounce_seconds,
         })
     }
 

@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
 use workloop_core::command::{
     CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice, FindingDecision,
 };
@@ -33,7 +34,7 @@ use workloop_core::worker_v2::*;
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{HandoffLayout, artifact_ref};
 use workloop_exec::request_v2::{
-    InvariantSetConfig, V2BudgetBounds, V2Dispatch, invocation_io_root,
+    InvariantSetConfig, V2BudgetBounds, V2Dispatch, build_request_body, invocation_io_root,
 };
 use workloop_exec::supervisor::{PosixProcessControl, StopRecord, Supervisor};
 use workloop_exec::workspace::RepositorySource;
@@ -87,6 +88,9 @@ fn repo() -> RepositoryRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -118,7 +122,6 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     }
 }
 
@@ -2233,6 +2236,68 @@ fn a_review_whose_target_head_moved_past_the_produced_commit_is_head_stale() {
     assert_eq!(refusals[0].0, "request.head_stale");
     assert!(invocation_for(&store, &rid1).is_none());
     assert!(!pending_ids(&store).contains(&rid1));
+}
+
+// The adopted (review-only) Work has no acknowledged handoff — its
+// workspace pins at the accepted target's head instead of the handoff
+// base a lane Work produced (review-arming.md D2).
+#[test]
+fn an_adopted_review_pins_the_target_head_as_its_workspace_base() {
+    let root = tmp_root("review-adopted");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let base = "1".repeat(40);
+    let head = "2".repeat(40);
+    let tip = "3".repeat(40);
+    let req = ArmRequest {
+        change: ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("cr-9"),
+            display_number: Some(9),
+        },
+        event_head: CommitRevision::new(repo(), head.clone()).unwrap(),
+        source: ArmSource::Webhook,
+        author: None,
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: Some("contributor/feature".into()),
+        target_branch: Some("main".into()),
+        base: Some(CommitRevision::new(repo(), base.clone()).unwrap()),
+        target_revision: Some(CommitRevision::new(repo(), tip.clone()).unwrap()),
+    };
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service_review_arms(&store, &config(), NOW + 300, &mut || NOW + 300, None, None).unwrap();
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::Review)
+        .expect("the adopted arm must mint a Review request");
+
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &root.join("src")),
+        &request,
+        "inv-adopted-1",
+        NOW,
+    )
+    .unwrap();
+
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.base.object, head,
+        "the adopted workspace pins at the accepted target's head"
+    );
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(
+        target.base, base,
+        "the diff base is the binding's host-read base"
+    );
+    assert_eq!(target.head, head);
+    assert_eq!(target.target_revision.as_deref(), Some(tip.as_str()));
 }
 
 #[test]

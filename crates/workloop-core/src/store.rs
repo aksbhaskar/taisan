@@ -352,28 +352,27 @@ pub enum Effect {
         settings: IntakeSettingsRecord,
         expected_revision: Option<String>,
     },
-    /// Records a new review arm (`docs/review-arming.md` §3, #310).
-    /// At most one open (`pending`/`deferred`) arm may exist per
-    /// `(host, repository, change_request)` — a second open arm is a
-    /// `ConstraintConflict`.
-    InsertReviewArm {
-        arm: crate::review_arm::ReviewArm,
-    },
-    /// Full-row write guarded by `expected_seq` — the `recorded_seq`
-    /// the writer read. A decision made against a stale view is a
-    /// `ConstraintConflict`, never a lost update; supersession
-    /// retargets and the gate's defer/arm/drop transitions share the
-    /// same guard.
-    UpdateReviewArm {
-        arm: crate::review_arm::ReviewArm,
+    /// Full-row upsert of the durable change→Work binding
+    /// (review-arming.md §4 `change_binding`). One row per
+    /// `(repository, change_request)`; a lane write over an adopted
+    /// binding upgrades rather than duplicates. `expected_seq` is the
+    /// `recorded_seq` the writer read (0 for a row believed absent).
+    UpsertChangeBinding {
+        binding: crate::arm::ChangeBinding,
         expected_seq: EventSequence,
     },
-    /// Appends one arm-event decision record — the per-event durable
-    /// evidence (D6) and the transport dedup store. The
-    /// delivery-identity dedupe index makes a redelivery a
-    /// `ConstraintConflict` the entry classifies as replay.
-    InsertReviewArmEvent {
-        event: crate::review_arm::ReviewArmEvent,
+    /// Full-row upsert of one deferred-arm ledger row. `recorded_seq`
+    /// doubles as the row's optimistic version; `expected_seq` is the
+    /// `recorded_seq` the writer read (0 for a row believed absent).
+    /// The `one_open_arm_per_change` index enforces at most one open
+    /// (`pending`/`deferred`) arm per pair.
+    UpsertReviewArm {
+        arm: crate::arm::ReviewArm,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable arm-gate decision row (§8 telemetry).
+    InsertArmDecision {
+        decision: crate::arm::ArmDecision,
     },
 }
 
@@ -1080,6 +1079,47 @@ pub trait ReadView {
     /// All outbox rows; `pending`/`unknown` are outstanding effects.
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
 
+    /// The durable change→Work binding for `(repository, change_request)`,
+    /// if one is recorded (review-arming.md §4).
+    fn change_binding(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// The binding this Work carries, if any.
+    fn change_binding_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+
+    /// The single open (`pending`/`deferred`) arm for the pair, if any —
+    /// enforced by the `one_open_arm_per_change` index.
+    fn open_arm(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
+    /// Every arm row for the pair, oldest first — bound-hit counting and
+    /// supersede history.
+    fn arms_for_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// Every open arm, in recorded order — the service pass work list.
+    fn open_arms(&self) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// Arms whose gate evaluation bound this Work — bound-drop Attention.
+    fn arms_for_work(&self, work_id: &WorkId) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// All `dropped` arms — the unbound half of arm-drop Attention.
+    fn dropped_arms(&self) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// The append-only decision rows for one arm, oldest first.
+    fn arm_decisions(&self, arm_id: &str) -> Result<Vec<crate::arm::ArmDecision>, StoreError>;
+    /// The arm a delivery identity already fed, for semantic dedup.
+    fn arm_for_delivery(
+        &self,
+        delivery: &crate::observation::DeliveryId,
+    ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
+
     /// The most recently sealed review round for a Work, if any.
     fn latest_round(&self, work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError>;
     /// All sealed review rounds for a Work, oldest first.
@@ -1087,10 +1127,10 @@ pub trait ReadView {
 
     /// Every durable arm row. Callers that can scope the read (the
     /// Attention derivation's per-Work change set, the ledger's own
-    /// transitions) use `review_arms_for_change`; this full read is
+    /// transitions) use `arms_for_change`; this full read is
     /// for whole-ledger inspections — stores without the ledger
     /// return none.
-    fn review_arms(&self) -> Result<Vec<crate::review_arm::ReviewArm>, StoreError> {
+    fn review_arms(&self) -> Result<Vec<crate::arm::ReviewArm>, StoreError> {
         Ok(Vec::new())
     }
     /// Every coverage-evidence row for one repository — the scan's
@@ -1099,7 +1139,7 @@ pub trait ReadView {
     fn review_coverage(
         &self,
         _repository: &RepositoryRef,
-    ) -> Result<Vec<crate::review_arm::ReviewCoverage>, StoreError> {
+    ) -> Result<Vec<crate::coverage::ReviewCoverage>, StoreError> {
         Ok(Vec::new())
     }
     /// The repository's coverage-scan service stamp — the
@@ -1184,46 +1224,6 @@ pub trait ReadView {
     /// ever saw its resume/retry).
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
 
-    /// The open (`pending`/`deferred`) arm for one change, if any — at
-    /// most one exists per `(host, repository, change_request)`.
-    fn open_review_arm(
-        &self,
-        _change: &ChangeRequestRef,
-    ) -> Result<Option<crate::review_arm::ReviewArm>, StoreError> {
-        Ok(None)
-    }
-    /// Every arm recorded for one change, oldest first — the per-change
-    /// arm ledger (D7) and the coverage evidence the gate and
-    /// reconciler read.
-    fn review_arms_for_change(
-        &self,
-        _change: &ChangeRequestRef,
-    ) -> Result<Vec<crate::review_arm::ReviewArm>, StoreError> {
-        Ok(Vec::new())
-    }
-    /// All currently open arms — the gate's deferral-release and
-    /// bounded-revisit sweep set.
-    fn open_review_arms(&self) -> Result<Vec<crate::review_arm::ReviewArm>, StoreError> {
-        Ok(Vec::new())
-    }
-    /// The arm event recorded for a transport delivery identity, if
-    /// any — the replay/conflict check backing at-least-once dedup.
-    /// Stores that cannot look one up return none.
-    fn review_arm_event_for_delivery(
-        &self,
-        _delivery: &crate::observation::DeliveryId,
-    ) -> Result<Option<crate::review_arm::ReviewArmEvent>, StoreError> {
-        Ok(None)
-    }
-    /// The arm-event history for one change, oldest first — the
-    /// decision log behind `docs/review-arming.md` §8's audit trail.
-    fn review_arm_events_for_change(
-        &self,
-        _change: &ChangeRequestRef,
-    ) -> Result<Vec<crate::review_arm::ReviewArmEvent>, StoreError> {
-        Ok(Vec::new())
-    }
-
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
 }
 
@@ -1255,7 +1255,7 @@ pub trait TxView: ReadView {
     /// than fabricating a position.
     fn write_review_coverage(
         &mut self,
-        _record: &crate::review_arm::ReviewCoverage,
+        _record: &crate::coverage::ReviewCoverage,
     ) -> Result<(), StoreError> {
         Ok(())
     }

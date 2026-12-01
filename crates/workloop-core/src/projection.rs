@@ -179,7 +179,11 @@ pub struct AttentionView {
     /// Identifies the acknowledged version; a condition change resurfaces
     /// under a different id.
     pub attention_id: String,
-    pub work_id: WorkId,
+    /// The Work this Attention anchors to; `None` for records that carry
+    /// no Work (e.g., an unbound review-arm drop). Such items acknowledge
+    /// under their own scope (`att:arm:` ids ack against the arm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<WorkId>,
     pub reason: String,
     pub evidence: Vec<String>,
     /// The threshold that produced this Attention, where one applies.
@@ -263,6 +267,49 @@ pub(crate) fn derivable_attention_ids(
         .collect())
 }
 
+/// Dropped review arms whose recorded binding cannot anchor the
+/// per-work attention derivation — the set the global scan reads.
+/// "Bound" means the recorded decision can actually derive: the
+/// per-work loop only runs when the Work has a current Execution, so
+/// a bound Work with none is covered nowhere and the arm record must
+/// surface unbound instead.
+fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>, StoreError> {
+    let mut out = Vec::new();
+    for arm in tx.dropped_arms()? {
+        let bound = match &arm.bound_work_id {
+            Some(w) => tx.work(w)?.is_some() && current_execution(tx, w)?.is_some(),
+            None => false,
+        };
+        if !bound {
+            out.push(arm);
+        }
+    }
+    Ok(out)
+}
+
+/// The unbound Attention versions the global scan derives right now,
+/// before the acknowledgement filter, each with the scope its ack
+/// records under — the arm itself. These are the only ids a work-less
+/// `acknowledge` may name, the same derivable-only rule the Work path
+/// applies.
+pub(crate) fn derivable_unbound_attention_ids(
+    tx: &dyn ReadView,
+) -> Result<Vec<(WorkId, String)>, StoreError> {
+    Ok(unbound_dropped_arms(tx)?
+        .into_iter()
+        .map(|arm| {
+            let closed = arm
+                .closed_reason
+                .clone()
+                .unwrap_or_else(|| "dropped".into());
+            (
+                WorkId(arm.arm_id.clone()),
+                format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
+            )
+        })
+        .collect())
+}
+
 /// Attention derived from a decidable condition: paused human judgment,
 /// confirmed failure with an eligible retry, or `uncertain` unresolved
 /// beyond its investigation threshold. Queue/CI waits are not Attention.
@@ -324,7 +371,7 @@ fn attention_views(
                     evidence: Vec<String>| {
         out.push(AttentionView {
             attention_id: format!("att:{}:{}:{}:{}", work_id.0, reason, anchor, occurrence),
-            work_id: work_id.clone(),
+            work_id: Some(work_id.clone()),
             reason: reason.to_string(),
             evidence,
             investigation_threshold_seconds: threshold,
@@ -450,48 +497,24 @@ fn attention_views(
             );
         }
     }
-    // A `dropped{bound}` arm event (D7) is the Work-wide arm ledger
-    // refusing more review spend: the reconciler will not re-emit for
-    // this change on its own — the recorded drop is durable, so
-    // Attention derives from the event row and stays live until an
-    // operator decision (raise the bound, or accept the uncovered
-    // head) makes the next scan's classification move on. Attribution
-    // runs the §4 fallback backwards — this Work's own intents and
-    // `change_head` subjects name its changes, then the ledger's
-    // per-change index reads just those events — so a Work with no host
-    // changes never scans the ledger, and the ledger is never
-    // re-scanned per Work. That re-derivation (rather than trusting a
-    // coverage row's cached `work_id`) is deliberate: an adopted or
-    // re-attributed change reports against the Work it resolves to
-    // now.
-    {
-        let mut owned_changes = std::collections::BTreeSet::new();
-        for intent in tx.action_intents()? {
-            if intent.work_id == *work_id {
-                owned_changes.extend(crate::review_arm::intent_changes(&intent));
-            }
+    // A dropped review arm (review-arming.md D4) is recorded on the
+    // bound Work's decision ledger as `review_arm_dropped:<reason>`:
+    // the bound producer's liveness stayed unprovable past the revisit
+    // bound, or its binding proof never landed. The drop is permanent,
+    // so the derivation holds in every Execution state until the
+    // operator acknowledges it — there is no state change that clears
+    // a dropped arm.
+    for decision in tx.recovery_decisions(work_id)? {
+        if !decision.classification.starts_with("review_arm_dropped:") {
+            continue;
         }
-        for observation in tx.observations_for_work(work_id)? {
-            if let ObservationFact::ChangeHead { change, .. } = &observation.fact {
-                owned_changes.insert(change.clone());
-            }
-        }
-        for change in owned_changes {
-            for event in tx.review_arm_events_for_change(&change)? {
-                if event.decision != crate::review_arm::ArmEventDecision::Dropped
-                    || event.reason.as_deref() != Some("bound")
-                {
-                    continue;
-                }
-                push(
-                    "review_arm_bound",
-                    format!("{}:{}", change.change_request.as_str(), event.recorded_seq),
-                    None,
-                    "decide the bounded review arm: raise the arm bound or accept the uncovered head",
-                    vec![format!("{}:{}", event.change, event.event_head)],
-                );
-            }
-        }
+        push(
+            "review_arm_dropped",
+            decision.id.clone(),
+            None,
+            "investigate the dropped review arm; re-arm manually if review is still wanted",
+            vec![decision.detail.clone()],
+        );
     }
     // No-progress: durable usage says nothing material happened inside the
     // policy window. Attention only — never proof of termination. A
@@ -815,6 +838,44 @@ pub fn attention(
     for w in works {
         if let Some(e) = current_execution(tx, &w)? {
             out.extend(derive_attention(tx, &w, &e, now_unix_seconds)?);
+        }
+    }
+    // D4's unbound half: a dropped review arm with no live bound Work
+    // cannot ride a Work's recovery ledger — the global scan surfaces
+    // the standing arm record directly. A bound drop is already
+    // derived from that Work's `review_arm_dropped` recovery decision.
+    if work_id.is_none() {
+        for arm in unbound_dropped_arms(tx)? {
+            // The ack scope for an unbound item is the arm itself:
+            // `acknowledge` (without a Work) writes the same
+            // `attention_acks` row under it, and the same
+            // acknowledgement filter the per-work derivation applies
+            // retires the item here.
+            let closed = arm
+                .closed_reason
+                .clone()
+                .unwrap_or_else(|| "dropped".into());
+            let attention_id = format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed);
+            if tx
+                .attention_acks(&WorkId(arm.arm_id.clone()))?
+                .contains(&attention_id)
+            {
+                continue;
+            }
+            out.push(AttentionView {
+                attention_id,
+                work_id: None,
+                reason: "review_arm_dropped".into(),
+                evidence: vec![format!(
+                    "review arm {} for {} dropped: {}",
+                    arm.arm_id, arm.change, closed
+                )],
+                investigation_threshold_seconds: None,
+                next_actor: "operator".into(),
+                next_action:
+                    "investigate the dropped review arm; re-arm manually if review is still wanted"
+                        .into(),
+            });
         }
     }
     Ok(QueryResult::Found {

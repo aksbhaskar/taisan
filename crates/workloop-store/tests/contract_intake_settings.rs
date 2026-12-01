@@ -39,6 +39,9 @@ fn config() -> WorkloopConfig {
     use workloop_core::identity::{ActorRole, AdapterId, HostCapability, RoleBinding};
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -67,7 +70,6 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     }
 }
 
@@ -786,7 +788,7 @@ fn a_v8_store_upgrades_to_the_current_format_additively() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
 
     // The new table exists and reads empty — the documented default
     // applies until a guarded write lands.

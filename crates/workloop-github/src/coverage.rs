@@ -3,17 +3,18 @@
 //! enumeration is host-specific — each adapter supplies a closure —
 //! while the repository ordering, the per-repository transaction, and
 //! the classification/arming decisions all live in Core
-//! (`workloop_core::review_arm`). The scan is read-only toward the
+//! (`workloop_core::coverage`). The scan is read-only toward the
 //! host: it observes open pulls and emits arm requests; nothing
 //! writes to the PR or the remote.
 
-use workloop_core::identity::CommitRevision;
-use workloop_core::identity::{ChangeRequestId, ChangeRequestRef, RepositoryRef};
-use workloop_core::review_arm::{
+use workloop_core::coverage::{
     CoverageReport, ObservedPull, ScanBounds, order_repositories_by_service,
     scan_repository_coverage,
 };
+use workloop_core::identity::CommitRevision;
+use workloop_core::identity::{ChangeRequestId, ChangeRequestRef, RepositoryRef};
 use workloop_core::store::{Store, StoreError};
+use workloop_core::work::WorkloopConfig;
 
 use crate::api::{PullState, RemotePull};
 
@@ -38,6 +39,7 @@ use crate::api::{PullState, RemotePull};
 /// classification mid-list and leave the tail named in `deferred`.
 pub fn reconcile_review_coverage(
     store: &impl Store,
+    config: &WorkloopConfig,
     repositories: &[RepositoryRef],
     bounds: &ScanBounds,
     clock: &mut dyn FnMut() -> i64,
@@ -67,7 +69,7 @@ pub fn reconcile_review_coverage(
         };
         let now = clock();
         let scan = store.transact(|tx| {
-            scan_repository_coverage(tx, repository, &pulls, bounds, now, deadline, clock)
+            scan_repository_coverage(tx, config, repository, &pulls, bounds, now, deadline, clock)
         })?;
         report.repositories_scanned += 1;
         report.scanned += scan.scanned;

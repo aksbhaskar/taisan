@@ -90,6 +90,7 @@ fn populate(db: &Path) {
         approved_spec: 1,
         source_gate: SourceGate::NotApplicable,
         policy: WorkPolicy::default(),
+        provenance: WorkProvenance::Lane,
         created_seq: 0,
         change_binding: None,
     };
@@ -648,6 +649,7 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
         approved_spec: 2,
         source_gate: SourceGate::NotApplicable,
         policy: WorkPolicy::default(),
+        provenance: WorkProvenance::Lane,
         created_seq: 0,
         change_binding: None,
     };

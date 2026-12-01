@@ -71,8 +71,12 @@ pub enum CommandBody {
         execution_id: Option<ExecutionId>,
     },
     Acknowledge {
-        work_id: WorkId,
-        expected_work_version: WorkVersion,
+        /// The Work the Attention anchors to. `None` acknowledges an
+        /// unbound Attention version (an `att:arm:` review-arm drop):
+        /// such items carry no Work, so the ack records against the
+        /// arm's own scope instead.
+        work_id: Option<WorkId>,
+        expected_work_version: Option<WorkVersion>,
         attention_id: String,
     },
     JudgeFindings {
@@ -99,9 +103,9 @@ impl CommandBody {
             Self::Retry { work_id, .. }
             | Self::Resume { work_id, .. }
             | Self::Cancel { work_id, .. }
-            | Self::Acknowledge { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
+            Self::Acknowledge { work_id, .. } => work_id.as_ref(),
         }
     }
 
@@ -124,10 +128,6 @@ impl CommandBody {
                 expected_work_version,
                 ..
             }
-            | Self::Acknowledge {
-                expected_work_version,
-                ..
-            }
             | Self::JudgeFindings {
                 expected_work_version,
                 ..
@@ -136,6 +136,10 @@ impl CommandBody {
                 expected_work_version,
                 ..
             } => Some(*expected_work_version),
+            Self::Acknowledge {
+                expected_work_version,
+                ..
+            } => *expected_work_version,
         }
     }
 }

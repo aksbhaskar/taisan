@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
 use workloop_core::domain::{ExecutionId, WorkId, new_id};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget, HostActorRef,
@@ -23,7 +24,6 @@ use workloop_core::observation::{
     BranchState, Completeness, DeliveryId, DeliveryScope, HostActionStatus, IssueState,
     NormalizedEffectFact, Observation, ObservationFact, ReadRevision, ReadSubject, RefRelation,
 };
-use workloop_core::review_arm::{CoverageReport, ObservedPull, ScanBounds};
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
@@ -2215,7 +2215,7 @@ impl FixtureGithub {
     pub fn reconcile_review_coverage(
         &self,
         store: &impl Store,
-        _config: &WorkloopConfig,
+        config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         repositories: &[RepositoryRef],
@@ -2223,6 +2223,7 @@ impl FixtureGithub {
     ) -> Result<CoverageReport, StoreError> {
         crate::coverage::reconcile_review_coverage(
             store,
+            config,
             repositories,
             bounds,
             clock,

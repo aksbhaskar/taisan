@@ -5,13 +5,14 @@
 
 use std::cell::Cell;
 
+use workloop_core::arm::{ArmDecision, ChangeBinding, ReviewArm};
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::{
     ActorRole, AdapterId, CredentialRef, HostActorId, HostActorRef, HostCapability, HostInstanceId,
     IssueRef, RepositoryId, RepositoryRef, RoleBinding, StoreId,
 };
-use workloop_core::observation::Observation;
+use workloop_core::observation::{DeliveryId, Observation};
 use workloop_core::store::{
     Deferral, Effect, HostActionIntent, IntakeCandidate, IntakeCandidateStatus, IntakeRun,
     OutboxHold, ReadView, RecoveryIntent, Store, StoreError, TxView,
@@ -27,6 +28,9 @@ fn host_instance() -> HostInstanceId {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: RepositoryRef::new(host_instance(), RepositoryId::trusted("local-repo")),
@@ -59,7 +63,6 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     }
 }
 
@@ -253,6 +256,48 @@ impl ReadView for FailingTx<'_> {
         unimplemented!()
     }
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError> {
+        unimplemented!()
+    }
+    fn change_binding(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Option<ChangeBinding>, StoreError> {
+        unimplemented!()
+    }
+    fn change_binding_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Option<ChangeBinding>, StoreError> {
+        unimplemented!()
+    }
+    fn open_arm(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Option<ReviewArm>, StoreError> {
+        unimplemented!()
+    }
+    fn arms_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<ReviewArm>, StoreError> {
+        unimplemented!()
+    }
+    fn open_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
+        unimplemented!()
+    }
+    fn arms_for_work(&self, _work_id: &WorkId) -> Result<Vec<ReviewArm>, StoreError> {
+        unimplemented!()
+    }
+    fn dropped_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
+        unimplemented!()
+    }
+    fn arm_decisions(&self, _arm_id: &str) -> Result<Vec<ArmDecision>, StoreError> {
+        unimplemented!()
+    }
+    fn arm_for_delivery(&self, _delivery: &DeliveryId) -> Result<Option<ReviewArm>, StoreError> {
         unimplemented!()
     }
     fn latest_round(&self, _work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError> {

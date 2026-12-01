@@ -75,6 +75,9 @@ fn config() -> WorkloopConfig {
             HostCapability::ReviewFindingsRead,
         ]),
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         lanes: LanePolicy::default(),
         required_checks: vec![],
         allowed_effects: AllowedEffects {
@@ -90,7 +93,6 @@ fn config() -> WorkloopConfig {
             transport_backoff_seconds: vec![0],
             ..WorkPolicy::default()
         },
-        review_arm: Default::default(),
     }
 }
 

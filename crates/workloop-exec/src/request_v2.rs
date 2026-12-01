@@ -24,7 +24,7 @@ use workloop_core::command::FindingChoice;
 use workloop_core::domain::{
     ADOPTED_ARTIFACT_PREFIX, AdoptedArtifact, ArtifactHandoff, Execution, FindingOccurrence,
     HandoffState, InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
-    VerificationOutcome, VerificationResult, Work, WorkId, issue_content_digest,
+    VerificationOutcome, VerificationResult, Work, WorkId, WorkProvenance, issue_content_digest,
 };
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
@@ -487,6 +487,58 @@ fn conflict_origin(
     }))
 }
 
+/// The wire review target for an adopted (review-only) Work —
+/// `change`/`base`/`head`/`diff_digest` exact like `wire_target`, but
+/// the base is the adopted binding's host-read fork point in place of
+/// the acknowledged handoff's (review-arming.md D2) and the workspace
+/// pins at the change head itself, so the produced-commit check does
+/// not apply.
+fn wire_target_adopted(
+    work: &Work,
+    target: &CoreDiffTarget,
+    binding: &workloop_core::arm::ChangeBinding,
+) -> Result<workloop_core::worker_v2::DiffTarget, DispatchRefusal> {
+    let base = binding
+        .base
+        .as_ref()
+        .ok_or_else(|| DispatchRefusal::ReviewSourceUnavailable {
+            detail: "the adopted binding records no base revision".into(),
+        })?;
+    if target.change.repository != work.binding.repository
+        || binding.repository != work.binding.repository
+        || base.repository != work.binding.repository
+    {
+        return Err(DispatchRefusal::HeadStale {
+            detail: "the current target names a foreign repository".into(),
+        });
+    }
+    if !is_hex_sha1(&base.object) || !is_hex_sha1(&target.head.object) {
+        return Err(DispatchRefusal::HeadStale {
+            detail: "the current target does not carry exact commit ids".into(),
+        });
+    }
+    let Some(target_revision) = &target.target_revision else {
+        return Err(DispatchRefusal::HeadStale {
+            detail: "the target-branch revision is not yet observed".into(),
+        });
+    };
+    let repository = work.binding.repository.clone();
+    let snapshot = DiffSnapshot::new(
+        target.change.clone(),
+        CommitRevision::new(repository.clone(), base.object.clone())
+            .map_err(|e| DispatchRefusal::HeadStale { detail: e })?,
+        CommitRevision::new(repository, target.head.object.clone())
+            .map_err(|e| DispatchRefusal::HeadStale { detail: e })?,
+    );
+    Ok(workloop_core::worker_v2::DiffTarget {
+        change: target.change.change_request.as_str().to_string(),
+        base: base.object.clone(),
+        head: target.head.object.clone(),
+        diff_digest: snapshot.snapshot_id(),
+        target_revision: Some(target_revision.object.clone()),
+    })
+}
+
 /// The wire review target for the Work's current accepted head —
 /// `change`/`base`/`head` exact, `diff_digest` derived from the same
 /// `(change, base, head)` triple `DiffSnapshot` digests everywhere
@@ -691,6 +743,10 @@ struct Durable {
     /// pass, fail, and inconclusive alike — the machine evidence an
     /// InvariantCheck judges from.
     verification: Vec<VerificationResult>,
+    /// The adopted Work's change binding (D2): the bound-change record
+    /// a review-only Work reads its base and target-branch revisions
+    /// from in place of a producing handoff.
+    adopted_binding: Option<workloop_core::arm::ChangeBinding>,
 }
 
 fn gather(
@@ -721,6 +777,11 @@ fn gather(
     let spec = tx
         .spec(&work.id, Some(request.spec_revision))?
         .ok_or_else(|| refusal(invalid("request spec revision is not recorded")))?;
+    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
+        tx.change_binding_for_work(&work.id)?
+    } else {
+        None
+    };
 
     let needs_predecessor = matches!(
         request.role,
@@ -812,6 +873,7 @@ fn gather(
         judged_round,
         failed_verification,
         verification,
+        adopted_binding,
     })
 }
 
@@ -934,17 +996,37 @@ pub fn build_request_body(
                 other => BuildError::Fault(other.to_string()),
             })?
         }
-        _ => durable
-            .predecessor
-            .as_ref()
-            .map(|p| p.base().to_string())
-            .filter(|b| !b.is_empty())
-            .ok_or_else(|| {
-                refusal(DispatchRefusal::BaseUnavailable {
-                    detail: "no acknowledged handoff or adopted head records the workspace base"
-                        .into(),
-                })
-            })?,
+        _ => {
+            if durable.work.provenance == WorkProvenance::Adopted {
+                // D2: the adopted (review-only) workspace pins at the
+                // change head itself — the current accepted target's
+                // head — in place of a handoff base the Work never
+                // produced (`wire_target_adopted` reads the diff base
+                // from the adopted binding instead).
+                durable
+                    .target
+                    .as_ref()
+                    .map(|t| t.head.object.clone())
+                    .ok_or_else(|| {
+                        refusal(DispatchRefusal::BaseUnavailable {
+                            detail: "no current accepted diff target for this work".into(),
+                        })
+                    })?
+            } else {
+                durable
+                    .predecessor
+                    .as_ref()
+                    .map(|p| p.base().to_string())
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| {
+                        refusal(DispatchRefusal::BaseUnavailable {
+                            detail: "no acknowledged handoff or adopted head records the \
+                                     workspace base"
+                                .into(),
+                        })
+                    })?
+            }
+        }
     };
 
     // --- task body ------------------------------------------------------
@@ -1197,15 +1279,26 @@ pub fn build_request_body(
                 })
             })?;
             // The review base is the recorded fork point: the
-            // acknowledged handoff's (or adopted head's) base — the
-            // same durable start the producing workspace pinned.
-            let predecessor = durable.predecessor.as_ref().ok_or_else(|| {
-                refusal(DispatchRefusal::ReviewSourceUnavailable {
-                    detail: "no acknowledged handoff or adopted head records the review base"
-                        .into(),
-                })
-            })?;
-            let wire = wire_target(&durable.work, target, predecessor)?;
+            // acknowledged handoff's (or adopted head's) base for lane
+            // Work — the same durable start the producing workspace
+            // pinned — or the adopted binding's host-read base for a
+            // review-only Work that never had a producing handoff (D2).
+            let wire = if durable.work.provenance == WorkProvenance::Adopted {
+                let binding = durable.adopted_binding.as_ref().ok_or_else(|| {
+                    refusal(DispatchRefusal::ReviewSourceUnavailable {
+                        detail: "no change binding records the adopted review base".into(),
+                    })
+                })?;
+                wire_target_adopted(&durable.work, target, binding)?
+            } else {
+                let predecessor = durable.predecessor.as_ref().ok_or_else(|| {
+                    refusal(DispatchRefusal::ReviewSourceUnavailable {
+                        detail: "no acknowledged handoff or adopted head records the review base"
+                            .into(),
+                    })
+                })?;
+                wire_target(&durable.work, target, predecessor)?
+            };
             // Prior-review context: the newest sealed round across all
             // targets, with its occurrence set and exact-set judgment —
             // read back fresh because the gather collected identities

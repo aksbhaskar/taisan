@@ -56,6 +56,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -84,7 +87,6 @@ fn config() -> WorkloopConfig {
         },
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
-        review_arm: Default::default(),
     }
 }
 
@@ -475,8 +477,8 @@ fn attention_versions_and_acknowledgement() {
             origin: Origin("cli".into()),
             idempotency_key: "q4-ack".into(),
             body: CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: att_id.clone(),
             },
         },
@@ -531,8 +533,8 @@ fn merge_check_records_do_not_resurface_acknowledged_attention() {
             origin: Origin("cli".into()),
             idempotency_key: "q-mergecheck-ack".into(),
             body: CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: att_id,
             },
         },
@@ -599,8 +601,8 @@ fn acknowledge_requires_a_currently_derivable_attention_version() {
                 origin: Origin("cli".into()),
                 idempotency_key: key.into(),
                 body: CommandBody::Acknowledge {
-                    work_id: work_id.clone(),
-                    expected_work_version: 1,
+                    work_id: Some(work_id.clone()),
+                    expected_work_version: Some(1),
                     attention_id: attention_id.to_string(),
                 },
             },
@@ -687,8 +689,8 @@ fn repeated_pause_and_new_evidence_get_fresh_attention_versions() {
             origin: Origin("cli".into()),
             idempotency_key: "ack-first-pause".into(),
             body: CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: first.clone(),
             },
         },

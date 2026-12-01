@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{ExecutionId, WorkId, canonical_json, new_id, sha256_hex};
 use workloop_core::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, HostActorId,
@@ -55,7 +56,6 @@ use workloop_core::observation::{
     DeliveryScope, HostActionStatus, IssueState, NormalizedEffectFact, Observation,
     ObservationFact, OccurrenceInput, ReadSubject, RefRelation,
 };
-use workloop_core::review_arm::{CoverageReport, ScanBounds};
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
@@ -1504,7 +1504,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     pub fn reconcile_review_coverage(
         &mut self,
         store: &impl Store,
-        _config: &WorkloopConfig,
+        config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         repositories: &[RepositoryRef],
@@ -1523,6 +1523,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
         crate::coverage::reconcile_review_coverage(
             store,
+            config,
             repositories,
             bounds,
             clock,

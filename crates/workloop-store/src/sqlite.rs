@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `24` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `23`
+//! `PRAGMA user_version` is the format gate: `25` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `24`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -22,15 +22,17 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use workloop_core::arm::{
+    ArmDecision, ArmHold, ArmState, BindingProvenance, ChangeBinding, ReviewArm,
+};
 use workloop_core::command::{CommandDecision, CommandId};
 use workloop_core::domain::*;
 use workloop_core::identity::{
-    AdapterId, ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryId,
+    AdapterId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryId,
     RepositoryRef, StoreId, canonical_host_instance,
 };
 use workloop_core::observation::{DeliveryId, DeliveryScope, Observation};
 use workloop_core::ports::ProcessEvidence;
-use workloop_core::review_arm::{ReviewArm, ReviewArmEvent};
 use workloop_core::store::{
     CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate, IntakeCandidateStatus,
     IntakeRun, IntakeRunState, IntakeSettingsRecord, IntakeSourceOwner, OutboxHold, ReadView,
@@ -81,8 +83,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `24` adds the `review_coverage` per-head evidence table and the
 /// `review_repository_service` per-repository service stamp
 /// (`docs/review-arming.md` §6, #322).
+/// `25` reshapes `review_arms` into the producer-liveness
+/// gate's arm ledger, replaces `review_arm_events` with the
+/// `review_arm_decisions` log, adds `change_bindings`, and adds
+/// `works.provenance` (`docs/review-arming.md` §3–§4, #311).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 24;
+pub(crate) const FORMAT_VERSION: i64 = 25;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -96,6 +102,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "body_catalog",
     "body_pins",
     "capacity_slots",
+    "change_bindings",
     "commands",
     "deferrals",
     "event_log",
@@ -120,7 +127,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "recovery_decisions",
     "recovery_intents",
     "resource_reservations",
-    "review_arm_events",
+    "review_arm_decisions",
     "review_arms",
     "review_coverage",
     "review_repository_service",
@@ -213,6 +220,11 @@ const V23_ADDED_TABLES: &[&str] = &["adopted_artifacts"];
 /// batch on upgrade.
 const V24_ADDED_TABLES: &[&str] = &["review_coverage", "review_repository_service"];
 
+/// The tables the v24 → v25 migration adds (the review-arming gate:
+/// durable change bindings and the arm decision log, #311; the
+/// `review_arms` reshape, the `review_arm_events` drop, and
+/// `works.provenance` are guarded ALTER/DDL, not new tables).
+const V25_ADDED_TABLES: &[&str] = &["change_bindings", "review_arm_decisions"];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -484,8 +496,9 @@ impl SqliteStore {
             // add a column, not a table), and a v18–v20 file
             // everything except v20's reconcile cursor, v21's arm
             // ledger, v22's verification record, v23's
-            // adopted-artifact rows, and v24's coverage tables (v19
-            // and v23 each add a column, not a table). A
+            // adopted-artifact rows, v24's coverage tables, and
+            // v25's gate tables (v19 and v23 each add a column,
+            // not a table). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -512,6 +525,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -531,6 +545,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -549,6 +564,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -566,6 +582,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -582,6 +599,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -597,6 +615,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -611,6 +630,7 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -629,12 +649,15 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
                 // A v15–v17 file holds every table except the v18
-                // hold record, v20's reconcile cursor, and v21's
-                // review-arm tables (v16 and v17 each add a column,
+                // hold record, v20's reconcile cursor, v21's
+                // review-arm tables, v22's verification record, v23's
+                // adopted-artifact rows, v24's coverage tables, and
+                // v25's gate tables (v16 and v17 each add a column,
                 // not a table, and v19 adds a column, not a table).
                 EXPECTED_TABLES
                     .iter()
@@ -645,14 +668,15 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
                 // A v18–v19 file holds every table except v20's
                 // reconcile cursor, v21's arm-ledger tables, v22's
                 // verification record, v23's adopted-artifact rows,
-                // and v24's coverage tables (v19 adds a column, not
-                // a table).
+                // v24's coverage tables, and v25's gate tables (v19
+                // and v23 each add a column, not a table).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -661,12 +685,13 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
                 // A v20 file went through the v19 → v20 migration, so
                 // it already holds the reconcile cursor; only v21's,
-                // v22's, v23's, and v24's tables may be absent.
+                // v22's, v23's, v24's, and v25's tables may be absent.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -674,31 +699,47 @@ impl SqliteStore {
                             && !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
                 // A v21 file lacks v22's verification record, v23's
-                // adopted-artifact rows, and v24's coverage tables.
+                // adopted-artifact rows, v24's coverage tables, and
+                // v25's gate tables (the v25 reshape of review_arms
+                // and the review_arm_events drop are column/table
+                // work the name check cannot see).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
                         !V22_ADDED_TABLES.contains(t)
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
-                // A v22 file lacks v23's adopted-artifact rows and
-                // v24's coverage tables.
+                // A v22 file lacks v23's adopted-artifact rows, v24's
+                // coverage tables, and v25's gate tables.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V23_ADDED_TABLES.contains(t) && !V24_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
+                    })
+                    .all(|t| present.contains(*t))
+            } else if version < 24 {
+                // A v23 file lacks v24's coverage tables and v25's
+                // gate tables.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V24_ADDED_TABLES.contains(t) && !V25_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             } else {
-                // A v23 file lacks only v24's coverage tables.
+                // A v24 file lacks only v25's gate tables.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V24_ADDED_TABLES.contains(t))
+                    .filter(|t| !V25_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -717,12 +758,34 @@ impl SqliteStore {
             // work_usage.merge_check_services,
             // invocation_requests.placement_binding,
             // artifact_handoffs.verification_placement,
-            // works.change_binding, and the
+            // works.change_binding, works.provenance, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
             // guarded by NOT EXISTS).
             let tx = conn.unchecked_transaction().map_err(internal)?;
+            // v21's `review_arms` predates the producer-liveness gate
+            // ledger shape (#310 ingest slice vs #311's gate record). A
+            // table carrying the v21-only `host` column is moved aside
+            // before the SCHEMA batch so SCHEMA recreates the current
+            // shape plus its indexes; the rows are copied back below.
+            // `review_arm_events` (the ingest-side per-event dedup log)
+            // is retired outright — the arm row's `delivery` column is
+            // the surviving dedup store.
+            let has_legacy_arms: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_arms') \
+                     WHERE name='host')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_legacy_arms {
+                tx.execute_batch("ALTER TABLE review_arms RENAME TO review_arms_v21")
+                    .map_err(internal)?;
+            }
+            tx.execute_batch("DROP TABLE IF EXISTS review_arm_events")
+                .map_err(internal)?;
             tx.execute_batch(SCHEMA).map_err(internal)?;
             let has_descendants: bool = tx
                 .query_row(
@@ -864,6 +927,21 @@ impl SqliteStore {
                 tx.execute_batch("ALTER TABLE works ADD COLUMN change_binding TEXT")
                     .map_err(internal)?;
             }
+            let has_work_provenance: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('works') \
+                     WHERE name='provenance')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_work_provenance {
+                tx.execute_batch(
+                    "ALTER TABLE works ADD COLUMN provenance TEXT NOT NULL DEFAULT 'lane' \
+                     CHECK (provenance IN ('lane','adopted'))",
+                )
+                .map_err(internal)?;
+            }
             // A pre-ledger store recorded protection as the bare
             // `pinned` boolean. Reconstruct the ledger row under the
             // unnamed `registered` dependency so the materialized flag
@@ -878,6 +956,143 @@ impl SqliteStore {
                 [],
             )
             .map_err(internal)?;
+            // v21 → v25 arm-ledger carryover: port the v21 rows into the
+            // reshaped `review_arms` (renamed aside before SCHEMA ran).
+            // v21 stored the change identity split across `host` +
+            // `repository` columns and the heads as bare object strings;
+            // the v25 row carries the `RepositoryRef` and
+            // `CommitRevision`s as JSON, so the old columns are decoded
+            // here and re-encoded through the same helpers the codec
+            // uses. `author` narrows from the JSON `HostActorRef` to the
+            // actor id string the v25 record keeps; `delivery` is the
+            // same `DeliveryId` JSON on both sides and passes through.
+            // Gate-only columns (`source_branch`, `target_branch`,
+            // `base`, `target_revision`, `bound_*`, `deferred_since`,
+            // `armed_*`) have no v21 source and stay NULL — a
+            // `pending`/`deferred` arm the gate next evaluates simply
+            // binds through the ordinary `change_binding` path.
+            let has_arms_v21: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='review_arms_v21')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_arms_v21 {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT arm_id, host, repository, change_request, event_head, \
+                         resolved_head, source, author, delivery, state, hold_reason, \
+                         state_reason, revisit_count, revisit_due_unix_seconds, \
+                         emitted_at, last_event_unix_seconds, recorded_seq, armed_seq \
+                         FROM review_arms_v21",
+                    )
+                    .map_err(internal)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, String>(9)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
+                            r.get::<_, i64>(12)?,
+                            r.get::<_, Option<i64>>(13)?,
+                            r.get::<_, i64>(14)?,
+                            r.get::<_, i64>(15)?,
+                            r.get::<_, i64>(16)?,
+                            r.get::<_, Option<i64>>(17)?,
+                        ))
+                    })
+                    .map_err(internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(internal)?;
+                drop(stmt);
+                for (
+                    arm_id,
+                    host,
+                    repository_id,
+                    change_request,
+                    event_head,
+                    resolved_head,
+                    source,
+                    author,
+                    delivery,
+                    state,
+                    hold_reason,
+                    state_reason,
+                    revisit_count,
+                    revisit_due,
+                    emitted_at,
+                    last_event,
+                    recorded_seq,
+                    armed_seq,
+                ) in rows
+                {
+                    let canonical = canonical_host_instance(&host);
+                    let repository = RepositoryRef::new(
+                        HostInstanceId::trusted(if canonical.is_empty() {
+                            host
+                        } else {
+                            canonical
+                        }),
+                        RepositoryId::trusted(repository_id),
+                    );
+                    let author = author
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<HostActorRef>(s).ok())
+                        .map(|a| a.actor.as_str().to_string());
+                    tx.execute(
+                        "INSERT INTO review_arms (arm_id, repository, change_request, \
+                         event_head, resolved_head, source, author, delivery, \
+                         emitted_at_unix_seconds, state, hold_reason, revisit_count, \
+                         next_revisit_unix_seconds, last_head_update_unix_seconds, \
+                         recorded_seq, armed_seq, closed_reason) \
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,\
+                         ?15,?16,?17)",
+                        params![
+                            arm_id,
+                            json(&repository)?,
+                            change_request,
+                            json(&CommitRevision {
+                                repository: repository.clone(),
+                                object: event_head,
+                            })?,
+                            resolved_head
+                                .map(|object| {
+                                    json(&CommitRevision {
+                                        repository: repository.clone(),
+                                        object,
+                                    })
+                                })
+                                .transpose()?,
+                            source,
+                            author,
+                            delivery,
+                            emitted_at,
+                            state,
+                            hold_reason,
+                            revisit_count,
+                            revisit_due,
+                            last_event,
+                            recorded_seq,
+                            armed_seq,
+                            state_reason,
+                        ],
+                    )
+                    .map_err(internal)?;
+                }
+                tx.execute_batch("DROP TABLE review_arms_v21")
+                    .map_err(internal)?;
+            }
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
                 .map_err(internal)?;
             tx.commit().map_err(internal)?;
@@ -1349,124 +1564,6 @@ fn issue_key(issue: &workloop_core::identity::IssueRef) -> String {
         .unwrap_or_else(|_| unreachable!("issue key serializes"))
 }
 
-/// The change-request identity the ledger keys on: canonical host
-/// instance plus the opaque repository/change ids — never the display
-/// number. A request carrying an endpoint-spelled host still binds to
-/// the same durable change, the same reduction every durable read
-/// applies (`canonical_issue`).
-fn canonical_change(change: &ChangeRequestRef) -> ChangeRequestRef {
-    let mut change = change.clone();
-    let canonical = canonical_host_instance(change.repository.host.as_str());
-    if !canonical.is_empty() {
-        change.repository.host = HostInstanceId::trusted(canonical);
-    }
-    change
-}
-
-const REVIEW_ARM_COLS: &str = "arm_id, host, repository, change_request, \
-    display_number, event_head, resolved_head, source, author, delivery, \
-    state, hold_reason, state_reason, revisit_count, \
-    revisit_due_unix_seconds, emitted_at, last_event_unix_seconds, \
-    recorded_seq, armed_seq";
-
-fn review_arm_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewArm, rusqlite::Error> {
-    let repository = RepositoryRef::new(
-        HostInstanceId::trusted(canonical_host_instance(&row.get::<_, String>(1)?)),
-        RepositoryId::trusted(row.get::<_, String>(2)?),
-    );
-    Ok(ReviewArm {
-        arm_id: row.get(0)?,
-        change: ChangeRequestRef {
-            repository: repository.clone(),
-            change_request: ChangeRequestId::trusted(row.get::<_, String>(3)?),
-            display_number: row.get::<_, Option<i64>>(4)?.map(|n| n as u64),
-        },
-        event_head: CommitRevision {
-            repository: repository.clone(),
-            object: row.get(5)?,
-        },
-        resolved_head: row
-            .get::<_, Option<String>>(6)?
-            .map(|object| CommitRevision {
-                repository: repository.clone(),
-                object,
-            }),
-        source: workloop_core::review_arm::ArmSource::parse(&row.get::<_, String>(7)?)
-            .ok_or_else(|| conv("review_arms.source: unknown value"))?,
-        author: opt_de_row(row.get::<_, Option<String>>(8)?)?,
-        delivery: opt_de_row(row.get::<_, Option<String>>(9)?)?,
-        state: workloop_core::review_arm::ReviewArmState::parse(&row.get::<_, String>(10)?)
-            .ok_or_else(|| conv("review_arms.state: unknown value"))?,
-        hold_reason: match row.get::<_, Option<String>>(11)? {
-            None => None,
-            Some(s) => Some(
-                workloop_core::review_arm::ArmHoldReason::parse(&s)
-                    .ok_or_else(|| conv("review_arms.hold_reason: unknown value"))?,
-            ),
-        },
-        state_reason: row.get(12)?,
-        revisit_count: row.get::<_, i64>(13)? as u32,
-        revisit_due_unix_seconds: row.get(14)?,
-        emitted_at: row.get(15)?,
-        last_event_unix_seconds: row.get(16)?,
-        recorded_seq: row.get(17)?,
-        armed_seq: row.get(18)?,
-    })
-}
-
-const REVIEW_ARM_EVENT_COLS: &str = "recorded_seq, arm_id, host, repository, \
-    change_request, event_head, source, action, author, emitted_at, \
-    decision, reason, delivery_scope, delivery_host, delivery_source, \
-    delivery_event_id";
-
-fn review_arm_event_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewArmEvent, rusqlite::Error> {
-    let repository = RepositoryRef::new(
-        HostInstanceId::trusted(canonical_host_instance(&row.get::<_, String>(2)?)),
-        RepositoryId::trusted(row.get::<_, String>(3)?),
-    );
-    let scope: Option<String> = row.get(12)?;
-    let host: Option<String> = row.get(13)?;
-    let source: Option<String> = row.get(14)?;
-    let event_id: Option<String> = row.get(15)?;
-    let delivery = match (scope.as_deref(), host, source, event_id) {
-        (Some("host"), Some(h), Some(s), Some(e)) => Some(DeliveryId {
-            scope: DeliveryScope::Host {
-                host: HostInstanceId::trusted(h),
-            },
-            source: s,
-            event_id: e,
-        }),
-        (Some("local"), _, Some(s), Some(e)) => Some(DeliveryId {
-            scope: DeliveryScope::Local,
-            source: s,
-            event_id: e,
-        }),
-        _ => None,
-    };
-    Ok(ReviewArmEvent {
-        recorded_seq: row.get(0)?,
-        arm_id: row.get(1)?,
-        change: ChangeRequestRef {
-            repository: repository.clone(),
-            change_request: ChangeRequestId::trusted(row.get::<_, String>(4)?),
-            display_number: None,
-        },
-        event_head: CommitRevision {
-            repository,
-            object: row.get(5)?,
-        },
-        source: workloop_core::review_arm::ArmSource::parse(&row.get::<_, String>(6)?)
-            .ok_or_else(|| conv("review_arm_events.source: unknown value"))?,
-        action: row.get(7)?,
-        author: opt_de_row(row.get::<_, Option<String>>(8)?)?,
-        emitted_at: row.get(9)?,
-        decision: workloop_core::review_arm::ArmEventDecision::parse(&row.get::<_, String>(10)?)
-            .ok_or_else(|| conv("review_arm_events.decision: unknown value"))?,
-        reason: row.get(11)?,
-        delivery,
-    })
-}
-
 struct Tx<'t> {
     tx: rusqlite::Transaction<'t>,
 }
@@ -1848,13 +1945,17 @@ fn work_from_row(row: &rusqlite::Row<'_>) -> Result<Work, rusqlite::Error> {
         approved_spec: row.get::<_, i64>(4)? as u64,
         source_gate: untag(&row.get::<_, String>(5)?)?,
         policy: de_row(&row.get::<_, String>(6)?)?,
+        provenance: match row.get::<_, String>(8)?.as_str() {
+            "adopted" => WorkProvenance::Adopted,
+            _ => WorkProvenance::Lane,
+        },
         created_seq: row.get(7)?,
-        change_binding: opt_de_row(row.get::<_, Option<String>>(8)?)?,
+        change_binding: opt_de_row(row.get::<_, Option<String>>(9)?)?,
     })
 }
 
 const WORK_COLS: &str = "id, version, binding, spec, approved_spec, source_gate, policy, \
-    created_seq, change_binding";
+    created_seq, provenance, change_binding";
 
 const ADOPTED_ARTIFACT_COLS: &str =
     "artifact_id, work_id, produced, base, manifest_digest, recorded_seq";
@@ -1868,6 +1969,266 @@ fn adopted_artifact_from_row(row: &rusqlite::Row<'_>) -> Result<AdoptedArtifact,
         manifest_digest: row.get(4)?,
         recorded_seq: row.get(5)?,
     })
+}
+
+const BINDING_COLS: &str = "repository, change_request, work_id, target_branch, base, target_revision, \
+     provenance, recorded_seq";
+
+fn binding_from_row(row: &rusqlite::Row<'_>) -> Result<ChangeBinding, rusqlite::Error> {
+    Ok(ChangeBinding {
+        repository: de_row(&row.get::<_, String>(0)?)?,
+        change_request: row.get(1)?,
+        work_id: WorkId(row.get(2)?),
+        target_branch: row.get(3)?,
+        base: opt_de_row(row.get::<_, Option<String>>(4)?)?,
+        target_revision: opt_de_row(row.get::<_, Option<String>>(5)?)?,
+        provenance: match row.get::<_, String>(6)?.as_str() {
+            "adopted" => BindingProvenance::Adopted,
+            _ => BindingProvenance::Lane,
+        },
+        recorded_seq: row.get(7)?,
+    })
+}
+
+const ARM_COLS: &str = "arm_id, repository, change_request, event_head, \
+    resolved_head, source, author, delivery, emitted_at_unix_seconds, \
+    source_branch, target_branch, base, target_revision, state, hold_reason, \
+    bound_work_id, bound_execution_id, deferred_since_unix_seconds, \
+    revisit_count, next_revisit_unix_seconds, last_head_update_unix_seconds, \
+    recorded_seq, armed_seq, armed_execution_id, armed_request_id, closed_reason";
+
+fn arm_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewArm, rusqlite::Error> {
+    let repository: workloop_core::identity::RepositoryRef = de_row(&row.get::<_, String>(1)?)?;
+    let change_request: String = row.get(2)?;
+    Ok(ReviewArm {
+        arm_id: row.get(0)?,
+        change: ChangeRequestRef {
+            repository,
+            change_request: workloop_core::identity::ChangeRequestId::trusted(change_request),
+            display_number: None,
+        },
+        event_head: de_row(&row.get::<_, String>(3)?)?,
+        resolved_head: opt_de_row(row.get::<_, Option<String>>(4)?)?,
+        source: match row.get::<_, String>(5)?.as_str() {
+            "lane_emit" => workloop_core::arm::ArmSource::LaneEmit,
+            "reconciler" => workloop_core::arm::ArmSource::Reconciler,
+            _ => workloop_core::arm::ArmSource::Webhook,
+        },
+        author: row.get(6)?,
+        delivery: opt_de_row(row.get::<_, Option<String>>(7)?)?,
+        emitted_at_unix_seconds: row.get(8)?,
+        source_branch: row.get(9)?,
+        target_branch: row.get(10)?,
+        base: opt_de_row(row.get::<_, Option<String>>(11)?)?,
+        target_revision: opt_de_row(row.get::<_, Option<String>>(12)?)?,
+        state: match row.get::<_, String>(13)?.as_str() {
+            "deferred" => ArmState::Deferred,
+            "armed" => ArmState::Armed,
+            "superseded" => ArmState::Superseded,
+            "dropped" => ArmState::Dropped,
+            "skipped" => ArmState::Skipped,
+            _ => ArmState::Pending,
+        },
+        hold_reason: row
+            .get::<_, Option<String>>(14)?
+            .as_deref()
+            .map(|s| match s {
+                "binding_unresolvable" => ArmHold::BindingUnresolvable,
+                "dispatch_deferred" => ArmHold::DispatchDeferred,
+                _ => ArmHold::ProducerLive,
+            }),
+        bound_work_id: row.get::<_, Option<String>>(15)?.map(WorkId),
+        bound_execution_id: row.get::<_, Option<String>>(16)?.map(ExecutionId),
+        deferred_since_unix_seconds: row.get(17)?,
+        revisit_count: row.get::<_, i64>(18)? as u32,
+        next_revisit_unix_seconds: row.get(19)?,
+        last_head_update_unix_seconds: row.get(20)?,
+        recorded_seq: row.get(21)?,
+        armed_seq: row.get(22)?,
+        armed_execution_id: row.get::<_, Option<String>>(23)?.map(ExecutionId),
+        armed_request_id: row.get(24)?,
+        closed_reason: row.get(25)?,
+    })
+}
+
+fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlite::Error> {
+    Ok(ArmDecision {
+        arm_id: row.get(0)?,
+        seq: row.get(1)?,
+        decision: row.get(2)?,
+        reason: row.get(3)?,
+        source: untag(&row.get::<_, String>(4)?)?,
+    })
+}
+
+/// Upgrade-guarded upsert of the change→Work binding: a write over an
+/// existing row must read its exact `recorded_seq` (`expected_seq`), and
+/// a lane write keeps the previously recorded base/target revisions
+/// when it carries none (`COALESCE`).
+fn upsert_change_binding(
+    tx: &Tx<'_>,
+    binding: &ChangeBinding,
+    expected_seq: i64,
+) -> Result<(), StoreError> {
+    let repo = json(&binding.repository)?;
+    let n = tx.exec(
+        "UPDATE change_bindings SET work_id=?3, provenance=?4, \
+         target_branch=COALESCE(?5, target_branch), \
+         base=COALESCE(?6, base), \
+         target_revision=COALESCE(?7, target_revision), recorded_seq=?8 \
+         WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9",
+        params![
+            repo,
+            binding.change_request,
+            binding.work_id.0,
+            tag(&binding.provenance),
+            binding.target_branch,
+            binding.base.as_ref().map(json).transpose()?,
+            binding.target_revision.as_ref().map(json).transpose()?,
+            binding.recorded_seq,
+            expected_seq,
+        ],
+    )?;
+    if n > 0 {
+        return Ok(());
+    }
+    let exists: bool = tx
+        .tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM change_bindings \
+             WHERE repository=?1 AND change_request=?2)",
+            params![repo, binding.change_request],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    if exists {
+        return Err(StoreError::ConstraintConflict {
+            detail: "change_binding recorded_seq conflict".into(),
+        });
+    }
+    tx.exec(
+        "INSERT INTO change_bindings (repository, change_request, work_id, \
+         target_branch, base, target_revision, provenance, recorded_seq) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            repo,
+            binding.change_request,
+            binding.work_id.0,
+            binding.target_branch,
+            binding.base.as_ref().map(json).transpose()?,
+            binding.target_revision.as_ref().map(json).transpose()?,
+            tag(&binding.provenance),
+            binding.recorded_seq,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Version-guarded upsert of one deferred-arm ledger row: absent inserts,
+/// existing updates only against the `recorded_seq` the caller read.
+fn upsert_review_arm(tx: &Tx<'_>, arm: &ReviewArm, expected_seq: i64) -> Result<(), StoreError> {
+    let repo = json(&arm.change.repository)?;
+    let exists: bool = tx
+        .tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_arms WHERE arm_id=?1)",
+            params![arm.arm_id],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    if !exists {
+        tx.exec(
+            "INSERT INTO review_arms (arm_id, repository, change_request, \
+             event_head, resolved_head, source, author, delivery, \
+             emitted_at_unix_seconds, source_branch, target_branch, base, \
+             target_revision, state, hold_reason, bound_work_id, \
+             bound_execution_id, deferred_since_unix_seconds, revisit_count, \
+             next_revisit_unix_seconds, last_head_update_unix_seconds, \
+             recorded_seq, armed_seq, armed_execution_id, armed_request_id, \
+             closed_reason) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,\
+             ?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+            params![
+                arm.arm_id,
+                repo,
+                arm.change.change_request.as_str(),
+                json(&arm.event_head)?,
+                arm.resolved_head.as_ref().map(json).transpose()?,
+                tag(&arm.source),
+                arm.author,
+                arm.delivery.as_ref().map(json).transpose()?,
+                arm.emitted_at_unix_seconds,
+                arm.source_branch,
+                arm.target_branch,
+                arm.base.as_ref().map(json).transpose()?,
+                arm.target_revision.as_ref().map(json).transpose()?,
+                tag(&arm.state),
+                arm.hold_reason.as_ref().map(ArmHold::as_str),
+                arm.bound_work_id.as_ref().map(|w| w.0.clone()),
+                arm.bound_execution_id.as_ref().map(|e| e.0.clone()),
+                arm.deferred_since_unix_seconds,
+                arm.revisit_count as i64,
+                arm.next_revisit_unix_seconds,
+                arm.last_head_update_unix_seconds,
+                arm.recorded_seq,
+                arm.armed_seq,
+                arm.armed_execution_id.as_ref().map(|e| e.0.clone()),
+                arm.armed_request_id,
+                arm.closed_reason,
+            ],
+        )?;
+        return Ok(());
+    }
+    let n = tx.exec(
+        "UPDATE review_arms SET repository=?2, change_request=?3, \
+         event_head=?4, resolved_head=?5, source=?6, author=?7, delivery=?8, \
+         emitted_at_unix_seconds=?9, source_branch=?10, target_branch=?11, \
+         base=?12, target_revision=?13, state=?14, hold_reason=?15, \
+         bound_work_id=?16, bound_execution_id=?17, \
+         deferred_since_unix_seconds=?18, revisit_count=?19, \
+         next_revisit_unix_seconds=?20, last_head_update_unix_seconds=?21, \
+         recorded_seq=?22, armed_seq=?23, armed_execution_id=?24, \
+         armed_request_id=?25, closed_reason=?26 \
+         WHERE arm_id=?1 AND recorded_seq=?27",
+        params![
+            arm.arm_id,
+            repo,
+            arm.change.change_request.as_str(),
+            json(&arm.event_head)?,
+            arm.resolved_head.as_ref().map(json).transpose()?,
+            tag(&arm.source),
+            arm.author,
+            arm.delivery.as_ref().map(json).transpose()?,
+            arm.emitted_at_unix_seconds,
+            arm.source_branch,
+            arm.target_branch,
+            arm.base.as_ref().map(json).transpose()?,
+            arm.target_revision.as_ref().map(json).transpose()?,
+            tag(&arm.state),
+            arm.hold_reason.as_ref().map(ArmHold::as_str),
+            arm.bound_work_id.as_ref().map(|w| w.0.clone()),
+            arm.bound_execution_id.as_ref().map(|e| e.0.clone()),
+            arm.deferred_since_unix_seconds,
+            arm.revisit_count as i64,
+            arm.next_revisit_unix_seconds,
+            arm.last_head_update_unix_seconds,
+            arm.recorded_seq,
+            arm.armed_seq,
+            arm.armed_execution_id.as_ref().map(|e| e.0.clone()),
+            arm.armed_request_id,
+            arm.closed_reason,
+            expected_seq,
+        ],
+    )?;
+    if n == 0 {
+        return Err(StoreError::ConstraintConflict {
+            detail: format!(
+                "review_arm {} recorded_seq conflict (expected {expected_seq})",
+                arm.arm_id
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn spec_from_row(row: &rusqlite::Row<'_>) -> Result<SpecSnapshot, rusqlite::Error> {
@@ -1929,11 +2290,11 @@ fn judgment_from_row(row: &rusqlite::Row<'_>) -> Result<RoundJudgment, rusqlite:
 
 fn review_coverage_from_row(
     row: &rusqlite::Row<'_>,
-) -> Result<workloop_core::review_arm::ReviewCoverage, rusqlite::Error> {
+) -> Result<workloop_core::coverage::ReviewCoverage, rusqlite::Error> {
     let change: ChangeRequestRef = de_row(&row.get::<_, String>(2)?)?;
     let head =
         CommitRevision::new(change.repository.clone(), row.get::<_, String>(3)?).map_err(conv)?;
-    Ok(workloop_core::review_arm::ReviewCoverage {
+    Ok(workloop_core::coverage::ReviewCoverage {
         repository: change.repository.clone(),
         head,
         class: untag(&row.get::<_, String>(4)?)?,
@@ -2938,6 +3299,116 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn change_binding(
+        &self,
+        repository: &workloop_core::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Option<ChangeBinding>, StoreError> {
+        self.query_opt(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE repository=?1 AND change_request=?2"
+            ),
+            params![json(repository)?, change_request],
+            binding_from_row,
+        )
+    }
+
+    fn change_binding_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Option<ChangeBinding>, StoreError> {
+        self.query_opt(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE work_id=?1 ORDER BY recorded_seq DESC LIMIT 1"
+            ),
+            params![work_id.0],
+            binding_from_row,
+        )
+    }
+
+    fn open_arm(
+        &self,
+        repository: &workloop_core::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Option<ReviewArm>, StoreError> {
+        self.query_opt(
+            &format!(
+                "SELECT {ARM_COLS} FROM review_arms \
+                 WHERE repository=?1 AND change_request=?2 \
+                 AND state IN ('pending','deferred')"
+            ),
+            params![json(repository)?, change_request],
+            arm_from_row,
+        )
+    }
+
+    fn arms_for_change(
+        &self,
+        repository: &workloop_core::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<ReviewArm>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {ARM_COLS} FROM review_arms \
+                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+            ),
+            params![json(repository)?, change_request],
+            arm_from_row,
+        )
+    }
+
+    fn open_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {ARM_COLS} FROM review_arms \
+                 WHERE state IN ('pending','deferred') ORDER BY recorded_seq"
+            ),
+            [],
+            arm_from_row,
+        )
+    }
+
+    fn arms_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewArm>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {ARM_COLS} FROM review_arms \
+                 WHERE bound_work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            arm_from_row,
+        )
+    }
+
+    fn dropped_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {ARM_COLS} FROM review_arms \
+                 WHERE state='dropped' ORDER BY recorded_seq"
+            ),
+            [],
+            arm_from_row,
+        )
+    }
+
+    fn arm_decisions(&self, arm_id: &str) -> Result<Vec<ArmDecision>, StoreError> {
+        self.query_all(
+            "SELECT arm_id, seq, decision, reason, source \
+             FROM review_arm_decisions WHERE arm_id=?1 ORDER BY id",
+            params![arm_id],
+            arm_decision_from_row,
+        )
+    }
+
+    fn arm_for_delivery(&self, delivery: &DeliveryId) -> Result<Option<ReviewArm>, StoreError> {
+        self.query_opt(
+            &format!("SELECT {ARM_COLS} FROM review_arms WHERE delivery=?1"),
+            params![json(delivery)?],
+            arm_from_row,
+        )
+    }
+
     fn latest_round(&self, work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError> {
         self.query_opt(
             "SELECT id, work_id, target, source, source_revision, completeness, \
@@ -2958,18 +3429,18 @@ impl ReadView for Tx<'_> {
         )
     }
 
-    fn review_arms(&self) -> Result<Vec<workloop_core::review_arm::ReviewArm>, StoreError> {
+    fn review_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
         self.query_all(
-            &format!("SELECT {REVIEW_ARM_COLS} FROM review_arms ORDER BY recorded_seq"),
+            &format!("SELECT {ARM_COLS} FROM review_arms ORDER BY recorded_seq"),
             [],
-            review_arm_from_row,
+            arm_from_row,
         )
     }
 
     fn review_coverage(
         &self,
         repository: &RepositoryRef,
-    ) -> Result<Vec<workloop_core::review_arm::ReviewCoverage>, StoreError> {
+    ) -> Result<Vec<workloop_core::coverage::ReviewCoverage>, StoreError> {
         self.query_all(
             "SELECT repository, change_request, \"change\", head, class, \
              decision, work_id, arm_id, observed_unix_seconds, recorded_seq \
@@ -3049,111 +3520,6 @@ impl ReadView for Tx<'_> {
                     seq: row.get(8)?,
                 })
             },
-        )
-    }
-
-    fn open_review_arm(&self, change: &ChangeRequestRef) -> Result<Option<ReviewArm>, StoreError> {
-        let change = canonical_change(change);
-        self.query_opt(
-            &format!(
-                "SELECT {REVIEW_ARM_COLS} FROM review_arms \
-                 WHERE host=?1 AND repository=?2 AND change_request=?3 \
-                 AND state IN ('pending', 'deferred')"
-            ),
-            params![
-                change.repository.host.as_str(),
-                change.repository.repository.as_str(),
-                change.change_request.as_str()
-            ],
-            review_arm_from_row,
-        )
-    }
-
-    fn review_arms_for_change(
-        &self,
-        change: &ChangeRequestRef,
-    ) -> Result<Vec<ReviewArm>, StoreError> {
-        let change = canonical_change(change);
-        self.query_all(
-            &format!(
-                "SELECT {REVIEW_ARM_COLS} FROM review_arms \
-                 WHERE host=?1 AND repository=?2 AND change_request=?3 \
-                 ORDER BY recorded_seq"
-            ),
-            params![
-                change.repository.host.as_str(),
-                change.repository.repository.as_str(),
-                change.change_request.as_str()
-            ],
-            review_arm_from_row,
-        )
-    }
-
-    fn open_review_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
-            &format!(
-                "SELECT {REVIEW_ARM_COLS} FROM review_arms \
-                 WHERE state IN ('pending', 'deferred') ORDER BY recorded_seq"
-            ),
-            [],
-            review_arm_from_row,
-        )
-    }
-
-    fn review_arm_event_for_delivery(
-        &self,
-        delivery: &DeliveryId,
-    ) -> Result<Option<ReviewArmEvent>, StoreError> {
-        let (scope, host, source, event_id) = match delivery {
-            DeliveryId {
-                scope: DeliveryScope::Host { host },
-                source,
-                event_id,
-            } => (
-                "host".to_string(),
-                host.as_str().to_string(),
-                source.clone(),
-                event_id.clone(),
-            ),
-            DeliveryId {
-                scope: DeliveryScope::Local,
-                source,
-                event_id,
-            } => (
-                "local".to_string(),
-                String::new(),
-                source.clone(),
-                event_id.clone(),
-            ),
-        };
-        self.query_opt(
-            &format!(
-                "SELECT {REVIEW_ARM_EVENT_COLS} FROM review_arm_events \
-                 WHERE delivery_scope=?1 AND delivery_host=?2 \
-                 AND delivery_source=?3 AND delivery_event_id=?4"
-            ),
-            params![scope, host, source, event_id],
-            review_arm_event_from_row,
-        )
-    }
-
-    fn review_arm_events_for_change(
-        &self,
-        change: &ChangeRequestRef,
-    ) -> Result<Vec<ReviewArmEvent>, StoreError> {
-        let change = canonical_change(change);
-        self.query_all(
-            &format!(
-                "SELECT {REVIEW_ARM_EVENT_COLS} FROM review_arm_events \
-                 WHERE host=?1 AND repository=?2 AND change_request=?3 \
-                 ORDER BY recorded_seq"
-            ),
-            params![
-                change.repository.host.as_str(),
-                change.repository.repository.as_str(),
-                change.change_request.as_str()
-            ],
-            review_arm_event_from_row,
         )
     }
 
@@ -3569,7 +3935,7 @@ impl TxView for Tx<'_> {
 
     fn write_review_coverage(
         &mut self,
-        record: &workloop_core::review_arm::ReviewCoverage,
+        record: &workloop_core::coverage::ReviewCoverage,
     ) -> Result<(), StoreError> {
         self.exec(
             "INSERT INTO review_coverage (repository, change_request, \"change\", \
@@ -3643,9 +4009,9 @@ impl TxView for Tx<'_> {
             } => {
                 self.exec(
                     "INSERT INTO works (id, version, binding, spec, \
-                     approved_spec, source_gate, policy, created_seq, \
+                     approved_spec, source_gate, policy, created_seq, provenance, \
                      change_binding) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![
                         work.id.0,
                         work.version as i64,
@@ -3655,6 +4021,7 @@ impl TxView for Tx<'_> {
                         tag(&work.source_gate),
                         json(&work.policy)?,
                         work.created_seq,
+                        tag(&work.provenance),
                         opt_json(&work.change_binding)?,
                     ],
                 )?;
@@ -4529,6 +4896,29 @@ impl TxView for Tx<'_> {
                         settings.settings_revision,
                         i64::from(settings.pending_queue_limit),
                         settings.recorded_seq,
+                    ],
+                )?;
+            }
+            Effect::UpsertChangeBinding {
+                binding,
+                expected_seq,
+            } => {
+                upsert_change_binding(self, binding, *expected_seq)?;
+            }
+            Effect::UpsertReviewArm { arm, expected_seq } => {
+                upsert_review_arm(self, arm, *expected_seq)?;
+            }
+            Effect::InsertArmDecision { decision } => {
+                self.exec(
+                    "INSERT INTO review_arm_decisions \
+                     (arm_id, seq, decision, reason, source) \
+                     VALUES (?1,?2,?3,?4,?5)",
+                    params![
+                        decision.arm_id,
+                        decision.seq,
+                        decision.decision,
+                        decision.reason,
+                        tag(&decision.source),
                     ],
                 )?;
             }
@@ -5497,138 +5887,6 @@ impl TxView for Tx<'_> {
                         tag(&result.result),
                         result.output,
                         result.recorded_seq,
-                    ],
-                )?;
-            }
-            Effect::InsertReviewArm { arm } => {
-                let change = canonical_change(&arm.change);
-                self.exec(
-                    "INSERT INTO review_arms (arm_id, host, repository, \
-                     change_request, display_number, event_head, resolved_head, \
-                     source, author, delivery, state, hold_reason, state_reason, \
-                     revisit_count, revisit_due_unix_seconds, emitted_at, \
-                     last_event_unix_seconds, recorded_seq, armed_seq) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15, \
-                     ?16,?17,?18,?19)",
-                    params![
-                        arm.arm_id,
-                        change.repository.host.as_str(),
-                        change.repository.repository.as_str(),
-                        change.change_request.as_str(),
-                        change.display_number.map(|n| n as i64),
-                        arm.event_head.object,
-                        arm.resolved_head.as_ref().map(|h| h.object.clone()),
-                        arm.source.as_str(),
-                        arm.author.as_ref().map(json).transpose()?,
-                        arm.delivery.as_ref().map(json).transpose()?,
-                        arm.state.as_str(),
-                        arm.hold_reason.as_ref().map(|r| r.as_str()),
-                        arm.state_reason,
-                        i64::from(arm.revisit_count),
-                        arm.revisit_due_unix_seconds,
-                        arm.emitted_at,
-                        arm.last_event_unix_seconds,
-                        arm.recorded_seq,
-                        arm.armed_seq,
-                    ],
-                )?;
-            }
-            Effect::UpdateReviewArm { arm, expected_seq } => {
-                // Compare-and-set on recorded_seq — the guard
-                // UpsertHandoff uses: a decision made against a stale
-                // read conflicts instead of silently regressing the
-                // arm a newer event already retargeted.
-                let change = canonical_change(&arm.change);
-                let n = self.exec(
-                    "UPDATE review_arms SET host=?2, repository=?3, \
-                     change_request=?4, display_number=?5, event_head=?6, \
-                     resolved_head=?7, source=?8, author=?9, delivery=?10, \
-                     state=?11, hold_reason=?12, state_reason=?13, \
-                     revisit_count=?14, revisit_due_unix_seconds=?15, \
-                     emitted_at=?16, last_event_unix_seconds=?17, \
-                     recorded_seq=?18, armed_seq=?19 \
-                     WHERE arm_id=?1 AND recorded_seq=?20",
-                    params![
-                        arm.arm_id,
-                        change.repository.host.as_str(),
-                        change.repository.repository.as_str(),
-                        change.change_request.as_str(),
-                        change.display_number.map(|n| n as i64),
-                        arm.event_head.object,
-                        arm.resolved_head.as_ref().map(|h| h.object.clone()),
-                        arm.source.as_str(),
-                        arm.author.as_ref().map(json).transpose()?,
-                        arm.delivery.as_ref().map(json).transpose()?,
-                        arm.state.as_str(),
-                        arm.hold_reason.as_ref().map(|r| r.as_str()),
-                        arm.state_reason,
-                        i64::from(arm.revisit_count),
-                        arm.revisit_due_unix_seconds,
-                        arm.emitted_at,
-                        arm.last_event_unix_seconds,
-                        arm.recorded_seq,
-                        arm.armed_seq,
-                        expected_seq,
-                    ],
-                )?;
-                if n == 0 {
-                    return Err(StoreError::ConstraintConflict {
-                        detail: format!("review arm {} advanced concurrently", arm.arm_id),
-                    });
-                }
-            }
-            Effect::InsertReviewArmEvent { event } => {
-                // The delivery columns mirror the observations dedupe
-                // store: a NULL host key would dedupe nothing (SQLite
-                // treats NULLs as distinct in UNIQUE indexes), so the
-                // local scope persists an empty-string host.
-                let change = canonical_change(&event.change);
-                let (scope, host, source, event_id) = match &event.delivery {
-                    Some(DeliveryId {
-                        scope: DeliveryScope::Host { host },
-                        source,
-                        event_id,
-                    }) => (
-                        Some("host".to_string()),
-                        Some(host.as_str().to_string()),
-                        Some(source.clone()),
-                        Some(event_id.clone()),
-                    ),
-                    Some(DeliveryId {
-                        scope: DeliveryScope::Local,
-                        source,
-                        event_id,
-                    }) => (
-                        Some("local".to_string()),
-                        Some(String::new()),
-                        Some(source.clone()),
-                        Some(event_id.clone()),
-                    ),
-                    None => (None, None, None, None),
-                };
-                self.exec(
-                    "INSERT INTO review_arm_events (recorded_seq, arm_id, host, \
-                     repository, change_request, event_head, source, action, \
-                     author, emitted_at, decision, reason, delivery_scope, \
-                     delivery_host, delivery_source, delivery_event_id) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                    params![
-                        event.recorded_seq,
-                        event.arm_id,
-                        change.repository.host.as_str(),
-                        change.repository.repository.as_str(),
-                        change.change_request.as_str(),
-                        event.event_head.object,
-                        event.source.as_str(),
-                        event.action,
-                        event.author.as_ref().map(json).transpose()?,
-                        event.emitted_at,
-                        event.decision.as_str(),
-                        event.reason,
-                        scope,
-                        host,
-                        source,
-                        event_id,
                     ],
                 )?;
             }

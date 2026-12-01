@@ -250,6 +250,20 @@ fn acknowledged_base_tx(
     produced: &str,
     base: &str,
 ) -> Result<bool, StoreError> {
+    // An adopted (review-only) Work has no producing handoff: the
+    // recorded fork point is the adopted binding's host-read base
+    // (review-arming.md D2). The wire head was already bound to the
+    // current target by the caller, so the binding's base equality is
+    // the complete proof — never a worker-invented comparison point.
+    if tx
+        .work(work_id)?
+        .is_some_and(|w| w.provenance == workloop_core::domain::WorkProvenance::Adopted)
+    {
+        return Ok(tx
+            .change_binding_for_work(work_id)?
+            .and_then(|binding| binding.base)
+            .is_some_and(|b| b.object == base));
+    }
     for execution in tx.executions_for_work(work_id)? {
         for invocation in tx.invocations_for_execution(&execution.id)? {
             for required in &invocation.required_artifacts {
