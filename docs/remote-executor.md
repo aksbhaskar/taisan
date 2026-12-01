@@ -382,7 +382,7 @@ the milestone splits contract, mechanism, and environment:
 | Executor helper implementation shape (reuse of supervisor components, durable receipt store, process incarnations) | #377 | Mechanism, not contract; must satisfy §4 semantics and the minimal-executable constraint |
 | Input/object transfer mechanics (chunking, staging, quarantine layout) | #376 | Implementation of §4.1–4.2 |
 | Fault reconciliation test surface | #378 | Implementation of §4.3 |
-| Existing-PR admission entry path | #382 | A separate minimal entry-path gap; this spec requires only that admission bind provenance before remote dispatch |
+| Existing-PR admission entry path | #382 | A separate minimal entry-path gap; this spec requires only that admission bind provenance before remote dispatch. The admission contract now lives in [existing-PR admission](existing-pr-adoption.md) |
 | Remote verification environment (toolchain/cache staging, placement binding) | #383 | Extends §5's verification relocation; local verification remains a supported configuration |
 | Interchange suite rows and packaging/quickstart | #384/#385 | Compose the proven slices |
 | Automatic event-driven review arming (#309–#311, #322) | parallel milestone items | Remote review must not depend on webhook ingress; polling and the bounded reconciler supply arming facts. The milestone's automatic-review acceptance rides on those issues, not on this boundary |

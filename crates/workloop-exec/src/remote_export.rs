@@ -16,6 +16,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use workloop_core::domain::ADOPTED_ARTIFACT_PREFIX;
 use workloop_core::executor::{ExecutorTransferV1, TransferItemV1, item_content_digest};
 use workloop_core::store::{Store, StoreError};
 use workloop_core::worker_v2::{
@@ -273,6 +274,14 @@ fn required_inputs(request: &WorkerRequestV2) -> Vec<InputBody> {
     inputs
 }
 
+/// The artifact ref a produced-artifact pin resolves through — `None`
+/// for an `adopted/` id (#382): that commit lives in the configured
+/// source mirror and fetches by raw object id, like the base and
+/// review-head pins, never from the handoff bare.
+fn handoff_artifact_id(artifact_id: &str) -> Option<String> {
+    (!artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX)).then(|| artifact_id.to_string())
+}
+
 /// The commits the object closure must carry, plus the managed
 /// workspace head the executor rebuilds at.
 fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, String), ExportError> {
@@ -287,7 +296,7 @@ fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, Str
             commits.push(ClosureCommit {
                 name: "predecessor".into(),
                 sha: predecessor.produced.clone(),
-                artifact_id: Some(predecessor.artifact_id.clone()),
+                artifact_id: handoff_artifact_id(&predecessor.artifact_id),
             });
             predecessor.produced.clone()
         }
@@ -295,7 +304,7 @@ fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, Str
             commits.push(ClosureCommit {
                 name: "artifact".into(),
                 sha: artifact.produced.clone(),
-                artifact_id: Some(artifact.artifact_id.clone()),
+                artifact_id: handoff_artifact_id(&artifact.artifact_id),
             });
             artifact.produced.clone()
         }

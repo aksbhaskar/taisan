@@ -91,6 +91,7 @@ fn populate(db: &Path) {
         source_gate: SourceGate::NotApplicable,
         policy: WorkPolicy::default(),
         created_seq: 0,
+        change_binding: None,
     };
     let spec = SpecSnapshot {
         work_id: work.id.clone(),
@@ -648,6 +649,7 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
         source_gate: SourceGate::NotApplicable,
         policy: WorkPolicy::default(),
         created_seq: 0,
+        change_binding: None,
     };
     store
         .append_event(

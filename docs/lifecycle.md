@@ -123,6 +123,7 @@ Every supported writer entry point for a managed resource uses this ownership pa
 | Current state | Trigger and guard | Next state and effect |
 | --- | --- | --- |
 | No Work | Valid `submit` | Create W and E1 `queued`, with Command result in one commit. |
+| No Work | Valid `adopt` | Create W with its recorded change binding and E1 `queued` seeded for review, with Command result in one commit; see [existing-PR admission](existing-pr-adoption.md). |
 | `queued` | Capacity and all gates permit internal dispatch | `ready`; reserve one slot, claim the Execution's write resources (a resumed Execution already holds them), and save an Invocation request. |
 | `queued` | Capacity unavailable | Stay `queued`; no request, reservation, or retry count. |
 | `queued` | Current head invalidates a required human judgment | `paused`; record the stale head and needed decision, without reserving capacity. |

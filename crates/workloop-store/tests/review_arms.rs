@@ -375,7 +375,7 @@ fn v20_store_upgrades_to_v21() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 22, "the upgrade lands on the current format");
+        assert_eq!(version, 23, "the upgrade lands on the current format");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

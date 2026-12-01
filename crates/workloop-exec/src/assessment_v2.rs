@@ -27,7 +27,8 @@
 //! assessment complete or seal its own round.
 
 use workloop_core::domain::{
-    ArtifactHandoff, HandoffState, Invocation, InvocationRequest, InvocationRole, Work, WorkId,
+    ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, HandoffState, Invocation, InvocationRequest,
+    InvocationRole, Work, WorkId,
 };
 use workloop_core::identity::{ActorRole, CommitRevision, DiffSnapshot};
 use workloop_core::observation::{
@@ -266,6 +267,14 @@ fn acknowledged_base_tx(
             }
         }
     }
+    // An adopted Work's recorded head provenance carries the same
+    // produced/base evidence (#382) — minted by dispatch, coordinator-
+    // derived, never worker-authored.
+    for row in tx.adopted_artifacts_for_work(work_id)? {
+        if row.produced == produced && row.base == base {
+            return Ok(true);
+        }
+    }
     Ok(false)
 }
 
@@ -290,17 +299,28 @@ fn bind_invariant_check(
             detail: "invariant_check request carries a different task".into(),
         }));
     };
-    // The assessed artifact must be the acknowledged handoff's exact
-    // produced commit — the row the request bound at dispatch.
+    // The assessed artifact must be the exact produced commit the
+    // request bound at dispatch — the acknowledged handoff row, or
+    // the coordinator-recorded adopted-head row (#382) an adopted
+    // Work's checks bind before any producing Invocation exists.
     let acknowledged = store.transact(|tx| {
-        Ok::<_, StoreError>(tx.artifact_handoff(&artifact.artifact_id)?.is_some_and(
-            |row: ArtifactHandoff| {
+        if artifact.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX) {
+            return Ok::<_, StoreError>(tx.adopted_artifact(&artifact.artifact_id)?.is_some_and(
+                |row| {
+                    row.work_id == gathered.work.id
+                        && row.produced == artifact.produced
+                        && row.manifest_digest == artifact.manifest_digest
+                },
+            ));
+        }
+        Ok(tx
+            .artifact_handoff(&artifact.artifact_id)?
+            .is_some_and(|row: ArtifactHandoff| {
                 row.state == HandoffState::Acknowledged
                     && row.work_id == gathered.work.id
                     && row.produced.as_deref() == Some(artifact.produced.as_str())
                     && row.manifest_digest.as_deref() == Some(artifact.manifest_digest.as_str())
-            },
-        ))
+            }))
     })?;
     if !acknowledged {
         return Ok(None);

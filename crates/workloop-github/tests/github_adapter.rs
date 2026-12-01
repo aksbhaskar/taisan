@@ -126,6 +126,72 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
     (work_id.unwrap(), execution_id)
 }
 
+/// A 40-hex commit object spelling — the adopt binding pins exact
+/// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;
+/// distinct tags give distinct objects.
+fn hex40(tag: char) -> String {
+    tag.to_string().repeat(40)
+}
+
+/// An `adopt` command over the shared `change()`: the binding carries
+/// the durable change id and exact 40-hex head/base, like the CLI
+/// mints after its boundary resolution.
+fn adopt(store: &SqliteStore, key: &str, head: char) -> (WorkId, ExecutionId) {
+    let d = handle_command(
+        store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Adopt {
+                intent: "converge the existing change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                binding: Box::new(AdoptBinding {
+                    change: change(),
+                    source_branch: "feat-adopted".into(),
+                    target_branch: "main".into(),
+                    head: rev(&hex40(head)),
+                    base: rev(&hex40('b')),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id,
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = d
+    else {
+        panic!("adopt: {d:?}")
+    };
+    (work_id.unwrap(), execution_id)
+}
+
+/// Settle a Work's execution to a terminal state directly — the
+/// attribution rule under test only cares about terminal vs live, not
+/// how the execution settled.
+fn finish_execution(store: &SqliteStore, eid: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(eid)?.unwrap();
+            let expected_state = execution.state;
+            execution.state = ExecutionState::Cancelled;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state,
+            })
+        })
+        .unwrap();
+}
+
 fn insert_intent(store: &SqliteStore, work_id: &WorkId, action: HostAction) -> String {
     store
         .transact(|tx| {
@@ -671,6 +737,48 @@ fn webhook_deliveries_deduplicate_on_source_event_id() {
         observations(&store, &work_id).len(),
         recorded,
         "a redelivered webhook records no new observation"
+    );
+}
+
+/// A change bound by a *terminal* Work and then re-adopted by a live
+/// one attributes inbound facts to the live owner — the surviving
+/// dead binding must not shadow it (#382).
+#[test]
+fn webhook_facts_follow_the_live_re_adoption_binding() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (dead, dead_eid) = adopt(&store, "k-adopt-old", 'a');
+    finish_execution(&store, &dead_eid);
+    let (live, _live_eid) = adopt(&store, "k-adopt-new", 'c');
+
+    let receipt = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "delivery-readopt".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::ChangeHead {
+                    change: change(),
+                    head: rev("moved-head"),
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert_eq!(receipt, IngestReceipt::Recorded);
+    assert!(
+        observations(&store, &live)
+            .iter()
+            .any(|o| matches!(&o.fact, ObservationFact::ChangeHead { .. })),
+        "the webhook's head fact lands on the live re-adoption"
+    );
+    assert!(
+        !observations(&store, &dead)
+            .iter()
+            .any(|o| matches!(&o.fact, ObservationFact::ChangeHead { .. })),
+        "the terminal Work's binding never shadows the live owner"
     );
 }
 

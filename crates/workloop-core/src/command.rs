@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     Actor, EventSequence, ExecutionId, Origin, WorkId, WriteResource, canonical_json, sha256_hex,
 };
-use crate::identity::{CommitRevision, SourceSnapshot};
+use crate::identity::{ChangeRequestRef, CommitRevision, SourceSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CommandId(pub String);
@@ -31,6 +31,22 @@ pub enum CommandBody {
         sources: Vec<SourceSnapshot>,
         constraints: Vec<String>,
         verification_argv: Vec<Vec<String>>,
+    },
+    /// Admit an already-open change request into bounded review/fix
+    /// convergence (#382). The boundary resolver supplies the same spec
+    /// fields `Submit` carries plus the exact binding the admission
+    /// freezes — change identity, head/source branches, and the exact
+    /// head/base pair the review/fix diff compares against. Core never
+    /// resolves these references itself; a recorded head observation
+    /// that disagrees with the bound head rejects `stale_head`.
+    Adopt {
+        intent: String,
+        sources: Vec<SourceSnapshot>,
+        constraints: Vec<String>,
+        verification_argv: Vec<Vec<String>>,
+        /// The exact binding the admission freezes; boxed to keep the
+        /// enum compact.
+        binding: Box<AdoptBinding>,
     },
     ClaimResources {
         resources: Vec<WriteResource>,
@@ -76,9 +92,10 @@ impl CommandBody {
     /// The Work a Command targets, if it names one.
     pub fn work_id(&self) -> Option<&WorkId> {
         match self {
-            Self::Submit { .. } | Self::ClaimResources { .. } | Self::ReleaseResources { .. } => {
-                None
-            }
+            Self::Submit { .. }
+            | Self::Adopt { .. }
+            | Self::ClaimResources { .. }
+            | Self::ReleaseResources { .. } => None,
             Self::Retry { work_id, .. }
             | Self::Resume { work_id, .. }
             | Self::Cancel { work_id, .. }
@@ -91,9 +108,10 @@ impl CommandBody {
     /// The caller's observed Work version, required for existing-Work Commands.
     pub fn expected_work_version(&self) -> Option<WorkVersion> {
         match self {
-            Self::Submit { .. } | Self::ClaimResources { .. } | Self::ReleaseResources { .. } => {
-                None
-            }
+            Self::Submit { .. }
+            | Self::Adopt { .. }
+            | Self::ClaimResources { .. }
+            | Self::ReleaseResources { .. } => None,
             Self::Retry {
                 expected_work_version,
                 ..
@@ -120,6 +138,27 @@ impl CommandBody {
             } => Some(*expected_work_version),
         }
     }
+}
+
+/// The exact external-change binding an `adopt` command records (#382):
+/// the change request identity, the branch pair, and the observed
+/// head/base revisions — every field in the bound repository. Admission
+/// freezes this onto the Work as its `ChangeBinding`, with the admitting
+/// actor added there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptBinding {
+    /// The durable identity of the change request this Work takes
+    /// over — never the display number.
+    pub change: ChangeRequestRef,
+    /// The branch the change request draws its head from; the
+    /// writer reservation and republish target.
+    pub source_branch: String,
+    /// The branch the change request targets.
+    pub target_branch: String,
+    /// The exact head the admission binds.
+    pub head: CommitRevision,
+    /// The recorded fork point the review/fix diff compares against.
+    pub base: CommitRevision,
 }
 
 /// A per-occurrence disposition over one sealed review round. `decisions`

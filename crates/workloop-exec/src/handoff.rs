@@ -945,41 +945,65 @@ fn acknowledge_stage(
 
 /// Canonical manifest (docs/worker-protocol.md): `{format_version,
 /// repository, base, produced, tree, sorted object ids of base..
-/// produced}`.
-fn canonical_manifest(
-    store: &impl Store,
-    handoff: &ArtifactHandoff,
+/// produced}` — computed over the objects in `repo`.
+fn canonical_manifest_at(
+    repo: &Path,
+    repository: &str,
+    base: &str,
     produced: &str,
-    layout: &HandoffLayout,
 ) -> Result<serde_json::Value, HandoffError> {
-    let tree = git(
-        &layout.repository,
-        &["rev-parse", &format!("{produced}^{{tree}}")],
-    )?;
-    let range = if handoff.base.is_empty() {
+    let tree = git(repo, &["rev-parse", &format!("{produced}^{{tree}}")])?;
+    let range = if base.is_empty() {
         produced.to_string()
     } else {
-        format!("{}..{}", handoff.base, produced)
+        format!("{base}..{produced}")
     };
-    let objects_out = git(&layout.repository, &["rev-list", "--objects", &range])?;
+    let objects_out = git(repo, &["rev-list", "--objects", &range])?;
     let mut objects: Vec<String> = objects_out
         .lines()
         .filter_map(|l| l.split_whitespace().next().map(String::from))
         .collect();
     objects.sort();
     objects.dedup();
-    let repository = store
-        .transact(|tx| tx.work(&handoff.work_id))?
-        .map(|w| w.binding.repository.repository.as_str().to_string())
-        .unwrap_or_default();
     Ok(serde_json::json!({
         "format_version": 1,
         "repository": repository,
-        "base": handoff.base,
+        "base": base,
         "produced": produced,
         "tree": tree,
         "objects": objects,
     }))
+}
+
+/// The `manifest_digest` recorded for a `(base, produced)` pair whose
+/// objects live in `repo` — the coordinator-derived value handoff
+/// rows and adopted-head provenance rows (#382) both carry.
+pub(crate) fn canonical_manifest_digest(
+    repo: &Path,
+    repository: &str,
+    base: &str,
+    produced: &str,
+) -> Result<String, HandoffError> {
+    let manifest = canonical_manifest_at(repo, repository, base, produced)?;
+    Ok(sha256_hex(
+        "artifact-manifest-v1",
+        &canonical_json(&manifest),
+    ))
+}
+
+/// The handoff-row caller: reads the repository identity the recorded
+/// row binds and computes the manifest over the handoff bare.
+fn canonical_manifest(
+    store: &impl Store,
+    handoff: &ArtifactHandoff,
+    produced: &str,
+    layout: &HandoffLayout,
+) -> Result<serde_json::Value, HandoffError> {
+    let repository = store
+        .transact(|tx| tx.work(&handoff.work_id))?
+        .map(|w| w.binding.repository.repository.as_str().to_string())
+        .unwrap_or_default();
+    canonical_manifest_at(&layout.repository, &repository, &handoff.base, produced)
 }
 
 /// Whether the workspace and the out-directory bundle may be reclaimed:

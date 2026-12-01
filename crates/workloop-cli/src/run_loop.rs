@@ -5111,4 +5111,790 @@ mod tests {
             "the Outcome lands only after the receipt and the stop proof"
         );
     }
+
+    // ---- adopt: admitting an existing change request (#382) ----------
+
+    /// An exact commit revision in the installation's bound repository.
+    fn adopt_rev(object: &str) -> CommitRevision {
+        CommitRevision::new(config().host.repository.clone(), object).unwrap()
+    }
+
+    /// A 40-hex commit object spelling — the adopt binding pins exact
+    /// objects, so bound test heads/bases are hex-shaped. `tag` must be
+    /// a hex digit; distinct tags give distinct objects.
+    fn hex40(tag: char) -> String {
+        tag.to_string().repeat(40)
+    }
+
+    /// The adopt binding the CLI mints once the boundary resolver has
+    /// fixed the change identity and the exact head/base — Core never
+    /// resolves these references itself. `head`/`base` are hex tags
+    /// expanded to 40-hex objects.
+    fn adopt_body(change_id: &str, head: char, base: char) -> CommandBody {
+        CommandBody::Adopt {
+            intent: "converge the existing change".into(),
+            sources: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+            binding: Box::new(AdoptBinding {
+                change: change_ref(change_id),
+                source_branch: "feat-adopted".into(),
+                target_branch: "main".into(),
+                head: adopt_rev(&hex40(head)),
+                base: adopt_rev(&hex40(base)),
+            }),
+        }
+    }
+
+    fn adopt(store: &SqliteStore, key: &str, body: CommandBody) -> CommandDecision {
+        handle_command(
+            store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: key.into(),
+                body,
+            },
+            NOW,
+        )
+        .unwrap()
+    }
+
+    fn branch_facts(store: &SqliteStore, work_id: &WorkId) -> Vec<(String, String)> {
+        store
+            .transact(|tx| tx.observations_for_work(work_id))
+            .unwrap()
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::BranchState {
+                    branch,
+                    state: BranchState::At { revision },
+                    ..
+                } => Some((branch.clone(), revision.object.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Valid admission (#382): the adopt command binds change, branches,
+    /// and the exact head/base; the Work's first Invocation is Review —
+    /// the externally produced head only converges. One normal driver
+    /// pass then polls the change and admits the seeded Review under
+    /// the same budget accounting a produced Work uses, while no
+    /// open_change_request intent is ever minted and no handoff or
+    /// Invocation row is fabricated at admission.
+    #[test]
+    fn an_adopted_change_enters_review_convergence_under_the_normal_driver() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let d = adopt(&store, "k-adopt-1", adopt_body("pr-7", 'a', 'b'));
+        let CommandDecision::Accepted {
+            work_id,
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } = d
+        else {
+            panic!("adopt rejected: {d:?}")
+        };
+        let work_id = work_id.unwrap();
+        let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+        let binding = work
+            .change_binding
+            .as_ref()
+            .expect("adoption binding recorded");
+        assert_eq!(binding.change, change_ref("pr-7"));
+        assert_eq!(binding.source_branch, "feat-adopted");
+        assert_eq!(binding.target_branch, "main");
+        assert_eq!(binding.head.object, hex40('a'));
+        assert_eq!(binding.base.object, hex40('b'));
+        assert_eq!(binding.adopted_by.external_id, "op");
+        // The writer reservation is the change's own source branch —
+        // republish lands there, never on `work/<id>` (#382).
+        assert!(
+            workloop_core::work::work_resources(&work)
+                .iter()
+                .any(|r| matches!(
+                    r,
+                    WriteResource::Branch { branch, .. } if branch == "feat-adopted"
+                )),
+            "the source branch is the writer reservation"
+        );
+        // The immutable spec froze at admission; the first Invocation
+        // is Review, never a producer.
+        assert_eq!(work.spec, 1);
+        assert_eq!(work.approved_spec, 1);
+        let spec = store
+            .transact(|tx| tx.spec(&work_id, Some(1)))
+            .unwrap()
+            .expect("spec rev 1");
+        assert_eq!(spec.payload.intent, "converge the existing change");
+        assert_eq!(
+            execution(&store, &execution_id).next_role,
+            Some(InvocationRole::Review)
+        );
+        // Nothing was fabricated: no Invocation, no handoff, no
+        // adopted-artifact row — provenance lands only when a request
+        // gathers against repository objects.
+        assert!(
+            store
+                .transact(|tx| tx.invocations_for_execution(&execution_id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .transact(|tx| tx.adopted_artifacts_for_work(&work_id))
+                .unwrap()
+                .is_empty(),
+            "admission mints no artifact row"
+        );
+
+        // The remote: the change's head sits on its own source branch.
+        let mut fake = FakeGitHub::new();
+        let mut pull = FakeGitHub::pull(&hex40('a'));
+        pull.id = "pr-7".into();
+        pull.source_branch = "feat-adopted".into();
+        pull.target_branch = "main".into();
+        fake.pulls.insert(cfg_key("pr-7"), Ok(pull));
+        fake.branches
+            .insert(cfg_key("main"), Ok(Some("tb-1".into())));
+        fake.branches
+            .insert(cfg_key("feat-adopted"), Ok(Some(hex40('a'))));
+        let mut adapter = production_adapter(fake);
+        let settings = settings();
+        let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(statuses(&report), vec!["completed"; 8]);
+
+        // The adopted change is a refresh subject: the poll recorded
+        // the head plus BOTH branch positions — the source branch's
+        // observed state is the republish push guard's expected_prior.
+        assert_eq!(head_facts(&store, &work_id), vec![hex40('a')]);
+        let branches = branch_facts(&store, &work_id);
+        assert!(
+            branches.contains(&("main".to_string(), "tb-1".to_string())),
+            "target branch observed: {branches:?}"
+        );
+        assert!(
+            branches.contains(&("feat-adopted".to_string(), hex40('a'))),
+            "source branch observed: {branches:?}"
+        );
+
+        // The seeded Review admitted under the ordinary counters.
+        let exec = execution(&store, &execution_id);
+        assert_eq!(exec.state, ExecutionState::Ready);
+        assert_eq!(exec.review_rounds_used, 1);
+        assert_eq!(exec.invocations_used, 1);
+        let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].role, InvocationRole::Review);
+        // The change already exists: publication never re-opens it.
+        let intents = store.transact(|tx| tx.action_intents()).unwrap();
+        assert!(
+            !intents
+                .iter()
+                .any(|i| matches!(i.action, HostAction::OpenChangeRequest { .. })),
+            "no open_change_request intent is minted for an adopted change"
+        );
+    }
+
+    /// Missing spec/context (#382): adoption without an immutable goal
+    /// converges against nothing, and a binding field that is not an
+    /// exact reference is refused rather than resolved.
+    #[test]
+    fn adopt_rejects_a_missing_goal_and_a_non_exact_binding() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut body = adopt_body("pr-8", 'c', 'd');
+        let CommandBody::Adopt { intent, .. } = &mut body else {
+            unreachable!()
+        };
+        *intent = "   ".into();
+        let d = adopt(&store, "k-adopt-nointent", body);
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "an empty goal is refused: {d:?}"
+        );
+
+        for (source, target) in [
+            ("refs/heads/feat-x", "main"),
+            ("feat..x", "main"),
+            ("", "main"),
+            ("main", "main"),
+        ] {
+            let mut body = adopt_body("pr-8", 'c', 'd');
+            let CommandBody::Adopt { binding, .. } = &mut body else {
+                unreachable!()
+            };
+            binding.source_branch = source.into();
+            binding.target_branch = target.into();
+            let d = adopt(&store, &format!("k-adopt-ref-{source}"), body);
+            assert!(
+                matches!(
+                    d,
+                    CommandDecision::Rejected {
+                        reason: RejectionCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "non-exact binding {source:?}/{target:?} refused: {d:?}"
+            );
+        }
+    }
+
+    /// Foreign ownership (#382): change, head, or base naming a
+    /// repository the installation is not bound to is a fork shape —
+    /// refused at admission for manual intervention, never converged
+    /// against objects outside the bound repository.
+    #[test]
+    fn adopt_rejects_foreign_ownership() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let foreign = RepositoryRef::new(
+            HostInstanceId::trusted("host-elsewhere"),
+            RepositoryId::trusted("fork/repo"),
+        );
+        // A change in the foreign repository.
+        let mut body = adopt_body("pr-9", 'e', 'f');
+        let CommandBody::Adopt { binding, .. } = &mut body else {
+            unreachable!()
+        };
+        binding.change.repository = foreign.clone();
+        let d = adopt(&store, "k-adopt-f1", body);
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::Ineligible,
+                    ..
+                }
+            ),
+            "foreign change refused: {d:?}"
+        );
+        // A head in the foreign repository — the fork-PR shape.
+        let mut body = adopt_body("pr-9", 'e', 'f');
+        let CommandBody::Adopt { binding, .. } = &mut body else {
+            unreachable!()
+        };
+        binding.head.repository = foreign.clone();
+        let d = adopt(&store, "k-adopt-f2", body);
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::Ineligible,
+                    ..
+                }
+            ),
+            "foreign head refused: {d:?}"
+        );
+        // A base in the foreign repository.
+        let mut body = adopt_body("pr-9", 'e', 'f');
+        let CommandBody::Adopt { binding, .. } = &mut body else {
+            unreachable!()
+        };
+        binding.base.repository = foreign;
+        let d = adopt(&store, "k-adopt-f3", body);
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::Ineligible,
+                    ..
+                }
+            ),
+            "foreign base refused: {d:?}"
+        );
+        assert!(
+            store.transact(|tx| tx.works()).unwrap().is_empty(),
+            "no refused adoption left a Work behind"
+        );
+    }
+
+    /// Duplicate command (#382): a replayed adopt returns the recorded
+    /// decision verbatim and creates no second Work; the same key under
+    /// a different payload is `idempotency_conflict`.
+    #[test]
+    fn adopt_replays_the_recorded_decision_and_refuses_a_changed_body() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let body = adopt_body("pr-10", '0', '1');
+        let first = adopt(&store, "k-adopt-dup", body.clone());
+        let CommandDecision::Accepted {
+            work_id: Some(work_id),
+            ..
+        } = &first
+        else {
+            panic!("adopt rejected: {first:?}")
+        };
+        let replayed = adopt(&store, "k-adopt-dup", body);
+        assert_eq!(
+            format!("{replayed:?}"),
+            format!("{first:?}"),
+            "the replay returns the recorded decision verbatim"
+        );
+        assert_eq!(
+            store.transact(|tx| tx.works()).unwrap().len(),
+            1,
+            "the replay minted no second Work"
+        );
+
+        let mut other = adopt_body("pr-10", '0', '1');
+        let CommandBody::Adopt { intent, .. } = &mut other else {
+            unreachable!()
+        };
+        *intent = "a different goal".into();
+        let conflict = adopt(&store, "k-adopt-dup", other);
+        assert!(
+            matches!(
+                conflict,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::IdempotencyConflict,
+                    ..
+                }
+            ),
+            "a changed body under the same key conflicts: {conflict:?}"
+        );
+        // The conflicting replay leaves the original owner in place.
+        let work = store
+            .transact(|tx| tx.work(work_id))
+            .unwrap()
+            .expect("the admitted work persists");
+        assert!(work.change_binding.is_some());
+    }
+
+    /// Moved head (#382): a head observation already on file that
+    /// disagrees with the bound head is `stale_head` — the operator's
+    /// pin must be the position the coordinator last saw. An agreeing
+    /// observation is no contradiction.
+    #[test]
+    fn adopt_rejects_a_bound_head_the_recorded_observation_disagrees_with() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let change = change_ref("pr-11");
+        // The coordinator's last recorded position for this change.
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: None,
+                        subject_execution_id: None,
+                        fact: ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: adopt_rev(&hex40('2')),
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+        let d = adopt(&store, "k-adopt-stale", adopt_body("pr-11", '3', '4'));
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::StaleHead,
+                    ..
+                }
+            ),
+            "a bound head behind the recorded position is stale: {d:?}"
+        );
+        // Binding the observed head admits — the pin is the freshest
+        // position on file.
+        let d = adopt(&store, "k-adopt-fresh", adopt_body("pr-11", '2', '4'));
+        assert!(
+            matches!(d, CommandDecision::Accepted { .. }),
+            "the agreeing head admits: {d:?}"
+        );
+    }
+
+    /// Newest-observation ordering (#382): the recorded head the
+    /// stale-head check compares against is the newest by
+    /// (observed time, insertion index) — the position
+    /// `current_target` derives. A delayed older observation inserted
+    /// after a newer one does not shadow it in either direction.
+    #[test]
+    fn adopt_compares_the_bound_head_against_the_newest_recorded_observation() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let record = |change: ChangeRequestRef, head: char, at: i64| {
+            store
+                .transact(|tx| {
+                    tx.apply(&Effect::InsertObservation {
+                        observation: Observation {
+                            delivery: None,
+                            subject_work_id: None,
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangeHead {
+                                change,
+                                head: adopt_rev(&hex40(head)),
+                            },
+                            observed_unix_seconds: at,
+                        },
+                    })
+                })
+                .unwrap();
+        };
+        // The newer observation lands first; the delayed older one is
+        // inserted second — insertion order alone would name the stale
+        // head as the recorded position.
+        let change = change_ref("pr-17");
+        record(change.clone(), '2', NOW);
+        record(change, '3', NOW - 60);
+        let d = adopt(&store, "k-adopt-order", adopt_body("pr-17", '2', '4'));
+        assert!(
+            matches!(d, CommandDecision::Accepted { .. }),
+            "the newest observed head admits: {d:?}"
+        );
+
+        // Binding the superseded head is still `stale_head` — the
+        // newest position, not the last-inserted one, disagrees.
+        let change = change_ref("pr-18");
+        record(change.clone(), '2', NOW);
+        record(change, '3', NOW - 60);
+        let d = adopt(&store, "k-adopt-order-stale", adopt_body("pr-18", '3', '4'));
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::StaleHead,
+                    ..
+                }
+            ),
+            "binding the superseded head is stale: {d:?}"
+        );
+    }
+
+    /// Non-exact objects (#382): a symbolic name or a short id cannot
+    /// pin "the observed head" — admission refuses the shape rather
+    /// than leaving it for a later dispatch to reject.
+    #[test]
+    fn adopt_rejects_a_non_exact_head_or_base() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        for (index, object, kind) in [
+            (0, "refs/pull/9/head", "head"),
+            (1, "abc123", "head"),
+            (2, "origin/main", "base"),
+            // Uppercase hex is not the canonical object spelling the
+            // host reports — an admitted-but-never-matching binding is
+            // refused here, not left to diverge downstream.
+            (3, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "head"),
+        ] {
+            let mut body = adopt_body("pr-16", 'a', 'b');
+            let CommandBody::Adopt { binding, .. } = &mut body else {
+                unreachable!()
+            };
+            if kind == "head" {
+                binding.head = adopt_rev(object);
+            } else {
+                binding.base = adopt_rev(object);
+            }
+            let d = adopt(&store, &format!("k-adopt-nonexact-{index}"), body);
+            assert!(
+                matches!(
+                    d,
+                    CommandDecision::Rejected {
+                        reason: RejectionCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "a non-exact {kind} ({object}) is refused: {d:?}"
+            );
+        }
+        assert!(
+            store.transact(|tx| tx.works()).unwrap().is_empty(),
+            "no refused adoption left a Work behind"
+        );
+    }
+
+    /// Duplicate ownership (#382): one live Work owns a change; a
+    /// second adoption of it names the existing owner.
+    #[test]
+    fn a_second_adopt_of_the_same_change_is_ineligible() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let first = adopt(&store, "k-adopt-own1", adopt_body("pr-12", '5', '6'));
+        let CommandDecision::Accepted {
+            work_id: Some(owner),
+            ..
+        } = &first
+        else {
+            panic!("adopt rejected: {first:?}")
+        };
+        let d = adopt(&store, "k-adopt-own2", adopt_body("pr-12", '5', '6'));
+        assert!(
+            matches!(
+                &d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::Ineligible,
+                    current_work_id: Some(current),
+                    ..
+                } if current == owner
+            ),
+            "the second adoption names the live owner: {d:?}"
+        );
+        // A different change under a different branch still admits —
+        // ownership is per change, not per installation.
+        let d = adopt(&store, "k-adopt-own3", adopt_body("pr-13", '7', '8'));
+        assert!(
+            matches!(d, CommandDecision::Accepted { .. }),
+            "a distinct change admits: {d:?}"
+        );
+    }
+
+    /// Bounded Fix (#382): an adopted Work consumes the ordinary
+    /// invocation/review/fix accounts at the one admission seam —
+    /// judge → release → dispatch — and the fix bound pauses the
+    /// Execution for an operator decision rather than dispatching a
+    /// fourth automatic repair.
+    #[test]
+    fn an_adopted_works_fix_stops_at_the_recorded_bound() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let change = change_ref("pr-14");
+        let d = adopt(&store, "k-adopt-budget", adopt_body("pr-14", '9', 'e'));
+        let CommandDecision::Accepted {
+            work_id: Some(work_id),
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } = d
+        else {
+            panic!("adopt rejected: {d:?}")
+        };
+        let head = adopt_rev(&hex40('9'));
+        // A sealed round plus its Fix judgment is the durable record a
+        // completed Review leaves behind — bound to the adopted
+        // change's exact target. Each review cycle seals a new round:
+        // one judgment per sealed round is a store constraint, never a
+        // shortcut the test may take.
+        let seal_round = |round_id: &str| {
+            store
+                .transact(|tx| {
+                    let round = ReviewRound {
+                        id: round_id.into(),
+                        work_id: work_id.clone(),
+                        target: DiffTarget {
+                            change: change.clone(),
+                            head: head.clone(),
+                            base: None,
+                            target_revision: None,
+                        },
+                        source: "reviewer".into(),
+                        source_revision: None,
+                        completeness: "complete".into(),
+                        set_digest: format!("set-{round_id}"),
+                        generation: 0,
+                        seq: tx.alloc_seq()?,
+                    };
+                    tx.apply(&Effect::InsertReviewRound {
+                        round,
+                        occurrences: vec![FindingOccurrence {
+                            id: format!("occ-{round_id}"),
+                            round_id: round_id.into(),
+                            source_key: "src/lib.rs:10".into(),
+                            content_digest: Some("finding-digest".into()),
+                            severity: None,
+                            position: None,
+                            thread_id: None,
+                            summary: Some("a finding".into()),
+                        }],
+                    })
+                })
+                .unwrap();
+        };
+        let pause = |expected: ExecutionState| {
+            store
+                .transact(|tx| {
+                    let exec = tx.execution(&execution_id)?.unwrap();
+                    assert_eq!(exec.state, expected);
+                    let mut next = exec.clone();
+                    next.state = ExecutionState::Paused;
+                    tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: exec.state.clone(),
+                    })
+                })
+                .unwrap();
+        };
+        // The first admission is the seeded Review — both counters
+        // move before any fix account is touched.
+        let admitted = store
+            .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &execution_id, NOW))
+            .unwrap();
+        assert!(admitted.is_some());
+        assert_eq!(
+            execution(&store, &execution_id).review_rounds_used,
+            1,
+            "the seeded Review consumes a round"
+        );
+
+        let cfg = config();
+        let max = store
+            .transact(|tx| Ok(tx.work(&work_id)?.unwrap().policy.max_fix_invocations))
+            .unwrap();
+        for round in 0..=max {
+            let round_id = format!("round-{round}");
+            seal_round(&round_id);
+            // The review resolved into a human gate: paused for the
+            // judgment the operator records next.
+            pause(ExecutionState::Ready);
+            let version = store
+                .transact(|tx| Ok(tx.work(&work_id)?.unwrap().version))
+                .unwrap();
+            let d = handle_command(
+                &store,
+                &cfg,
+                &CommandRequest {
+                    actor: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "op".into(),
+                    },
+                    origin: Origin("cli".into()),
+                    idempotency_key: format!("k-jdg-{round}"),
+                    body: CommandBody::JudgeFindings {
+                        work_id: work_id.clone(),
+                        expected_work_version: version,
+                        expected_head: head.clone(),
+                        decisions: vec![FindingDecision {
+                            occurrence_id: format!("occ-{round_id}"),
+                            choice: FindingChoice::Fix,
+                            rationale: None,
+                        }],
+                    },
+                },
+                NOW,
+            )
+            .unwrap();
+            assert!(
+                matches!(d, CommandDecision::Accepted { .. }),
+                "judgment {round} accepted: {d:?}"
+            );
+            let version = store
+                .transact(|tx| Ok(tx.work(&work_id)?.unwrap().version))
+                .unwrap();
+            let d = handle_command(
+                &store,
+                &cfg,
+                &CommandRequest {
+                    actor: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "op".into(),
+                    },
+                    origin: Origin("cli".into()),
+                    idempotency_key: format!("k-rel-{round}"),
+                    body: CommandBody::ReleaseJudgment {
+                        work_id: work_id.clone(),
+                        expected_work_version: version,
+                        expected_head: head.clone(),
+                    },
+                },
+                NOW,
+            )
+            .unwrap();
+            assert!(
+                matches!(d, CommandDecision::Accepted { .. }),
+                "release {round} accepted: {d:?}"
+            );
+            let scan = store
+                .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+                .unwrap();
+            if round < max {
+                assert_eq!(scan.admitted, vec![execution_id.clone()]);
+                assert_eq!(
+                    store
+                        .transact(|tx| tx.work_usage(&work_id))
+                        .unwrap()
+                        .unwrap()
+                        .fix_invocations_used,
+                    round + 1,
+                    "fix admission {} charges the account",
+                    round + 1
+                );
+            } else {
+                // The bound stops this admission itself.
+                assert!(
+                    scan.admitted.is_empty(),
+                    "the bound stops the admission: {scan:?}"
+                );
+            }
+        }
+        let exec = execution(&store, &execution_id);
+        assert_eq!(exec.state, ExecutionState::Paused);
+        assert_eq!(
+            exec.repair_prerequisites,
+            vec![RepairPrerequisite::OperatorDecision],
+            "the exhausted fix bound is a human gate"
+        );
+        let decisions = store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap();
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.classification == "fix_budget_exhausted"),
+            "the pause records the exhausted bound"
+        );
+        assert_eq!(
+            store
+                .transact(|tx| tx.work_usage(&work_id))
+                .unwrap()
+                .unwrap()
+                .fix_invocations_used,
+            max,
+            "no admission charged past the bound"
+        );
+    }
+
+    /// Restart (#382): the adoption binding, its recorded decision, and
+    /// the Work survive a store close/reopen — a replayed adopt returns
+    /// the recorded decision and mints no second Work.
+    #[test]
+    fn an_adoption_survives_a_store_reopen() {
+        let dir = tmp_root("adopt-reopen");
+        let db = dir.join("workloop.db");
+        let work_id;
+        let first;
+        {
+            let store = SqliteStore::open(&db, 2).unwrap();
+            first = adopt(&store, "k-adopt-reopen", adopt_body("pr-15", 'a', 'b'));
+            let CommandDecision::Accepted {
+                work_id: Some(w), ..
+            } = &first
+            else {
+                panic!("adopt rejected: {first:?}")
+            };
+            work_id = w.clone();
+        }
+        let reopened = SqliteStore::open(&db, 2).unwrap();
+        let work = reopened
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .expect("the adopted work survives the reopen");
+        let binding = work.change_binding.expect("the binding is durable");
+        assert_eq!(binding.change, change_ref("pr-15"));
+        assert_eq!(binding.head.object, hex40('a'));
+        assert_eq!(binding.base.object, hex40('b'));
+        let executions = reopened
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap();
+        assert_eq!(executions.len(), 1);
+        assert_eq!(
+            executions[0].next_role,
+            Some(InvocationRole::Review),
+            "the seeded role survives the restart"
+        );
+        let replayed = adopt(&reopened, "k-adopt-reopen", adopt_body("pr-15", 'a', 'b'));
+        assert_eq!(
+            format!("{replayed:?}"),
+            format!("{first:?}"),
+            "the replay returns the recorded decision after restart"
+        );
+        assert_eq!(
+            reopened.transact(|tx| tx.works()).unwrap().len(),
+            1,
+            "no second adoption after restart"
+        );
+    }
 }
