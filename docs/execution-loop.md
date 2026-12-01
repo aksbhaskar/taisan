@@ -265,7 +265,7 @@ Named contract tests; all are future tests, no live claim:
 | LP-01 | Envelope literal: accepted/rejected/error/unknown for each Command class; schema_version refusal |
 | LP-02 | Exit code vocabulary 0–6 against staged faults (parse, config, store, source, unknown) |
 | LP-03 | `run` lock: second loop refused; `run --once` equivalent to one pass; `--work` scoping |
-| LP-04 | Tick ordering: phase 1→8; per-Work isolation; phase-level abort; tick deadline continuation |
+| LP-04 | Tick ordering: phase 1→9; per-Work isolation; phase-level abort; tick deadline continuation |
 | LP-05 | Shutdown: SIGINT mid-phase completes boundary; workers survive; restart reconciles |
 | LP-06 | Lost-response recovery: `command-result` and identical replay; fresh key rejected as new Command |
 | LP-07 | Queries: not-found vs unreadable store vs unavailable source are distinct statuses/exits |

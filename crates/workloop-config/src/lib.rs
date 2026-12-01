@@ -126,11 +126,6 @@ pub struct ReconcileConfig {
     /// when the bound binds.
     #[serde(default = "default_reconcile_max_pulls")]
     pub max_pulls_per_repository: usize,
-    /// The D7 bound: arm rows one `(repository, change)` may mint
-    /// before further requests record `dropped{bound}` + Attention —
-    /// the Work-wide bound `failed`/`incomplete` re-arms charge.
-    #[serde(default = "default_max_review_arms_per_change")]
-    pub max_review_arms_per_change: u32,
 }
 
 fn default_reconcile_max_repositories() -> usize {
@@ -139,9 +134,6 @@ fn default_reconcile_max_repositories() -> usize {
 fn default_reconcile_max_pulls() -> usize {
     16
 }
-fn default_max_review_arms_per_change() -> u32 {
-    8
-}
 
 impl Default for ReconcileConfig {
     fn default() -> Self {
@@ -149,19 +141,20 @@ impl Default for ReconcileConfig {
             repositories: None,
             max_repositories_per_tick: default_reconcile_max_repositories(),
             max_pulls_per_repository: default_reconcile_max_pulls(),
-            max_review_arms_per_change: default_max_review_arms_per_change(),
         }
     }
 }
 
 /// The validated reconciler surface: concrete repository scope plus
-/// the §6 bounds the `review_coverage` phase enforces.
+/// the §6 bounds the `review_coverage` phase enforces. The D7 arm
+/// bound is not reconciler configuration — it is the single
+/// `review_arm.max_arms_per_change` the Work-wide ledger enforces for
+/// every producer.
 #[derive(Debug, Clone)]
 pub struct ReconcileSettings {
     pub repositories: Vec<RepositoryRef>,
     pub max_repositories_per_tick: usize,
     pub max_pulls_per_repository: usize,
-    pub max_review_arms_per_change: u32,
 }
 
 /// The on-disk installation record. Fields an adapter does not use
@@ -863,13 +856,9 @@ impl Installation {
     /// repository id fails the run, never config load.
     pub fn reconcile_settings(&self) -> Result<ReconcileSettings, String> {
         let section = self.reconcile.clone().unwrap_or_default();
-        if section.max_repositories_per_tick == 0
-            || section.max_pulls_per_repository == 0
-            || section.max_review_arms_per_change == 0
-        {
+        if section.max_repositories_per_tick == 0 || section.max_pulls_per_repository == 0 {
             return Err("reconcile bounds (max_repositories_per_tick, \
-                 max_pulls_per_repository, max_review_arms_per_change) \
-                 must all be > 0"
+                 max_pulls_per_repository) must all be > 0"
                 .into());
         }
         let repositories = match &section.repositories {
@@ -892,7 +881,6 @@ impl Installation {
             repositories,
             max_repositories_per_tick: section.max_repositories_per_tick,
             max_pulls_per_repository: section.max_pulls_per_repository,
-            max_review_arms_per_change: section.max_review_arms_per_change,
         })
     }
 

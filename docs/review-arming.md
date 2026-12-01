@@ -17,7 +17,7 @@ Everything in this section is verified against the working tree at
 | Surface | Today | Relevance |
 | --- | --- | --- |
 | Review *evidence* ingest | `GitHubAdapter::deliver_webhook` records `pull_request` head facts and `pull_request_review` partial facts plus a fresh findings read; the same adapter's `refresh_change`/`ingest_review_state` produces the `github.poll` equivalents | The transport-level webhook entry exists **only as an adapter method** — no production receiver or route feeds it (exercised by tests and the u36e live scripts only) |
-| Periodic coverage | Phase 1 `source_refresh` of the eight-phase pass (`crates/workloop-cli/src/run_loop.rs`) re-reads declared issue sources and change heads **for attributed changes only** (`declared_sources`, `recorded_change_pairs`, merge scans) | There is no enumeration of open PRs in managed repositories; unowned heads are invisible by construction |
+| Periodic coverage | Phase 1 `source_refresh` of the pre-#322 eight-phase pass (`crates/workloop-cli/src/run_loop.rs`) re-reads declared issue sources and change heads **for attributed changes only** (`declared_sources`, `recorded_change_pairs`, merge scans) | There is no enumeration of open PRs in managed repositories; unowned heads are invisible by construction |
 | PR → Work attribution | `attribute_change` (`crates/workloop-github/src/adapter.rs`) resolves a change to a Work through recorded outbox intents, their receipt effects, or prior `ChangeHead` subjects; an unattributable change is refused | The gate's binding lookup starts here, but attribution today requires lane-produced history — an adopted or external PR resolves `None` |
 | Review evidence → round | `handle_observation` → `seal_round`: a complete `ObservationFact::Review` seals an immutable round **only when its source equals the Work's bound review actor** | Arming must produce evidence through this same path — an armed review that reports under the wrong actor seals nothing |
 | Review lane (success gate) | `assess_completion` waits for a sealed complete round on the current target when `lanes.code_review`; occurrences pause for human judgment | The lane is evidence-driven; it never asks for a review — it waits for one |
@@ -337,7 +337,7 @@ retry/defer policy.
 - **Read-only**: observes and emits arms; records no facts and writes
   nothing to the PR or the host.
 - **Retry bound**: `failed`/`incomplete` coverage re-arms against the
-  Work-wide arm ledger (`max_review_arms_per_change`, D7); a change
+  Work-wide arm ledger (`review_arm.max_arms_per_change`, D7); a change
   past the bound records `dropped{bound}` + Attention rather than
   retrying forever.
 
@@ -477,12 +477,13 @@ it loses event history and adds a buffering state beside the ledger.
 The window is a named config, per #310.
 
 **D7 — Per-change arm bound → Work-wide arm ledger
-(`max_review_arms_per_change`).** Relying on per-Execution
+(`review_arm.max_arms_per_change`).** Relying on per-Execution
 `review_rounds_used` was rejected: successor Executions each get a
 fresh ledger, so change-level spend would be unbounded. The Work-wide
 ledger is the same shape as the Work-wide fix account and doubles as
 the reconciler's bounded-retry account for `failed`/`incomplete`
-coverage.
+coverage — one bound consulted by every producer (webhook, lane,
+reconciler scan), not a per-producer knob.
 
 ## 11. Out of scope
 

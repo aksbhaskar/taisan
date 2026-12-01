@@ -22,7 +22,7 @@ Planned proof for I56-AC2: corrupt a record and query — the result is `unknown
 
 Attention next-actor axis derives from closed stop/verdict vocabulary and fails closed to `unknown` — retained onto Query-only Attention: every item carries version, reason, and required next action from the closed vocabulary; indeterminate derivation yields `unknown`, never a guessed actor.
 
-Clause: [execution loop](execution-loop.md#owner-decisions) Attention delivery; phase 8 [Attention derivation](execution-loop.md#tick-phases-in-order). Suite: LP-22.
+Clause: [execution loop](execution-loop.md#owner-decisions) Attention delivery; phase 9 [Attention derivation](execution-loop.md#tick-phases-in-order). Suite: LP-22.
 
 Planned proof for I56-AC2: withhold the derivation basis — the item reports `unknown` next actor, never an inferred one.
 

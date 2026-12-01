@@ -18,9 +18,10 @@ use workloop_core::store::{Store, StoreError};
 use crate::api::{PullState, RemotePull};
 
 /// One bounded coverage pass over `repositories`. Repositories are
-/// serviced least-recently-serviced first (the coverage rows'
-/// `recorded_seq` doubles as the cursor) so a bounded pass rotates
-/// through the whole scope. `enumerate` is the adapter's open-pull
+/// serviced least-recently-serviced first (the durable
+/// `review_repository_service` stamp — written inside each scanned
+/// repository's own transaction — is the cursor) so a bounded pass
+/// rotates through the whole scope. `enumerate` is the adapter's open-pull
 /// listing for one repository; an enumeration failure does not fail
 /// the pass — the repository is held for a later pass with the
 /// recorded reason, its service position untouched. Each scanned

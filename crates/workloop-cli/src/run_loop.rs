@@ -329,7 +329,7 @@ impl HostDriver for FixtureGithub {
             clock,
             deadline,
             &reconcile.repositories,
-            &scan_bounds(reconcile),
+            &scan_bounds(reconcile, config),
         )
     }
 }
@@ -387,18 +387,21 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
             clock,
             deadline,
             &reconcile.repositories,
-            &scan_bounds(reconcile),
+            &scan_bounds(reconcile, config),
         )
     }
 }
 
 /// The reconciler's §6 bounds, projected from the validated
-/// installation settings.
-fn scan_bounds(reconcile: &ReconcileSettings) -> ScanBounds {
+/// installation settings. The per-change arm bound is the single D7
+/// `review_arm.max_arms_per_change` — the Work-wide ledger's own
+/// configured bound, so the scan's re-arms charge exactly what
+/// webhook and lane producers are charged.
+fn scan_bounds(reconcile: &ReconcileSettings, config: &WorkloopConfig) -> ScanBounds {
     ScanBounds {
         max_repositories_per_tick: reconcile.max_repositories_per_tick,
         max_pulls_per_repository: reconcile.max_pulls_per_repository,
-        max_arms_per_change: reconcile.max_review_arms_per_change,
+        max_arms_per_change: config.review_arm.max_arms_per_change,
     }
 }
 
@@ -1458,7 +1461,6 @@ mod tests {
                 repositories: vec![config().host.repository.clone()],
                 max_repositories_per_tick: 4,
                 max_pulls_per_repository: 16,
-                max_review_arms_per_change: 8,
             }),
             protected_paths: Vec::new(),
         }

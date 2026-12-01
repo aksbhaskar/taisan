@@ -422,6 +422,29 @@ pub(crate) fn arm_review_tx(
         let arms = tx.review_arms_for_change(&request.change)?;
         let open = arms.iter().find(|a| a.state.is_open());
 
+        // Per-head coverage dedup: a head an armed arm already resolved
+        // is covered and records `duplicate` — never a retarget of an
+        // open arm onto covered head, never a fresh row (the
+        // reconciler's sealed-round leg of coverage is computed by
+        // #322's scan, which sees this same ledger).
+        if let Some(covering) = arms.iter().find(|a| {
+            a.state == ReviewArmState::Armed
+                && a.resolved_head.as_ref() == Some(&request.event_head)
+        }) {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewArmEvent {
+                event: event_row(
+                    seq,
+                    Some(&covering.arm_id),
+                    request,
+                    request.emitted_at,
+                    ArmEventDecision::Duplicate,
+                    Some("head already covered by an armed arm"),
+                ),
+            })?;
+            return Ok(ArmReceipt::Duplicate);
+        }
+
         if let Some(open) = open {
             if emitted_at < open.emitted_at {
                 // A delayed event for an older head: evidence for its
@@ -479,33 +502,28 @@ pub(crate) fn arm_review_tx(
             return Ok(receipt);
         }
 
-        // No open arm: per-head coverage dedup — a head an armed arm
-        // already resolved is covered and records `duplicate` (the
-        // reconciler's sealed-round leg of coverage is computed by
-        // #322's scan, which sees this same ledger).
-        if let Some(covering) = arms.iter().find(|a| {
-            a.state == ReviewArmState::Armed
-                && a.resolved_head.as_ref() == Some(&request.event_head)
-        }) {
-            let seq = tx.alloc_seq()?;
-            tx.apply(&Effect::InsertReviewArmEvent {
-                event: event_row(
-                    seq,
-                    Some(&covering.arm_id),
-                    request,
-                    request.emitted_at,
-                    ArmEventDecision::Duplicate,
-                    Some("head already covered by an armed arm"),
-                ),
-            })?;
-            return Ok(ArmReceipt::Duplicate);
-        }
-
         // Per-change arm bound (D7): the Work-wide arm ledger caps
         // total arm instances; a change past the bound records a
         // `dropped{bound}` decision rather than arming forever. The
         // gate surfaces the Attention record (#311).
         if arms.len() as u64 >= max_arms_per_change as u64 {
+            // A head already recorded `dropped{bound}` — and unchanged
+            // since — drops again without a new row: the durable
+            // refusal is the dedup, so a level-triggered re-emit can
+            // never mint an unbounded event/Attention stream for one
+            // unchanged head. Only an intervening event for that head
+            // (an arm minted after the operator raised the bound, a
+            // retarget onto it) re-arms the recording.
+            let latest_for_head = tx
+                .review_arm_events_for_change(&request.change)?
+                .into_iter()
+                .filter(|e| e.event_head == request.event_head)
+                .max_by_key(|e| e.recorded_seq);
+            if latest_for_head.is_some_and(|e| {
+                e.decision == ArmEventDecision::Dropped && e.reason.as_deref() == Some("bound")
+            }) {
+                return Ok(ArmReceipt::BoundExceeded);
+            }
             let seq = tx.alloc_seq()?;
             tx.apply(&Effect::InsertReviewArmEvent {
                 event: event_row(
@@ -608,7 +626,7 @@ pub enum CoverageClass {
     /// dispatched, so nothing covers it). The scan re-arms under the
     /// bound.
     Failed,
-    /// A sealed round exists for the head but is `partial`/
+    /// Review evidence exists for the head but is `partial`/
     /// `unavailable` — bounded re-arm.
     Incomplete,
 }
@@ -617,8 +635,11 @@ pub enum CoverageClass {
 /// `(change, head)` plus the decision it took, overwritten in place
 /// each scan — a position record, not history, in the same shape as
 /// `merge_check_services` (a cursor cell, not an audited Effect).
-/// The row also serves as the least-recently-serviced cursor: a
-/// change's newest row stamps when the scan last serviced it.
+/// The row also serves as the per-change least-recently-serviced
+/// cursor: a change's newest row stamps when the scan last serviced
+/// it. The repository-level cursor is the `review_repository_service`
+/// stamp — a scanned repository producing zero pulls writes no row
+/// here but must still advance its service position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewCoverage {
     pub repository: RepositoryRef,
@@ -739,24 +760,49 @@ pub fn classify_coverage(
                 incomplete_round = true;
             }
         }
+        // `seal_round` persists only `complete` reviews, so round rows
+        // alone cannot express `incomplete`: the durable signal is the
+        // Review observation itself — recorded evidence that never
+        // sealed. A partial or unavailable read for this exact target
+        // marks the head's coverage incomplete (bounded re-arm).
+        for observation in tx.observations_for_work(work_id)? {
+            if let ObservationFact::Review {
+                target,
+                completeness,
+                ..
+            } = &observation.fact
+                && target.change == *change
+                && &target.head == head
+                && !completeness.is_complete()
+            {
+                incomplete_round = true;
+            }
+        }
+    }
+    // An `armed` arm that resolved this head owns its dispatch —
+    // covered regardless of any open arm naming a different head:
+    // an open arm elsewhere must not drag the classification to
+    // `in_flight` and supersede onto a head already dispatched.
+    if arms
+        .iter()
+        .any(|arm| arm.state == ReviewArmState::Armed && arm.resolved_head.as_ref() == Some(head))
+    {
+        return Ok(CoverageClass::Covered);
     }
     if open.is_some() {
         return Ok(CoverageClass::InFlight);
     }
-    // The newest arm row for this exact head: `armed` owns the head's
-    // dispatch (covered); `dropped` is recorded failure (bounded
-    // re-arm); `superseded` re-observed means the host moved back —
-    // a dropped-from-open arm, so it re-arms under the same bound.
+    // The newest arm row for this exact head: `dropped` is recorded
+    // failure (bounded re-arm); `superseded` re-observed means the
+    // host moved back — a dropped-from-open arm, so it re-arms under
+    // the same bound.
     let latest = arms
         .iter()
         .filter(|arm| &arm.event_head == head)
         .max_by_key(|arm| arm.recorded_seq);
-    match latest.map(|arm| arm.state) {
-        Some(ReviewArmState::Armed) => return Ok(CoverageClass::Covered),
-        Some(ReviewArmState::Dropped | ReviewArmState::Superseded) => {
-            return Ok(CoverageClass::Failed);
-        }
-        _ => {}
+    if let Some(ReviewArmState::Dropped | ReviewArmState::Superseded) = latest.map(|arm| arm.state)
+    {
+        return Ok(CoverageClass::Failed);
     }
     if incomplete_round {
         return Ok(CoverageClass::Incomplete);
@@ -825,22 +871,20 @@ pub struct CoverageReport {
 
 /// Order the configured repository scope least-recently-serviced
 /// first — the repo-level half of the §6 cursor. A repository's
-/// service stamp is its newest coverage row's `recorded_seq`; a
-/// repository with no rows sorts before every serviced one. The
-/// caller iterates the result and stops at `max_repositories_per_tick`
-/// (or the deadline), so a bounded pass rotates through the whole
-/// scope instead of always servicing the leading repositories.
+/// service stamp is the durable `review_repository_service` row the
+/// scan writes on every completed scan, so a repository that
+/// enumerated zero pulls still advances; a repository never serviced
+/// sorts before every serviced one. The caller iterates the result
+/// and stops at `max_repositories_per_tick` (or the deadline), so a
+/// bounded pass rotates through the whole scope instead of always
+/// servicing the leading repositories.
 pub fn order_repositories_by_service(
     tx: &dyn TxView,
     repositories: &[RepositoryRef],
 ) -> Result<Vec<RepositoryRef>, StoreError> {
     let mut positioned = Vec::with_capacity(repositories.len());
     for repository in repositories {
-        let newest = tx
-            .review_coverage(repository)?
-            .iter()
-            .map(|row| row.recorded_seq)
-            .max();
+        let newest = tx.review_repository_service(repository)?;
         positioned.push((newest.unwrap_or(i64::MIN), repository.clone()));
     }
     positioned.sort_by(|a, b| {
@@ -925,16 +969,26 @@ pub fn scan_repository_coverage(
         let (decision, arm_id) = match class {
             CoverageClass::Covered => {
                 let arms = tx.review_arms_for_change(&pull.change)?;
-                let covering = arms
+                if let Some(arm) = arms
                     .iter()
-                    .filter(|a| a.event_head == pull.head)
-                    .max_by_key(|a| a.recorded_seq);
-                match covering {
-                    Some(arm) if arm.state.is_open() => {
-                        (format!("open_arm:{}", arm.arm_id), Some(arm.arm_id.clone()))
-                    }
-                    Some(arm) => (format!("armed:{}", arm.arm_id), Some(arm.arm_id.clone())),
-                    None => ("sealed_round".into(), None),
+                    .find(|a| a.state.is_open() && a.event_head == pull.head)
+                {
+                    (format!("open_arm:{}", arm.arm_id), Some(arm.arm_id.clone()))
+                } else if let Some(arm) = arms.iter().find(|a| {
+                    a.state == ReviewArmState::Armed && a.resolved_head.as_ref() == Some(&pull.head)
+                }) {
+                    (format!("armed:{}", arm.arm_id), Some(arm.arm_id.clone()))
+                } else {
+                    // Coverage came from a sealed round, not the
+                    // ledger: the newest terminal row for the head is
+                    // evidence only — claiming `armed:` would assert a
+                    // dispatch that does not exist.
+                    let terminal = arms
+                        .iter()
+                        .filter(|a| a.event_head == pull.head)
+                        .max_by_key(|a| a.recorded_seq)
+                        .map(|a| a.arm_id.clone());
+                    ("sealed_round".into(), terminal)
                 }
             }
             CoverageClass::NeverRun
@@ -1011,5 +1065,13 @@ pub fn scan_repository_coverage(
             recorded_seq,
         })?;
     }
+    // Every completed scan advances the repository's service stamp —
+    // including one that enumerated zero pulls or deferred all of
+    // them — so the repository-level least-recently-serviced cursor
+    // rotates. Without it a quiet repository pins at `i64::MIN` and
+    // permanently wins the bounded service slots ahead of
+    // repositories that do hold open PRs.
+    let stamp = tx.alloc_seq()?;
+    tx.write_review_repository_service(repository, stamp)?;
     Ok(report)
 }

@@ -807,3 +807,15 @@ CREATE TABLE IF NOT EXISTS review_coverage (
     recorded_seq INTEGER NOT NULL,
     PRIMARY KEY (repository, change_request, head)
 );
+
+-- Per-repository service stamp for the §6 least-recently-serviced
+-- cursor (`docs/review-arming.md` §6): one row per scanned repository
+-- recording the seq its last completed scan committed. A repository
+-- that enumerates zero open pulls produces no per-head coverage row,
+-- so the repo-level cursor needs this repository-keyed record to
+-- rotate; an enumeration failure writes nothing, leaving the position
+-- stale so a later pass retries the repository.
+CREATE TABLE IF NOT EXISTS review_repository_service (
+    repository TEXT PRIMARY KEY,
+    recorded_seq INTEGER NOT NULL
+);

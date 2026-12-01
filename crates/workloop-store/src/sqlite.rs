@@ -78,7 +78,8 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `23` adds the `works.change_binding` adoption record and the
 /// `adopted_artifacts` per-head provenance rows
 /// (`docs/existing-pr-adoption.md`, #382).
-/// `24` adds the `review_coverage` per-head evidence table
+/// `24` adds the `review_coverage` per-head evidence table and the
+/// `review_repository_service` per-repository service stamp
 /// (`docs/review-arming.md` §6, #322).
 /// Older files upgrade additively at open.
 pub(crate) const FORMAT_VERSION: i64 = 24;
@@ -122,6 +123,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "review_arm_events",
     "review_arms",
     "review_coverage",
+    "review_repository_service",
     "review_rounds",
     "round_judgments",
     "run_lease",
@@ -205,10 +207,11 @@ const V22_ADDED_TABLES: &[&str] = &["verification_runs"];
 /// upgrade; v23 also adds the `works.change_binding` column.
 const V23_ADDED_TABLES: &[&str] = &["adopted_artifacts"];
 
-/// The table the v23 → v24 migration adds (the per-head coverage
-/// evidence table, `docs/review-arming.md` §6, #322). Installed by
-/// the same `SCHEMA` batch on upgrade.
-const V24_ADDED_TABLES: &[&str] = &["review_coverage"];
+/// The tables the v23 → v24 migration adds (the per-head coverage
+/// evidence table and the per-repository service stamp,
+/// `docs/review-arming.md` §6, #322). Installed by the same `SCHEMA`
+/// batch on upgrade.
+const V24_ADDED_TABLES: &[&str] = &["review_coverage", "review_repository_service"];
 
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
@@ -481,7 +484,7 @@ impl SqliteStore {
             // add a column, not a table), and a v18–v20 file
             // everything except v20's reconcile cursor, v21's arm
             // ledger, v22's verification record, v23's
-            // adopted-artifact rows, and v24's coverage table (v19
+            // adopted-artifact rows, and v24's coverage tables (v19
             // and v23 each add a column, not a table). A
             // foreign or
             // truncated stamped file fails this check untouched, and
@@ -644,11 +647,11 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
-            } else if version < 21 {
-                // A v18–v20 file holds every table except v20's
+            } else if version < 20 {
+                // A v18–v19 file holds every table except v20's
                 // reconcile cursor, v21's arm-ledger tables, v22's
                 // verification record, v23's adopted-artifact rows,
-                // and v24's coverage table (v19 adds a column, not
+                // and v24's coverage tables (v19 adds a column, not
                 // a table).
                 EXPECTED_TABLES
                     .iter()
@@ -660,9 +663,22 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
+            } else if version < 21 {
+                // A v20 file went through the v19 → v20 migration, so
+                // it already holds the reconcile cursor; only v21's,
+                // v22's, v23's, and v24's tables may be absent.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| {
+                        !V21_ADDED_TABLES.contains(t)
+                            && !V22_ADDED_TABLES.contains(t)
+                            && !V23_ADDED_TABLES.contains(t)
+                            && !V24_ADDED_TABLES.contains(t)
+                    })
+                    .all(|t| present.contains(*t))
             } else if version < 22 {
                 // A v21 file lacks v22's verification record, v23's
-                // adopted-artifact rows, and v24's coverage table.
+                // adopted-artifact rows, and v24's coverage tables.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -673,7 +689,7 @@ impl SqliteStore {
                     .all(|t| present.contains(*t))
             } else if version < 23 {
                 // A v22 file lacks v23's adopted-artifact rows and
-                // v24's coverage table.
+                // v24's coverage tables.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -681,7 +697,7 @@ impl SqliteStore {
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v23 file lacks only v24's coverage table.
+                // A v23 file lacks only v24's coverage tables.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| !V24_ADDED_TABLES.contains(t))
@@ -2966,6 +2982,17 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn review_repository_service(
+        &self,
+        repository: &RepositoryRef,
+    ) -> Result<Option<EventSequence>, StoreError> {
+        self.query_opt(
+            "SELECT recorded_seq FROM review_repository_service WHERE repository=?1",
+            params![repository.to_string()],
+            |row| row.get(0),
+        )
+    }
+
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError> {
         self.query_all(
             "SELECT id, round_id, source_key, content_digest, severity, \
@@ -3524,6 +3551,20 @@ impl TxView for Tx<'_> {
         self.exec(
             "UPDATE work_usage SET merge_check_services=?2 WHERE work_id=?1",
             params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
+    fn write_review_repository_service(
+        &mut self,
+        repository: &RepositoryRef,
+        recorded_seq: EventSequence,
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "INSERT INTO review_repository_service (repository, recorded_seq) \
+             VALUES (?1, ?2) ON CONFLICT (repository) \
+             DO UPDATE SET recorded_seq=?2",
+            params![repository.to_string(), recorded_seq],
         )?;
         Ok(())
     }

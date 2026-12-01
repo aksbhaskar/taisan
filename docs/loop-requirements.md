@@ -22,7 +22,7 @@ Planned proof: kill the source mid-refresh — Work holds with `unavailable`, ca
 
 Atomic dispatch evidence — the `queued→ready` transition, capacity reservation, InvocationRequest persist, and budget charge are one store transaction; a persistence error authorizes no launch.
 
-Clause: [tick phases](execution-loop.md#tick-phases-in-order) phase 2; F1. Suite: LP-10.
+Clause: [tick phases](execution-loop.md#tick-phases-in-order) phase 3; F1. Suite: LP-10.
 
 Planned proof: crash the dispatch commit — no request, no writer; a partial write is impossible by transaction atomicity.
 
@@ -126,7 +126,7 @@ Planned proof: crash between decision and dispatch — the persisted intent char
 
 Changed-evidence resume — a repair decision names the failed prerequisite and the evidence that must change; resume revalidates fresh evidence, version, and binding.
 
-Clause: [recovery scheduling](execution-loop.md#tick-phases-in-order) phase 6; [resume semantics](execution-loop.md#bounded-automatic-recovery). Suite: LP-25.
+Clause: [recovery scheduling](execution-loop.md#tick-phases-in-order) phase 7; [resume semantics](execution-loop.md#bounded-automatic-recovery). Suite: LP-25.
 
 Planned proof: hold on permission denial; unchanged evidence cannot resume, a fixed credential plus revalidation can.
 
@@ -158,7 +158,7 @@ Planned proof: one malformed source record cannot hide unresolved Work — the Q
 
 Effective configuration evidence — assessment refers to the saved effective policy/actor/capability identity; a health-check claim needs exact validated configuration.
 
-Clause: [dispatch revalidation](execution-loop.md#tick-phases-in-order) phase 2; [installation config](installation-config.md). Suite: LP-04.
+Clause: [dispatch revalidation](execution-loop.md#tick-phases-in-order) phase 3; [installation config](installation-config.md). Suite: LP-04.
 
 Planned proof: change config after admission — the accepted Work keeps its saved effective policy; claims without validated config fail.
 
@@ -432,7 +432,7 @@ Single-channel failure surfacing — mechanism omitted (no cron wrapper); retain
 
 Clause: [loop model](execution-loop.md#loop-model). Suite: LP-04.
 
-Planned proof: fail phase 4 — `run --once` exits non-zero with one structured report; no double reporting channel.
+Planned proof: fail phase 5 — `run --once` exits non-zero with one structured report; no double reporting channel.
 
 ## R132
 

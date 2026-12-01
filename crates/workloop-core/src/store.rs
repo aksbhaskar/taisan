@@ -1102,6 +1102,15 @@ pub trait ReadView {
     ) -> Result<Vec<crate::review_arm::ReviewCoverage>, StoreError> {
         Ok(Vec::new())
     }
+    /// The repository's coverage-scan service stamp — the
+    /// repository-level least-recently-serviced cursor. `None` = never
+    /// serviced; stores without the table return none.
+    fn review_repository_service(
+        &self,
+        _repository: &RepositoryRef,
+    ) -> Result<Option<EventSequence>, StoreError> {
+        Ok(None)
+    }
 
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
@@ -1247,6 +1256,20 @@ pub trait TxView: ReadView {
     fn write_review_coverage(
         &mut self,
         _record: &crate::review_arm::ReviewCoverage,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Overwrites the repository's service stamp — the same
+    /// deliberately-not-an-audited-[`Effect`] choice as
+    /// [`Self::write_review_coverage`]: one bounded cell per
+    /// repository, written inside the scan's own transaction so a
+    /// completed scan (even one enumerating zero pulls) advances the
+    /// least-recently-serviced cursor. The default store without the
+    /// table records nothing.
+    fn write_review_repository_service(
+        &mut self,
+        _repository: &RepositoryRef,
+        _recorded_seq: EventSequence,
     ) -> Result<(), StoreError> {
         Ok(())
     }

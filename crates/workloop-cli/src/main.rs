@@ -2674,7 +2674,6 @@ mod tests {
                 repositories: vec![repository()],
                 max_repositories_per_tick: 4,
                 max_pulls_per_repository: 16,
-                max_review_arms_per_change: 8,
             }),
             protected_paths: Vec::new(),
         };

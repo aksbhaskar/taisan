@@ -313,7 +313,6 @@ fn reconcile_settings_default_to_the_managed_set_and_validate() {
     );
     assert_eq!(settings.max_repositories_per_tick, 4);
     assert_eq!(settings.max_pulls_per_repository, 16);
-    assert_eq!(settings.max_review_arms_per_change, 8);
 
     // An explicit list narrows the scope to the named ids; an empty
     // list scans nothing.

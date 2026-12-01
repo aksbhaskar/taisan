@@ -97,7 +97,7 @@ discussion  = ["comment_read", "comment_write"]
 # repositories = ["0123456789"]        # absent = managed set (bound repo + selector allowlist); [] scans nothing
 max_repositories_per_tick = 4          # repositories serviced per pass; the tail waits
 max_pulls_per_repository = 16          # open PRs serviced per repository per pass
-max_review_arms_per_change = 8         # D7 Work-wide arm bound; past it emits record dropped{bound} + Attention
+                                       # (the D7 Work-wide arm bound is review_arm.max_arms_per_change; past it emits record dropped{bound} + Attention)
 
 [selector]                             # optional: its presence selects alternate admission
 adapter = "issue-scan"                 # selector adapter identity stamped on proposals

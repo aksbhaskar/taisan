@@ -812,3 +812,274 @@ fn repositories_service_least_recently_serviced_first() {
         .unwrap();
     assert_eq!(ordered, vec![repository.clone(), other.clone()]);
 }
+
+/// The scan's emits charge the same Work-wide ledger the entry
+/// enforces for every producer — one bound, no reconciler carve-out:
+/// arm rows the entry minted exhaust the scan's bound too.
+#[test]
+fn the_scan_shares_the_entry_arm_bound() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+    let max = 1;
+
+    arm_now(&store, &request(&cr, &rev("h-1")));
+    mark_armed(&store, &cr);
+    let report = scan(
+        &store,
+        &repository,
+        &[pull("cr-1", 1, "h-2")],
+        16,
+        max,
+        None,
+    );
+    assert_eq!(report.dropped_bound, 1);
+    assert_eq!(report.armed, 0);
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.decision, "dropped_bound");
+}
+
+/// A `dropped{bound}` decision for a head dedups across emits: the
+/// level-triggered re-scan observes the same unchanged head every
+/// pass and must not mint a fresh event — the durable refusal is the
+/// record, so the Attention set stays bounded too. Dedup is per head:
+/// a different head records its own refusal.
+#[test]
+fn a_bound_drop_records_once_per_head_not_once_per_scan() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let change = change("cr-1", 1);
+    let max = 1;
+
+    arm_now(&store, &request(&change, &rev("h-1")));
+    mark_armed(&store, &change);
+
+    let bound_drops = |store: &SqliteStore| -> usize {
+        store
+            .transact(|tx| tx.review_arm_events_for_change(&change))
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.decision == ArmEventDecision::Dropped && e.reason.as_deref() == Some("bound")
+            })
+            .count()
+    };
+
+    for _ in 0..3 {
+        let out = arm_now_bounded(&store, &request(&change, &rev("h-2")), max);
+        assert_eq!(out, ArmReceipt::BoundExceeded);
+    }
+    assert_eq!(
+        bound_drops(&store),
+        1,
+        "one durable refusal per unchanged head"
+    );
+
+    let out = arm_now_bounded(&store, &request(&change, &rev("h-3")), max);
+    assert_eq!(out, ArmReceipt::BoundExceeded);
+    let out = arm_now_bounded(&store, &request(&change, &rev("h-3")), max);
+    assert_eq!(out, ArmReceipt::BoundExceeded);
+    assert_eq!(bound_drops(&store), 2, "each head records its own drop");
+}
+
+/// An emit for a head an `armed` arm already resolved is a duplicate
+/// even while the change's open arm names a different head — the open
+/// arm never retargets onto covered head, and the scan classifies the
+/// armed head `covered`, not `in_flight`.
+#[test]
+fn an_armed_head_stays_covered_while_another_head_holds_the_open_arm() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+
+    arm_now(&store, &request(&cr, &rev("h-1")));
+    mark_armed(&store, &cr);
+    arm_now(&store, &request(&cr, &rev("h-2")));
+
+    let out = arm_now(&store, &request(&cr, &rev("h-1")));
+    assert!(
+        matches!(out, ArmReceipt::Duplicate),
+        "the armed head's emit dedups, never retargets: {out:?}"
+    );
+    let open = store
+        .transact(|tx| tx.open_review_arm(&cr))
+        .unwrap()
+        .expect("the open arm survives");
+    assert_eq!(open.event_head, rev("h-2"), "no retarget onto covered head");
+
+    let class = store
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
+        .unwrap();
+    assert_eq!(
+        class,
+        CoverageClass::Covered,
+        "the armed arm's resolved head is covered, not in_flight"
+    );
+
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, 8, None);
+    assert_eq!(report.armed, 0);
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Covered);
+    assert!(
+        row.decision.starts_with("armed:"),
+        "armed coverage names its dispatch: {row:?}"
+    );
+}
+
+/// A head covered by a sealed round reports `sealed_round`, never an
+/// `armed:` dispatch claim — the newest terminal arm row for the head
+/// stays evidence (`arm_id`), not a phantom dispatch.
+#[test]
+fn a_sealed_round_covering_a_terminal_armed_head_reports_sealed_round() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let (work, _e) = submit_work(&store, "k-sealed");
+    let owned = change("cr-2", 2);
+    let head = rev("h-owned");
+    attribute_change(&store, &work, &owned, &head);
+
+    insert_arm(
+        &store,
+        arm_row("arm-d", &owned, &head, ReviewArmState::Dropped),
+    );
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-s".into(),
+                    work_id: work.clone(),
+                    target: DiffTarget {
+                        change: owned.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "digest-s".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![],
+            })
+        })
+        .unwrap();
+
+    let report = scan(
+        &store,
+        &repository,
+        &[pull("cr-2", 2, "h-owned")],
+        16,
+        8,
+        None,
+    );
+    assert_eq!(report.armed, 0);
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == owned)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Covered);
+    assert_eq!(row.decision, "sealed_round");
+    assert_eq!(
+        row.arm_id.as_deref(),
+        Some("arm-d"),
+        "the terminal row is evidence, not a dispatch claim"
+    );
+}
+
+/// A repository whose enumeration returns no pulls still advances its
+/// least-recently-serviced stamp — the cursor is a durable
+/// per-repository record, not the newest coverage row, so a quiet
+/// repository cannot permanently lead the ordering ahead of
+/// repositories holding open PRs.
+#[test]
+fn a_repository_with_no_open_pulls_still_advances_its_service_stamp() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let other = other_repo();
+
+    let report = scan(&store, &repository, &[], 16, 8, None);
+    assert_eq!(report.scanned, 0);
+    assert!(coverage_of(&store, &repository).is_empty());
+
+    let ordered = store
+        .transact(|tx| order_repositories_by_service(tx, &[repository.clone(), other.clone()]))
+        .unwrap();
+    assert_eq!(
+        ordered,
+        vec![other.clone(), repository.clone()],
+        "the serviced repository rotates behind the never-serviced one"
+    );
+}
+
+/// A `partial` review observation for an owned `(change, head)` —
+/// recorded evidence that never sealed — classifies `incomplete` and
+/// re-arms under the bound: the class is reachable without a sealed
+/// round row.
+#[test]
+fn a_partial_review_observation_classifies_incomplete() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let (work, _e) = submit_work(&store, "k-partial");
+    let owned = change("cr-3", 3);
+    let head = rev("h-partial");
+    attribute_change(&store, &work, &owned, &head);
+
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Review {
+                        target: DiffTarget {
+                            change: owned.clone(),
+                            head: head.clone(),
+                            base: None,
+                            target_revision: None,
+                        },
+                        source: "reviewer".into(),
+                        source_revision: None,
+                        completeness: Completeness::Partial {
+                            reason: "timeout".into(),
+                        },
+                        occurrences: vec![],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let class = store
+        .transact(|tx| classify_coverage(tx, &owned, &head, Some(&work)))
+        .unwrap();
+    assert_eq!(class, CoverageClass::Incomplete);
+
+    let report = scan(
+        &store,
+        &repository,
+        &[pull("cr-3", 3, "h-partial")],
+        16,
+        8,
+        None,
+    );
+    assert_eq!(report.armed, 1);
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == owned)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Incomplete);
+    assert!(
+        row.decision.starts_with("rearm:"),
+        "the scan re-arms under the bound: {row:?}"
+    );
+}
