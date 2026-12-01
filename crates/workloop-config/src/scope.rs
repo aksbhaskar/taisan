@@ -578,12 +578,34 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let n = tokens.len();
     let mut active = vec![false; n + 1];
     let mut next = vec![false; n + 1];
+    // A `**` that is a whole path component (preceded by `/` or the
+    // pattern start) and followed by `/` pairs with that `/` to form the
+    // documented `**/` arm: it matches zero or more *complete* segments,
+    // so `a/**/b` covers `a/b` and `**/x` covers `x` at the root. The
+    // pair owns two NFA positions — the star is the segment boundary,
+    // the `/` is the in-run state — so the run may only end at a
+    // boundary: `xb` never matches `**/b`. A mid-component `**` or a
+    // lone `*` is not a pair and cannot absorb a separator.
+    let pair_star = |i: usize| {
+        matches!(tokens[i], Token::Star { crosses: true })
+            && (i == 0 || matches!(tokens[i - 1], Token::Literal('/')))
+            && matches!(tokens.get(i + 1), Some(Token::Literal('/')))
+    };
+    let pair_slash = |i: usize| i > 0 && pair_star(i - 1);
     // Epsilon closure: an active star also activates the position past it,
     // since a star may stop matching at any point. Positions are scanned
     // in order, so one forward pass propagates through consecutive stars.
+    // A `**/` pair activates the position past the pair instead: the arm
+    // may end at a boundary with zero segments consumed, while the
+    // in-run position is reachable only by consuming a character.
     let close = |set: &mut [bool]| {
         for i in 0..n {
-            if set[i] && matches!(tokens[i], Token::Star { .. }) {
+            if !set[i] {
+                continue;
+            }
+            if pair_star(i) {
+                set[i + 2] = true;
+            } else if let Token::Star { .. } = &tokens[i] {
                 set[i + 1] = true;
             }
         }
@@ -596,21 +618,41 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             if !active[i] {
                 continue;
             }
-            let advance = match &tokens[i] {
-                // An absorbing star consumes the character and stays
-                // active; the position past it is already in the active
-                // set via closure and tries this character on its own.
-                Token::Star { crosses } if *crosses || tc != '/' => {
+            if pair_slash(i) {
+                // In-run position of a `**/` pair: `/` completes a
+                // segment and returns to the boundary; anything else
+                // continues the run.
+                if tc == '/' {
+                    next[i - 1] = true;
+                } else {
                     next[i] = true;
-                    false
                 }
-                Token::Literal(c) => *c == tc,
-                Token::AnyChar => tc != '/',
-                Token::Class(class) => class_matches(class, tc),
-                Token::Star { .. } => false,
-            };
-            if advance {
-                next[i + 1] = true;
+            } else if pair_star(i) {
+                // Boundary position of a `**/` pair: `/` stays at the
+                // boundary (covers a leading or repeated separator);
+                // anything else opens a segment in the run position.
+                if tc == '/' {
+                    next[i] = true;
+                } else {
+                    next[i + 1] = true;
+                }
+            } else {
+                let advance = match &tokens[i] {
+                    // An absorbing star consumes the character and stays
+                    // active; the position past it is already in the active
+                    // set via closure and tries this character on its own.
+                    Token::Star { crosses } if *crosses || tc != '/' => {
+                        next[i] = true;
+                        false
+                    }
+                    Token::Literal(c) => *c == tc,
+                    Token::AnyChar => tc != '/',
+                    Token::Class(class) => class_matches(class, tc),
+                    Token::Star { .. } => false,
+                };
+                if advance {
+                    next[i + 1] = true;
+                }
             }
         }
         close(&mut next);
@@ -702,6 +744,92 @@ mod tests {
         assert!(glob_match("a**b", "aX/Yb"));
         assert!(glob_match("a**b", "ab"));
         assert!(!glob_match("a*b", "a/b"));
+    }
+
+    #[test]
+    fn a_double_star_slash_arm_matches_empty_segments() {
+        // A `**` that is a whole path component followed by `/` matches
+        // zero or more segments — the same convention gitignore and
+        // globset give `**/`. Without it `**/*.pem` misses `key.pem` at
+        // the root and `a/**/b` misses `a/b`: a deny rule failing open
+        // on exactly the spelling it was written to cover.
+        assert!(glob_match("**/b", "b"));
+        assert!(glob_match("/a/**/b", "/a/b"));
+        assert!(glob_match("/a/**/b", "/a/x/b"));
+        assert!(glob_match("/a/**/b", "/a/x/y/b"));
+        assert!(glob_match("/repo/**/*.pem", "/repo/key.pem"));
+        // The empty-segment arm needs a whole-component `**`: a `*` or a
+        // mid-component `**` cannot skip the `/`.
+        assert!(!glob_match("/a/*/b", "/a/b"));
+        assert!(!glob_match("/a/*/b", "/a/x/y/b"));
+        assert!(!glob_match("foo**/bar", "foobar"));
+        // The `**/` run may only end at a segment boundary: the literal
+        // after the pair still names a whole component, so `xb` is not
+        // covered by `**/b` even though `**` could consume `x`.
+        assert!(!glob_match("**/b", "xb"));
+        assert!(!glob_match("**/b", "cb"));
+        assert!(!glob_match("/a/**/b", "/a/xb"));
+        assert!(!glob_match("/a/**/b", "/a/x/yb"));
+        // `x/**` still requires the `/` — `**` alone does not absorb it.
+        assert!(!glob_match("/x/**", "/x"));
+    }
+
+    #[test]
+    fn a_double_star_allow_entry_covers_zero_segments() {
+        // The shared matcher widens the allow direction identically:
+        // a whole-component `**/` covers zero segments, so `src/**/x.rs`
+        // grants `src/x.rs` as well as deeper spellings. Pinning the
+        // intended boundary keeps a future relaxation — a skip that
+        // leaks past the whole-component rule — from silently widening
+        // grants.
+        let allowed = vec!["src/**/x.rs".to_string()];
+        assert!(path_allowed(
+            Path::new("/repo"),
+            Path::new("src/x.rs"),
+            &allowed
+        ));
+        assert!(path_allowed(
+            Path::new("/repo"),
+            Path::new("src/a/x.rs"),
+            &allowed
+        ));
+        let allowed = vec!["src/**/*.rs".to_string()];
+        assert!(path_allowed(
+            Path::new("/repo"),
+            Path::new("src/x.rs"),
+            &allowed
+        ));
+        // Outside the subtree stays ungranted.
+        assert!(!path_allowed(
+            Path::new("/repo"),
+            Path::new("other/x.rs"),
+            &allowed
+        ));
+        // A mid-component `**/` cannot skip the separator.
+        let allowed = vec!["src**/x.rs".to_string()];
+        assert!(!path_allowed(
+            Path::new("/repo"),
+            Path::new("srcx.rs"),
+            &allowed
+        ));
+    }
+
+    #[test]
+    fn a_double_star_deny_rule_denies_root_level_files() {
+        // The reported fail-open end to end: `**/*.pem` and `**/id_rsa`
+        // cover the file at the scope root, not only under a directory.
+        let entries = vec!["**/*.pem".to_string()];
+        assert!(path_forbidden(
+            Path::new("/repo"),
+            Path::new("key.pem"),
+            &entries
+        ));
+        let entries = vec!["**/id_rsa".to_string()];
+        assert!(path_forbidden(
+            Path::new("/repo"),
+            Path::new("id_rsa"),
+            &entries
+        ));
     }
 
     #[test]
