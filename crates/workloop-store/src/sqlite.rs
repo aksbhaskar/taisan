@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `24` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `23`
+//! `PRAGMA user_version` is the format gate: `25` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `24`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -733,9 +733,7 @@ impl SqliteStore {
                 // gate tables.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| {
-                        !V24_ADDED_TABLES.contains(t) && !V25_ADDED_TABLES.contains(t)
-                    })
+                    .filter(|t| !V24_ADDED_TABLES.contains(t) && !V25_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             } else {
                 // A v24 file lacks only v25's gate tables.

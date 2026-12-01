@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use workloop_config::{Installation, LoopConfig, ReconcileSettings, RetentionConfig};
+use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{ExecutionId, ExecutionState, WorkId};
 use workloop_core::observation::HostActionStatus;
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::projection::{self, QueryResult};
-use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::work::{
     WorkloopConfig, consume_due_recovery_intents, dispatch_scan, sweep_scoped,
@@ -1425,15 +1425,15 @@ fn outbox_held(reconciled: &ReconcileReport, applied: &OutboxReport) -> (Vec<Str
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use workloop_core::arm::{ArmSource, ArmState};
     use workloop_core::command::*;
+    use workloop_core::coverage::CoverageClass;
     use workloop_core::domain::*;
     use workloop_core::identity::*;
     use workloop_core::observation::{
         ArtifactFact, BranchState, CheckConclusion, Completeness, HostActionStatus, IssueState,
         NormalizedEffectFact, Observation, ObservationFact, ProcessStateFact,
     };
-    use workloop_core::arm::{ArmSource, ArmState};
-    use workloop_core::coverage::CoverageClass;
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
     use workloop_github::api::{
@@ -1837,7 +1837,7 @@ mod tests {
         };
 
         let report = run(&store, &settings(), None, &mut || NOW);
-        let sweep = &report.phases[4];
+        let sweep = &report.phases[5];
         assert_eq!(sweep.status, "completed", "{:?}", report.phases);
         assert!(
             sweep

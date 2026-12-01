@@ -621,9 +621,7 @@ pub fn current_target(
             None => {
                 let mut newest_seq: Option<EventSequence> = None;
                 let mut newest_head: Option<CommitRevision> = None;
-                for arm in
-                    tx.arms_for_change(&change.repository, change.change_request.as_str())?
-                {
+                for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
                     if arm.state == crate::arm::ArmState::Armed
                         && newest_seq.is_none_or(|s| arm.recorded_seq >= s)
                     {

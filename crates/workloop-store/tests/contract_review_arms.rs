@@ -110,9 +110,7 @@ fn arm_now_bounded(store: &SqliteStore, request: &ArmRequest, max_arms: u32) -> 
 
 fn arms_of(store: &SqliteStore, change: &ChangeRequestRef) -> Vec<ReviewArm> {
     store
-        .transact(|tx| {
-            tx.arms_for_change(&change.repository, change.change_request.as_str())
-        })
+        .transact(|tx| tx.arms_for_change(&change.repository, change.change_request.as_str()))
         .unwrap()
 }
 
@@ -151,7 +149,9 @@ fn scan_with(
     store
         .transact(|tx| {
             let mut clock = || NOW;
-            scan_repository_coverage(tx, config, repository, pulls, &bounds, NOW, deadline, &mut clock)
+            scan_repository_coverage(
+                tx, config, repository, pulls, &bounds, NOW, deadline, &mut clock,
+            )
         })
         .unwrap()
 }
@@ -164,7 +164,12 @@ fn service(store: &SqliteStore, config: &WorkloopConfig, at: i64) {
 
 /// A durable arm row for test setup — the shape the gate's own writes
 /// leave (a terminal row for the head's dispatch history).
-fn arm_row(arm_id: &str, change: &ChangeRequestRef, head: &CommitRevision, state: ArmState) -> ReviewArm {
+fn arm_row(
+    arm_id: &str,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    state: ArmState,
+) -> ReviewArm {
     ReviewArm {
         arm_id: arm_id.into(),
         change: change.clone(),
@@ -246,10 +251,7 @@ fn mark_armed(
             arm.armed_seq = Some(seq);
             arm.bound_work_id = Some(work.clone());
             arm.armed_execution_id = Some(execution_id.clone());
-            tx.apply(&Effect::UpsertReviewArm {
-                arm,
-                expected_seq,
-            })
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
         })
         .unwrap();
 }
@@ -266,10 +268,7 @@ fn mark_terminal(store: &SqliteStore, change: &ChangeRequestRef, state: ArmState
             arm.state = state;
             arm.closed_reason = Some("test terminal".into());
             arm.recorded_seq = tx.alloc_seq()?;
-            tx.apply(&Effect::UpsertReviewArm {
-                arm,
-                expected_seq,
-            })
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
         })
         .unwrap();
 }
@@ -447,10 +446,7 @@ fn an_open_arm_dedups_and_retargets() {
     assert_eq!(arms_of(&store, &change).len(), 1, "no second row");
 
     let second = arm_now(&store, &request(&change, &rev("h-2")));
-    let ArmOutcome::Recorded {
-        arm_id: retargeted,
-    } = second
-    else {
+    let ArmOutcome::Recorded { arm_id: retargeted } = second else {
         panic!("a newer head retargets the open arm in place: {second:?}")
     };
     assert_eq!(retargeted, arm_id, "retarget keeps the arm's identity");
@@ -583,10 +579,7 @@ fn a_deferred_arm_retargets_keeping_its_hold() {
             arm.revisit_count = 2;
             arm.next_revisit_unix_seconds = Some(NOW + 60);
             arm.recorded_seq = tx.alloc_seq()?;
-            tx.apply(&Effect::UpsertReviewArm {
-                arm,
-                expected_seq,
-            })
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
         })
         .unwrap();
 
@@ -1095,10 +1088,7 @@ fn a_sealed_round_covering_a_terminal_armed_head_reports_sealed_round() {
     let head = rev("h-owned");
     attribute_change(&store, &work, &owned, &head);
 
-    insert_arm(
-        &store,
-        arm_row("arm-d", &owned, &head, ArmState::Dropped),
-    );
+    insert_arm(&store, arm_row("arm-d", &owned, &head, ArmState::Dropped));
     store
         .transact(|tx| {
             let seq = tx.alloc_seq()?;

@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{ExecutionId, WorkId, canonical_json, new_id, sha256_hex};
 use workloop_core::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, HostActorId,
@@ -55,7 +56,6 @@ use workloop_core::observation::{
     DeliveryScope, HostActionStatus, IssueState, NormalizedEffectFact, Observation,
     ObservationFact, OccurrenceInput, ReadSubject, RefRelation,
 };
-use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
