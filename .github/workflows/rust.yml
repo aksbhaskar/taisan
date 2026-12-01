@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
 
+# Superseded heads cancel the prior run — converge rounds otherwise
+# stack full workspace builds per PR (issue #554).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
