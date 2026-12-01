@@ -916,6 +916,204 @@ fn option_attached_values_are_deny_checked() {
 }
 
 #[test]
+fn attached_short_option_values_are_deny_checked() {
+    let root = Root::new("short-option-value");
+    let policy = guard_policy(root.path(), &["curl", "ssh", "git", "cat"], &["secret"]);
+    // A short option takes its operand glued on (`-opath`, `-Fpath`,
+    // `-Cpath`, `-ipath`) for every command, not only the wrapper
+    // inventory — the evaluator cannot tell a cluster (`-xvf`) from an
+    // option-with-value, so the tail past the first option letter is a
+    // deny candidate the same way `=` values are.
+    for command in [
+        "curl -osecret/log",
+        "ssh -Fsecret/config example",
+        "git -Csecret status",
+        "ssh -isecret/key example",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The option name is not always one char — `-MF`, `-include`,
+    // `-classpath` spellings glue their value past a multi-char name.
+    // The evaluator cannot know the name's length, so every suffix in
+    // the option-name region (before the first `/`) is a candidate.
+    let policy = guard_policy(root.path(), &["gcc", "java", "cat"], &["secret"]);
+    for command in [
+        "gcc -MFsecret/dep.d -c x.c",
+        "gcc -includesecret/h -c x.c",
+        "gcc -isystemsecret/inc -c x.c",
+        "java -classpathsecret/dir Main",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The exec vector takes the same path.
+    let refusal = evaluate_argv(
+        &["curl".to_string(), "-osecret/log".to_string()],
+        &guard_policy(root.path(), &["curl"], &["secret"]),
+    )
+    .expect_err("the argv form must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The inner segment of a wrapper or a `sh -c` string is the same
+    // check_paths path: the attached value cannot hide there either.
+    let policy = guard_policy(root.path(), &["sudo", "bash", "curl"], &["secret"]);
+    for command in ["sudo curl -osecret/log", "bash -c 'curl -osecret/log'"] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // A non-ASCII option letter cannot panic the suffix scan: `-ésecret`
+    // is option `é` plus value `secret`.
+    let refusal = evaluate_command(
+        "cat -ésecret",
+        &guard_policy(root.path(), &["cat"], &["secret"]),
+    )
+    .expect_err("a non-ASCII option letter still yields its tail");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // An attached value naming nothing forbidden stays allowed, and a
+    // tail that only shares a component prefix is not a match.
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    assert!(evaluate_command("cat -opublic/log", &policy).is_ok());
+    assert!(evaluate_command("cat -osecret2", &policy).is_ok());
+    // A suffix deeper than the first `/` is inside the path, not an
+    // option tail: `-Ia/secret` is `a/secret` (allowed under `secret`),
+    // and a rule is never consulted on `secret` alone here.
+    assert!(evaluate_command("cat -Ia/secret", &policy).is_ok());
+    // `-` alone and a bare option letter carry no tail.
+    assert!(evaluate_command("cat - -n public/file", &policy).is_ok());
+    // `=`-spellings and the wrapper inventory still take their own arms.
+    let refusal = evaluate_command("cat --file=secret/file", &policy)
+        .expect_err("the `=` arm still denies on the value");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A `--` long-option name is never a path candidate: `--secret` is
+    // an option spelling, not the file `secret`.
+    assert!(evaluate_command("cat --secret", &policy).is_ok());
+    // Post-`--`, `-`-spellings are literal operands checked whole —
+    // `-osecret` names `root/-osecret`, not `root/secret`.
+    assert!(evaluate_command("cat -- -osecret", &policy).is_ok());
+    // An attached value the matcher cannot evaluate fails closed.
+    let long = format!("-osecret/{}", "x".repeat(MAX_PATH_BYTES));
+    let refusal = evaluate_command(&format!("cat {long}"), &policy)
+        .expect_err("an over-bound attached value must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+    // The suffix scan is bounded at 32 candidates: a value glued past
+    // an option name of 32 chars still lands (its start is the last
+    // emitted suffix), while one past a 33-char name is beyond the
+    // bound — the bounded residual, and the bound must not deny it.
+    let at_bound = format!("cat -{}secret", "a".repeat(32));
+    let refusal = evaluate_command(&at_bound, &policy)
+        .expect_err("a value at the suffix bound must still deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    let past_bound = format!("cat -{}secret", "a".repeat(33));
+    assert!(evaluate_command(&past_bound, &policy).is_ok());
+    // Cluster tails that hit nothing forbidden stay allowed — the
+    // candidates are deny-only, so `-Wunused` does not trip a `secret`
+    // rule on its `sed`/`ed`/`d` tails.
+    assert!(
+        evaluate_command(
+            "gcc -Wunused -c x.c",
+            &guard_policy(root.path(), &["gcc"], &["secret"],)
+        )
+        .is_ok()
+    );
+    // The over-deny posture is intentional and pinned: a rule naming a
+    // cluster tail (`f` for `rm -rf`) denies the whole command, the
+    // same fail-closed trade the `=` arm makes on un-stripped
+    // remainders.
+    let refusal = evaluate_command("rm -rf public", &guard_policy(root.path(), &["rm"], &["f"]))
+        .expect_err("a cluster tail matching a rule must deny");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
+fn response_file_operands_are_deny_checked() {
+    let root = Root::new("response-file-operand");
+    // Many tools read a response file through a `@`-prefixed operand
+    // (`gcc @rsp`, `javac @args`, `curl -d @data`): the path the tool
+    // opens is the `@`-stripped name, which is a deny candidate the
+    // same way `=` operand values are — the whole spelling is checked
+    // too, so a `@`-literal filename keeps its existing verdict.
+    let policy = guard_policy(root.path(), &["gcc", "javac", "curl", "cat"], &["secret"]);
+    for command in [
+        "gcc @secret/rsp -c x.c",
+        "javac @secret/args",
+        "curl -d @secret/data host",
+        "cat @secret",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The argv form and the inner segment of a wrapper take the same
+    // check_paths path.
+    let refusal = evaluate_argv(
+        &["gcc".to_string(), "@secret/rsp".to_string()],
+        &guard_policy(root.path(), &["gcc"], &["secret"]),
+    )
+    .expect_err("the argv form must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    let refusal = evaluate_command(
+        "sudo gcc @secret/rsp",
+        &guard_policy(root.path(), &["sudo", "gcc"], &["secret"]),
+    )
+    .expect_err("a wrapper's inner segment must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A `@`-name naming nothing forbidden stays allowed; a bare `@`
+    // has no stripped name and keeps the whole-spelling check.
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    assert!(evaluate_command("cat @public/rsp", &policy).is_ok());
+    assert!(evaluate_command("cat @", &policy).is_ok());
+    // The `=` arm still wins for `@x=y` spellings; the file `x=y` is
+    // covered by the whole-spelling candidate.
+    assert!(evaluate_command("cat @x=y", &policy).is_ok());
+    // Post-`--`, a `@`-spelling is a literal operand checked whole:
+    // `@secret` names `root/@secret`, not `root/secret`.
+    assert!(evaluate_command("cat -- @secret", &policy).is_ok());
+}
+
+#[test]
 fn name_value_operands_are_checked_as_paths_and_values() {
     let root = Root::new("name-value-operand");
     // `NAME=value` is an env assignment only in command-word position;

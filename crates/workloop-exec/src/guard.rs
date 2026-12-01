@@ -42,6 +42,12 @@ pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 /// The maximum byte length of one token.
 pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
+/// The most attached-value suffixes one `-`-form option token yields as
+/// deny candidates. A plausible glued option name is short (getopt uses
+/// one char; `-MF`, `-include`, `-classpath` stay under ~16), so suffixes
+/// past this bound are option-noise rather than attainable spellings.
+const MAX_GLUED_OPTION_SUFFIXES: usize = 32;
+
 /// The closed set of wrappers whose options and env assignments are
 /// stripped before the inner argv is evaluated under the same rules.
 pub const UNWRAPPABLE_WRAPPERS: &[&str] = &[
@@ -1042,6 +1048,46 @@ fn check_paths(
         // `=`-spellings are already handled above.
         if let Some(value) = attached_path_operand(&name, token) {
             deny(value)?;
+            continue;
+        }
+        // A single-dash token may carry an attached option value
+        // (`-opath`, `-Ipath`, `-Cpath`), and the option name is not
+        // always one char (`-MFdep`, `-include`, `-classpath`). The
+        // evaluator cannot distinguish a cluster (`-xvf`) from an
+        // option-with-value, so every suffix beginning inside the
+        // option-name region — the run between `-` and the first `/`,
+        // since option names carry no separator — is a deny candidate,
+        // the same aggressive posture as `=` values: a suffix denies
+        // only when it lands on a forbidden rule. `-` and a bare `-x`
+        // carry no tail; `--`-spellings take their value by `=`
+        // (handled above) or as the next operand. Suffixes past the
+        // first `/` sit inside the path itself and would over-deny
+        // (`-Ia/secret` is `a/secret`, not `secret`), so the scan ends
+        // at the first `/`-starting suffix.
+        if token.starts_with('-') && !token.starts_with("--") {
+            let mut emitted = false;
+            for (index, _) in token.char_indices().skip(2).take(MAX_GLUED_OPTION_SUFFIXES) {
+                deny(&token[index..])?;
+                emitted = true;
+                if token.as_bytes()[index] == b'/' {
+                    break;
+                }
+            }
+            if emitted {
+                continue;
+            }
+        }
+        // A `@`-prefixed operand names a response file in tool grammars
+        // that support it (`gcc @rsp`, `javac @args`, `curl -d @data`):
+        // the tool opens the path after the `@`, which stays a literal
+        // component of the spelling (`@secret` never matches a `secret`
+        // rule). Both the whole spelling and the `@`-stripped name are
+        // candidates — the same posture as `=` operands above.
+        if let Some(file) = token.strip_prefix('@')
+            && !file.is_empty()
+        {
+            deny(token)?;
+            deny(file)?;
             continue;
         }
         if !path_candidate(token) {
