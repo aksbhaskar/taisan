@@ -218,9 +218,15 @@ object closure: the bundle verifies, the exact produced commit the task
 pins checks out detached, and a bundle that cannot prove the pin is
 refused before spawn. Declared egress hosts travel through a CONNECT
 proxy alive exactly for the verifier's runtime; a hygiene-only
-(uncontained) launch cannot grant egress and refuses honestly.
-`collect` requires `verification.json`, parses it under its own
-digests, and re-binds it to the sealed task — identity, artifact,
+(uncontained) launch cannot grant egress and refuses honestly. The
+submission's command argv is never a mount declaration: an
+absolute-path element that exists on the host refuses a contained
+launch `input_invalid` — a submitted spelling cannot name a host file
+into the command sandbox — and the plan's extra binds stay
+coordinator-derived (the egress relay executable) only. `collect`
+requires `verification.json`, parses it under its own digests and the
+`MAX_VERIFY_RESULT_BYTES` bound the verifier itself produces to, and
+re-binds it to the sealed task — identity, artifact,
 produced commit, command-set digest, and declared environment — before
 the collection seals. The `artifact_verification` capability is
 declared only when `[verification]` is configured.
