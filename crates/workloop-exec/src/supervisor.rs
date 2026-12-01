@@ -3065,7 +3065,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
             profile_id: self.isolation_profile.id,
             deadline_unix_ms,
             limits: &self.remote_limits,
-            worker_egress: self.runtime_boundary.as_ref().map(|b| b.config()),
+            // The boundary is installed unconditionally (its gate
+            // identity feeds the local containment path), but a
+            // declaration carrying no §7 member is no boundary at
+            // all — `None` keeps the remote launch identity at the
+            // pre-#562 shape so an upgrade resumes an in-flight
+            // binding under the recorded launch_config digest.
+            worker_egress: self
+                .runtime_boundary
+                .as_ref()
+                .map(|b| b.config())
+                .filter(|config| config.declares_boundary()),
             now_unix_seconds,
         };
         match port.dispatch(store, request, &invocation_id, &body, &launch) {

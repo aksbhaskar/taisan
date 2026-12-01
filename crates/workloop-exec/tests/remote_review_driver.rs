@@ -3595,6 +3595,70 @@ fn a_dispatch_without_boundary_sends_no_credential() {
     );
 }
 
+/// The production shape of "no boundary": the composition root
+/// installs a `RuntimeBoundary` on every supervisor (its gate
+/// identity feeds the local containment path), so an installation
+/// that declares no §7 member arrives here as an installed but
+/// all-empty `BoundaryConfig`. That must produce the same wire
+/// surface as `None` — the canonical launch_config bytes stay
+/// byte-identical to the pre-#562 shape an in-flight binding was
+/// recorded under.
+#[test]
+fn an_installed_empty_boundary_declares_no_egress() {
+    let rig = rig("empty-boundary");
+    let _seeded = seed_remote_review(&rig, "remote-review-empty-boundary");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone()).with_runtime_boundary(RuntimeBoundary::new(
+        BoundaryConfig {
+            credential_ref: None,
+            provider_config: None,
+            model_api_hosts: vec![],
+            runtime_dir: rig.root.join("runtime"),
+            egress_dir: rig.root.join("egress"),
+            relay_exe: PathBuf::from("/bin/sh"),
+        },
+    ));
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    let sent = factory.sent();
+    let config = &sent[0].payload["launch_config"];
+    assert_eq!(config["runtime_auth_mount"], json!(false));
+    // The member set is exactly the pre-#562 shape — canonical bytes
+    // under an undeclared boundary are byte-identical to what a
+    // boundary-less dispatch emits, so an upgrade can resume an
+    // in-flight binding under the recorded launch_config digest.
+    let mut members: Vec<String> = config.as_object().unwrap().keys().cloned().collect();
+    members.sort();
+    assert_eq!(
+        members,
+        [
+            "deadline_unix_seconds",
+            "limits",
+            "profile_id",
+            "required_capabilities",
+            "runtime_auth_mount",
+            "stop_grace_ms",
+            "work_id",
+            "worker_binding",
+            "workspace_git",
+            "workspace_grant",
+        ],
+        "the launch_config member set is exactly the pre-#562 shape"
+    );
+    assert!(
+        sent[0].payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["dest"] != "provider"),
+        "no provider item crosses under an undeclared boundary"
+    );
+    assert!(
+        factory.credentials().is_empty(),
+        "no credential delivery under an undeclared boundary"
+    );
+}
+
 /// A recorded `start` replays from durable state alone: the resume
 /// pass never re-reads the credential provider or the provider
 /// document — the recorded binding already seals the launch identity —

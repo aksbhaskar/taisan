@@ -1573,6 +1573,81 @@ fn staged_credentials_are_removed_after_start_refusal_or_prepare_expiry() {
     );
 }
 
+/// A `prepared` record bound to a dead incarnation reaches the same
+/// removal point as a live-bound one: the incarnation filter must not
+/// strand its staged credential — a new incarnation cannot adopt a
+/// bound request, so after a restart the deadline sweep is the only
+/// removal path the file has.
+#[test]
+fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential() {
+    let dir = test_dir("cred-dead-incarnation");
+    write_credentials(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service boots");
+    let incarnation_a = service_a.incarnation().to_string();
+
+    let deadline = now_seconds() + 3;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &service_a,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = service_fixture_state(&dir)
+        .request_path(REQUEST_ID)
+        .join("runtime-auth");
+    let ack = service_a.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    assert!(staged.is_file(), "the credential is staged");
+    drop(service_a);
+
+    // The reboot mints a fresh incarnation; the record stays bound to
+    // the dead one. Before the bound deadline the file keeps the same
+    // retention a live-bound record has.
+    let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port))
+        .expect("service reboots");
+    assert_ne!(service_b.incarnation(), incarnation_a);
+    let _ = issue(
+        &service_b,
+        "op-observe-1",
+        OperationKind::Observe,
+        json!({}),
+    );
+    assert!(
+        staged.is_file(),
+        "a dead-incarnation prepared record keeps the same retention as a live-bound one until expiry"
+    );
+
+    // Past the bound deadline the record can never launch under any
+    // incarnation — the next sweep releases the staged credential.
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = issue(
+        &service_b,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    );
+    assert!(
+        !staged.exists(),
+        "a prepared record bound to a dead incarnation releases its staged credential at expiry"
+    );
+}
+
 fn service_fixture_state(dir: &Path) -> EndpointState {
     EndpointState::open(dir.join("state")).expect("state")
 }

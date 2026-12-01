@@ -1985,16 +1985,20 @@ impl Runner {
             return;
         };
         for record in requests {
-            if record.bound_incarnation_id != current_incarnation {
-                continue;
-            }
             // A `prepared` request whose bound deadline already passed
             // can never launch — `launch` refuses it the same
             // `limit_exceeded` — so its staged credential's retention
             // ends here instead of lingering for an acknowledgement
-            // that may never arrive.
+            // that may never arrive. This holds whatever incarnation
+            // bound the record: a new incarnation cannot adopt a bound
+            // request, and at expiry no incarnation can launch it, so
+            // a record orphaned by a restart reaches the same removal
+            // point instead of keeping the file forever.
             if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
                 self.release_credential(&record);
+                continue;
+            }
+            if record.bound_incarnation_id != current_incarnation {
                 continue;
             }
             if !record.is_live() {
