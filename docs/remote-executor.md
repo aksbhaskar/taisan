@@ -165,7 +165,7 @@ when the stage finishes.
 | Role / stage effect | Placement | Custody needed |
 | --- | --- | --- |
 | Coding, Fix | local | existing local handoff |
-| InvariantCheck | local initially; remotely placeable under Mode B's contract once #381 lands | — |
+| InvariantCheck | local under Mode A; remotely placeable under Mode B's contract (#381) | — |
 | Review | remote | target object closure + materialized `review_source` out; bounded report back — no produced objects |
 | Verification | local | unchanged |
 | Repository-host effects | coordinator | unchanged |
