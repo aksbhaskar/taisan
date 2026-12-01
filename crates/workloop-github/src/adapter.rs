@@ -55,6 +55,7 @@ use workloop_core::observation::{
     DeliveryScope, HostActionStatus, IssueState, NormalizedEffectFact, Observation,
     ObservationFact, OccurrenceInput, ReadSubject, RefRelation,
 };
+use workloop_core::review_arm::{CoverageReport, ScanBounds};
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
@@ -1491,6 +1492,54 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             now_unix_seconds,
         )?;
         Ok(())
+    }
+
+    /// The §6 coverage pass (`docs/review-arming.md`): enumerate the
+    /// open pull requests of each configured repository and let Core
+    /// classify each `(change, head)`, emit bounded arm requests, and
+    /// record the per-head coverage row. Read-only toward the host —
+    /// the enumeration is the only remote read and nothing writes to
+    /// a pull. A repository the transport cannot enumerate is held
+    /// for a later pass with the recorded reason.
+    pub fn reconcile_review_coverage(
+        &mut self,
+        store: &impl Store,
+        _config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        repositories: &[RepositoryRef],
+        bounds: &ScanBounds,
+    ) -> Result<CoverageReport, StoreError> {
+        // Host-level reads are ambient work — the same rule
+        // `refresh_sources` applies: no intent's bound credential
+        // leaks into the enumeration, and the pass's tick deadline
+        // bounds the one remote call the scan makes.
+        self.client.set_credential(None);
+        if let Some(d) = deadline {
+            let now = clock();
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            self.client
+                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
+        }
+        crate::coverage::reconcile_review_coverage(
+            store,
+            repositories,
+            bounds,
+            clock,
+            deadline,
+            &mut |repository| {
+                let pulls = self
+                    .client
+                    .list_open_pull_requests(repository)
+                    .map_err(|error| StoreError::Internal {
+                        detail: format!("open-pull enumeration: {}", api_reason(&error)),
+                    })?;
+                Ok(pulls
+                    .iter()
+                    .filter_map(|pull| crate::coverage::observed_pull(repository, pull))
+                    .collect())
+            },
+        )
     }
 
     pub fn refresh_sources(

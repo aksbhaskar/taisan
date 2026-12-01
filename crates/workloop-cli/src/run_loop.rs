@@ -1,4 +1,4 @@
-//! The single-flight eight-phase tick driver (`taisan run`).
+//! The single-flight nine-phase tick driver (`taisan run`).
 //!
 //! The loop owns timing, I/O and ordering only: it supplies the clock,
 //! the tick deadline and observed facts, and every durable transition
@@ -24,11 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
-use workloop_config::{Installation, LoopConfig, RetentionConfig};
+use workloop_config::{Installation, LoopConfig, ReconcileSettings, RetentionConfig};
 use workloop_core::domain::{ExecutionId, ExecutionState, WorkId};
 use workloop_core::observation::HostActionStatus;
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::projection::{self, QueryResult};
+use workloop_core::review_arm::{CoverageReport, ScanBounds};
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::work::{
     WorkloopConfig, consume_due_recovery_intents, dispatch_scan, sweep_scoped,
@@ -45,9 +46,10 @@ use workloop_github::gh_cli::GhCliApi;
 use workloop_store::retention::{CategoryLimits, SweepParams, SweepReport};
 use workloop_store::sqlite::SqliteStore;
 
-/// The approved phase order; a pass always reports all eight entries.
-pub const PHASES: [&str; 8] = [
+/// The approved phase order; a pass always reports all nine entries.
+pub const PHASES: [&str; 9] = [
     "source_refresh",
+    "review_coverage",
     "dispatch_admission",
     "in_flight_supervision",
     "host_outbox",
@@ -176,6 +178,19 @@ impl TickReport {
 pub struct PassSettings {
     pub loop_config: LoopConfig,
     pub retention: RetentionConfig,
+    /// The coverage-reconciler surface (`docs/review-arming.md` §6):
+    /// repository scope plus the per-pass and per-change bounds,
+    /// resolved once when `PassSettings` is built at `run` setup and
+    /// held as a `Result`. An invalid
+    /// `[reconcile]` — or the malformed `[selector]` an absent
+    /// `reconcile.repositories` resolves through — is a bounded
+    /// `config_error` skip the `review_coverage` phase reports every
+    /// pass, never a per-tick pass abort: the same isolation the
+    /// `propose` boundary applies to a bad selector section, and a
+    /// scoped `--work` pass never consults the value at all. An
+    /// unknown key is the deliberate exception — it refuses the whole
+    /// config load, so a misspelled bound can never silently default.
+    pub reconcile: Result<ReconcileSettings, String>,
     /// The installation's own files — the live store, its SQLite
     /// sidecars and the config — that the retention sweep must never
     /// reclaim even though they live under the state root. Supplied by
@@ -211,9 +226,11 @@ impl PassSettings {
                     .into(),
             );
         }
+        let reconcile = installation.reconcile_settings();
         Ok(Self {
             loop_config,
             retention,
+            reconcile,
             protected_paths,
         })
     }
@@ -248,6 +265,18 @@ pub trait HostDriver {
         scope: Option<&WorkId>,
         max_items: usize,
     ) -> Result<OutboxReport, StoreError>;
+
+    /// The §6 coverage pass (`docs/review-arming.md`): enumerate open
+    /// change requests in each configured repository and let Core
+    /// classify/arm/record coverage — read-only toward the host.
+    fn reconcile_review_coverage_bounded(
+        &mut self,
+        store: &SqliteStore,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        reconcile: &ReconcileSettings,
+    ) -> Result<CoverageReport, StoreError>;
 }
 
 impl HostDriver for FixtureGithub {
@@ -287,6 +316,25 @@ impl HostDriver for FixtureGithub {
     ) -> Result<OutboxReport, StoreError> {
         FixtureGithub::apply_outbox_bounded(self, store, config, clock, deadline, scope, max_items)
     }
+
+    fn reconcile_review_coverage_bounded(
+        &mut self,
+        store: &SqliteStore,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        reconcile: &ReconcileSettings,
+    ) -> Result<CoverageReport, StoreError> {
+        FixtureGithub::reconcile_review_coverage(
+            self,
+            store,
+            config,
+            clock,
+            deadline,
+            &reconcile.repositories,
+            &scan_bounds(reconcile, config),
+        )
+    }
 }
 
 impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
@@ -325,6 +373,38 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
         max_items: usize,
     ) -> Result<OutboxReport, StoreError> {
         GitHubAdapter::apply_outbox_bounded(self, store, config, clock, deadline, scope, max_items)
+    }
+
+    fn reconcile_review_coverage_bounded(
+        &mut self,
+        store: &SqliteStore,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        reconcile: &ReconcileSettings,
+    ) -> Result<CoverageReport, StoreError> {
+        GitHubAdapter::reconcile_review_coverage(
+            self,
+            store,
+            config,
+            clock,
+            deadline,
+            &reconcile.repositories,
+            &scan_bounds(reconcile, config),
+        )
+    }
+}
+
+/// The reconciler's §6 bounds, projected from the validated
+/// installation settings. The per-change arm bound is the single D7
+/// `review_arm.max_arms_per_change` — the Work-wide ledger's own
+/// configured bound, so the scan's re-arms charge exactly what
+/// webhook and lane producers are charged.
+fn scan_bounds(reconcile: &ReconcileSettings, config: &WorkloopConfig) -> ScanBounds {
+    ScanBounds {
+        max_repositories_per_tick: reconcile.max_repositories_per_tick,
+        max_pulls_per_repository: reconcile.max_pulls_per_repository,
+        max_arms_per_change: config.review_arm.max_arms_per_change,
     }
 }
 
@@ -423,6 +503,24 @@ impl HostDriver for RunHost {
             }
         }
     }
+
+    fn reconcile_review_coverage_bounded(
+        &mut self,
+        store: &SqliteStore,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        reconcile: &ReconcileSettings,
+    ) -> Result<CoverageReport, StoreError> {
+        match self {
+            Self::Fixture(host) => {
+                host.reconcile_review_coverage_bounded(store, config, clock, deadline, reconcile)
+            }
+            Self::Github(host) => {
+                host.reconcile_review_coverage_bounded(store, config, clock, deadline, reconcile)
+            }
+        }
+    }
 }
 
 /// Everything one pass drives. The supervisor and host adapter are
@@ -491,7 +589,7 @@ fn retain_issue_snapshots(
     Ok(())
 }
 
-/// Run exactly one bounded pass over the eight ordered phases.
+/// Run exactly one bounded pass over the nine ordered phases.
 /// `clock` is supplied by the caller so tests can script deadlines; in
 /// production it reads the wall clock. `shutdown` is checked at every
 /// phase boundary: when it reports true the current phase finishes and
@@ -581,7 +679,67 @@ pub fn run_pass<H: HostDriver>(
         });
     }
 
-    // Phase 2 — dispatch admission (Core judges; the whole scan shares
+    // Phase 2 — review coverage reconciler (`docs/review-arming.md`
+    // §6): the configured host enumerates open change requests in each
+    // managed repository; Core classifies each `(change, head)` —
+    // `covered`/`never_run`/`in_flight`/`failed`/`incomplete` — emits
+    // at most one arm per uncovered head through `arm_review`, and
+    // overwrites the per-head coverage row. Bounded by the configured
+    // repo/PR limits and the tick deadline; a least-recently-serviced
+    // cursor (the merge-check service pattern) rotates the deferred
+    // tail. Read-only toward the host — it observes and emits arm
+    // requests only, never writes to a pull. The scan is install-wide
+    // maintenance: a diagnostic --work pass never runs it, the same
+    // rule the retention sweep follows.
+    {
+        let name = PHASES[1];
+        if aborted {
+            phases.push(PhaseReport::skipped(name, "pass_aborted"));
+        } else if shutdown() {
+            phases.push(PhaseReport::skipped(name, "shutdown"));
+        } else if scope.is_some() {
+            phases.push(PhaseReport::skipped(name, "work_scope"));
+        } else {
+            let now = clock();
+            if now >= deadline {
+                phases.push(PhaseReport::deferred_phase(name));
+            } else {
+                push!(match &pass.settings.reconcile {
+                    // A section that failed boundary validation is a
+                    // bounded skip, not a `failed` phase — `failed`
+                    // aborts the whole pass, and a reconcile/selector
+                    // misconfiguration must not stop the lane's other
+                    // phases every tick.
+                    Err(e) => {
+                        let mut p = PhaseReport::skipped(name, "config_error");
+                        p.held.push(format!("reconcile_settings: {e}"));
+                        p
+                    }
+                    Ok(reconcile) => {
+                        let result = pass.host.reconcile_review_coverage_bounded(
+                            pass.store,
+                            pass.config,
+                            clock,
+                            Some(deadline),
+                            reconcile,
+                        );
+                        match result {
+                            Ok(r) => {
+                                let mut p = PhaseReport::completed(name);
+                                p.processed = r.scanned;
+                                p.deferred = r.deferred;
+                                p.held = r.held;
+                                p
+                            }
+                            Err(e) => PhaseReport::failed(name, e),
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    // Phase 3 — dispatch admission (Core judges; the whole scan shares
     // one store transaction and isolates each admission in its own
     // attempt savepoint, with deadline and scope supplied as facts).
     // When the scan leaves unbound pending requests, the worker
@@ -594,7 +752,7 @@ pub fn run_pass<H: HostDriver>(
     // nothing: no unbound request means no spawned worker. A probe that
     // does not answer leaves the requests unbound; the supervisor's
     // fail-closed selection handles them at consume.
-    if gated!(1) {
+    if gated!(2) {
         let store = pass.store;
         let config = pass.config;
         let result = store.transact(|tx| {
@@ -744,7 +902,7 @@ pub fn run_pass<H: HostDriver>(
         });
         push!(match result {
             Ok((scan, binding_cut)) => {
-                let mut p = PhaseReport::completed(PHASES[1]);
+                let mut p = PhaseReport::completed(PHASES[2]);
                 p.processed = scan.admitted.len();
                 p.deferred = scan
                     .deferred_deadline
@@ -756,16 +914,16 @@ pub fn run_pass<H: HostDriver>(
                 }
                 p
             }
-            Err(e) => PhaseReport::failed(PHASES[1], e),
+            Err(e) => PhaseReport::failed(PHASES[2], e),
         });
     }
 
-    // Phase 3 — in-flight supervision (supervisor launches, polls and
+    // Phase 4 — in-flight supervision (supervisor launches, polls and
     // drives stops; scoped passes never touch another Work's writers).
     // Every supervision item loop checks the tick deadline before it
     // starts new work; a pass cut short reports `tick.deadline` and the
     // untouched items wait, durable, for the next pass.
-    if gated!(2) {
+    if gated!(3) {
         let result = (|| -> Result<(usize, bool), String> {
             let before = pass
                 .store
@@ -788,24 +946,24 @@ pub fn run_pass<H: HostDriver>(
         })();
         push!(match result {
             Ok((consumed, cut)) => {
-                let mut p = PhaseReport::completed(PHASES[2]);
+                let mut p = PhaseReport::completed(PHASES[3]);
                 p.processed = consumed;
                 if cut {
                     p.reason = Some("tick.deadline".into());
                 }
                 p
             }
-            Err(e) => PhaseReport::failed(PHASES[2], e),
+            Err(e) => PhaseReport::failed(PHASES[3], e),
         });
     }
 
-    // Phase 4 — host outbox (≤ 8 attempts per tick, then report the
+    // Phase 5 — host outbox (≤ 8 attempts per tick, then report the
     // untouched remainder; the tick deadline is checked before every
     // new item, so a late pass defers the drain instead of writing
     // past the deadline). A read-only reconcile pass runs first so a
     // receipt lost mid-flight settles from the remote's observed
     // state before any new attempt — never by replaying the write.
-    if gated!(3) {
+    if gated!(4) {
         {
             let result = pass
                 .host
@@ -866,7 +1024,7 @@ pub fn run_pass<H: HostDriver>(
                 });
             push!(match result {
                 Ok((reconciled, r, deferred)) => {
-                    let mut p = PhaseReport::completed(PHASES[3]);
+                    let mut p = PhaseReport::completed(PHASES[4]);
                     p.processed = reconciled.examined + r.attempted;
                     p.deferred = deferred;
                     // Intents the pass examined but cannot settle —
@@ -890,16 +1048,16 @@ pub fn run_pass<H: HostDriver>(
                     ));
                     p
                 }
-                Err(e) => PhaseReport::failed(PHASES[3], e),
+                Err(e) => PhaseReport::failed(PHASES[4], e),
             });
         }
     }
 
-    // Phase 5 — timed sweep (clock-derived Core decisions; always runs —
+    // Phase 6 — timed sweep (clock-derived Core decisions; always runs —
     // it stops work rather than starting it — unless the pass is
     // aborted or the driver is shutting down at this boundary).
     {
-        let name = PHASES[4];
+        let name = PHASES[5];
         if aborted {
             phases.push(PhaseReport::skipped(name, "pass_aborted"));
         } else if shutdown() {
@@ -927,10 +1085,10 @@ pub fn run_pass<H: HostDriver>(
         }
     }
 
-    // Phase 6 — recovery scheduling (due intents, revalidated, bounded;
+    // Phase 7 — recovery scheduling (due intents, revalidated, bounded;
     // every intent fires under its own transaction — a per-Work
     // conflict is recorded against that Work, never pass-fatal).
-    if gated!(5) {
+    if gated!(6) {
         let store = pass.store;
         let result = consume_due_recovery_intents(
             store,
@@ -942,7 +1100,7 @@ pub fn run_pass<H: HostDriver>(
         );
         push!(match result {
             Ok(scan) => {
-                let mut p = PhaseReport::completed(PHASES[5]);
+                let mut p = PhaseReport::completed(PHASES[6]);
                 p.processed = scan.consumed + scan.retired;
                 p.deferred = scan.deferred;
                 p.held = scan
@@ -956,14 +1114,14 @@ pub fn run_pass<H: HostDriver>(
                 ));
                 p
             }
-            Err(e) => PhaseReport::failed(PHASES[5], e),
+            Err(e) => PhaseReport::failed(PHASES[6], e),
         });
     }
 
-    // Phase 7 — retention sweep (U2 tooling: bounded, cadence-gated,
+    // Phase 8 — retention sweep (U2 tooling: bounded, cadence-gated,
     // protective pins honoured; a diagnostic --work pass never runs it).
     {
-        let name = PHASES[6];
+        let name = PHASES[7];
         if aborted {
             phases.push(PhaseReport::skipped(name, "pass_aborted"));
         } else if shutdown() {
@@ -1016,11 +1174,11 @@ pub fn run_pass<H: HostDriver>(
         }
     }
 
-    // Phase 8 — Attention derivation (recomputed read-only; always runs —
+    // Phase 9 — Attention derivation (recomputed read-only; always runs —
     // it starts no work and must reflect this pass's durable state —
     // unless the pass is aborted or the driver is shutting down).
     {
-        let name = PHASES[7];
+        let name = PHASES[8];
         if aborted {
             phases.push(PhaseReport::skipped(name, "pass_aborted"));
         } else if shutdown() {
@@ -1053,7 +1211,7 @@ pub fn run_pass<H: HostDriver>(
     // retention sweep and Attention derivation always run and have no
     // per-item deadline gate. The deferred-phase markers cover the
     // earlier gated phases; the closing clock read makes an overrun
-    // inside phases 7-8 visible instead of reporting a deadline that
+    // inside phases 8-9 visible instead of reporting a deadline that
     // the pass actually passed as unmet.
     let deadline_exceeded = phases
         .iter()
@@ -1072,10 +1230,10 @@ pub fn run_pass<H: HostDriver>(
 }
 
 fn retention_phase(report: SweepReport) -> PhaseReport {
-    let mut p = PhaseReport::completed(PHASES[6]);
+    let mut p = PhaseReport::completed(PHASES[7]);
     if !report.ran {
         let reason = report.defer_reason.as_deref().unwrap_or("cadence");
-        return PhaseReport::skipped(PHASES[6], reason);
+        return PhaseReport::skipped(PHASES[7], reason);
     }
     p.processed = report.reclaimed.len();
     p.held = report
@@ -1243,6 +1401,7 @@ mod tests {
         ArtifactFact, BranchState, CheckConclusion, Completeness, HostActionStatus, IssueState,
         NormalizedEffectFact, Observation, ObservationFact, ProcessStateFact,
     };
+    use workloop_core::review_arm::{ArmSource, CoverageClass, ReviewArmState};
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
     use workloop_github::api::{
@@ -1301,6 +1460,11 @@ mod tests {
                 source_refresh_timeout_seconds: 30,
             },
             retention: RetentionConfig::default(),
+            reconcile: Ok(ReconcileSettings {
+                repositories: vec![config().host.repository.clone()],
+                max_repositories_per_tick: 4,
+                max_pulls_per_repository: 16,
+            }),
             protected_paths: Vec::new(),
         }
     }
@@ -1502,12 +1666,12 @@ mod tests {
     }
 
     #[test]
-    fn eight_phases_run_in_the_approved_order() {
+    fn nine_phases_run_in_the_approved_order() {
         let store = SqliteStore::in_memory(2).unwrap();
         let settings = settings();
         let report = run(&store, &settings, None, &mut || NOW);
         let names: Vec<&str> = report.phases.iter().map(|p| p.phase.as_str()).collect();
-        assert_eq!(names, PHASES.to_vec(), "all eight phases in order");
+        assert_eq!(names, PHASES.to_vec(), "all nine phases in order");
         assert!(
             report.phases.iter().all(|p| p.status == "completed"),
             "an empty installation completes every phase: {:?}",
@@ -1535,6 +1699,7 @@ mod tests {
         assert_eq!(
             statuses(&report),
             vec![
+                "deferred",
                 "deferred",
                 "deferred",
                 "deferred",
@@ -1568,16 +1733,17 @@ mod tests {
         let (_w1, e1) = submit(&store, "k-1");
         let (_w2, e2) = submit(&store, "k-2");
         let settings = settings();
-        // Calls 1-5 (pass start, phase-1 gate, refresh clock, phase-2
-        // gate, first dispatch item) are inside the budget; the clock
-        // jumps to the deadline before the second dispatch item.
+        // Calls 1-8 (pass start, phase-1 gate, refresh clock, phase-2
+        // gate, the coverage pass's two clock reads, phase-3 gate,
+        // first dispatch item) are inside the budget; the clock jumps
+        // to the deadline before the second dispatch item.
         let mut calls = 0u32;
         let report = run(&store, &settings, None, &mut || {
             calls += 1;
-            if calls <= 5 { NOW } else { NOW + TICK as i64 }
+            if calls <= 8 { NOW } else { NOW + TICK as i64 }
         });
         assert!(!report.aborted);
-        let dispatch = &report.phases[1];
+        let dispatch = &report.phases[2];
         assert_eq!(dispatch.phase, "dispatch_admission");
         assert_eq!(dispatch.status, "completed");
         assert_eq!(
@@ -1597,7 +1763,7 @@ mod tests {
         );
         assert!(report.deadline_exceeded);
         assert_eq!(
-            statuses(&report)[2..],
+            statuses(&report)[3..],
             vec![
                 "deferred",
                 "deferred",
@@ -1634,7 +1800,7 @@ mod tests {
         let settings = settings();
         let report = run(&store, &settings, None, &mut || NOW);
         assert!(!report.aborted);
-        let dispatch = &report.phases[1];
+        let dispatch = &report.phases[2];
         assert_eq!(dispatch.phase, "dispatch_admission");
         assert_eq!(dispatch.status, "completed");
         assert_eq!(
@@ -1704,17 +1870,18 @@ mod tests {
             })
             .unwrap();
         let settings = settings();
-        // Calls 1-7 (pass start, the phase gates, refresh, dispatch)
-        // stay inside the budget; the clock reaches the tick deadline
-        // exactly where the outbox item loop starts consulting it, so
-        // the drain must stop before its first write instead of
-        // running all 8 attempts past the deadline.
+        // Calls 1-10 (pass start, the phase gates, refresh, the
+        // coverage pass's two clock reads, dispatch) stay inside the
+        // budget; the clock reaches the tick deadline exactly where
+        // the outbox item loop starts consulting it, so the drain must
+        // stop before its first write instead of running all 8
+        // attempts past the deadline.
         let mut calls = 0u32;
         let report = run(&store, &settings, None, &mut || {
             calls += 1;
-            if calls <= 7 { NOW } else { NOW + TICK as i64 }
+            if calls <= 10 { NOW } else { NOW + TICK as i64 }
         });
-        let outbox = &report.phases[3];
+        let outbox = &report.phases[4];
         assert_eq!(outbox.phase, "host_outbox");
         assert_eq!(outbox.status, "completed");
         assert_eq!(outbox.processed, 0, "no write starts after the deadline");
@@ -1734,6 +1901,7 @@ mod tests {
         assert_eq!(
             statuses(&report),
             vec![
+                "completed",
                 "completed",
                 "completed",
                 "completed",
@@ -1803,16 +1971,17 @@ mod tests {
             }
         });
         let settings = settings();
-        // Same budget as the write-drain deadline test: calls 1-7
-        // (pass start, the phase gates, refresh, dispatch) stay inside
-        // the budget, so the deadline trips where the reconcile item
-        // loop first consults it — before any intent is examined.
+        // Same budget as the write-drain deadline test: calls 1-10
+        // (pass start, the phase gates, refresh, the coverage pass's
+        // two clock reads, dispatch) stay inside the budget, so the
+        // deadline trips where the reconcile item loop first consults
+        // it — before any intent is examined.
         let mut calls = 0u32;
         let report = run(&store, &settings, None, &mut || {
             calls += 1;
-            if calls <= 7 { NOW } else { NOW + TICK as i64 }
+            if calls <= 10 { NOW } else { NOW + TICK as i64 }
         });
-        let outbox = &report.phases[3];
+        let outbox = &report.phases[4];
         assert_eq!(outbox.phase, "host_outbox");
         assert_eq!(outbox.status, "completed");
         assert_eq!(
@@ -1842,20 +2011,20 @@ mod tests {
     fn a_deadline_crossed_during_the_retention_sweep_is_reported() {
         let store = SqliteStore::in_memory(2).unwrap();
         let settings = settings();
-        // Calls 1-14 (through the retention gate) are inside the
+        // Calls 1-17 (through the retention gate) are inside the
         // budget; the clock reaches the deadline before Attention
         // derivation, so the sweep itself overran the tick.
         let mut calls = 0u32;
         let report = run(&store, &settings, None, &mut || {
             calls += 1;
-            if calls <= 14 { NOW } else { NOW + TICK as i64 }
+            if calls <= 17 { NOW } else { NOW + TICK as i64 }
         });
         assert!(
             report.phases.iter().all(|p| p.status != "deferred"),
             "no gated phase deferred: {:?}",
             report.phases
         );
-        assert_eq!(report.phases[6].status, "completed");
+        assert_eq!(report.phases[7].status, "completed");
         assert!(
             report.deadline_exceeded,
             "the retention sweep crossed the deadline: {:?}",
@@ -1905,7 +2074,7 @@ mod tests {
             &|| false,
         );
 
-        let retention = &report.phases[6];
+        let retention = &report.phases[7];
         assert_eq!(retention.phase, "retention_sweep");
         assert_eq!(retention.status, "completed");
         assert!(!file.exists(), "the sweep deletes the body file: {file:?}");
@@ -1922,19 +2091,19 @@ mod tests {
     fn a_deadline_crossed_during_attention_derivation_is_reported() {
         let store = SqliteStore::in_memory(2).unwrap();
         let settings = settings();
-        // Calls 1-15 (through the Attention gate) are inside the
+        // Calls 1-18 (through the Attention gate) are inside the
         // budget; the deadline is first observed after derivation.
         let mut calls = 0u32;
         let report = run(&store, &settings, None, &mut || {
             calls += 1;
-            if calls <= 15 { NOW } else { NOW + TICK as i64 }
+            if calls <= 18 { NOW } else { NOW + TICK as i64 }
         });
         assert!(
             report.phases.iter().all(|p| p.status != "deferred"),
             "no gated phase deferred: {:?}",
             report.phases
         );
-        assert_eq!(report.phases[7].status, "completed");
+        assert_eq!(report.phases[8].status, "completed");
         assert!(
             report.deadline_exceeded,
             "Attention derivation crossed the deadline: {:?}",
@@ -1964,7 +2133,7 @@ mod tests {
         }
         let settings = settings();
         let report = run(&store, &settings, None, &mut || NOW);
-        let outbox = &report.phases[3];
+        let outbox = &report.phases[4];
         assert_eq!(outbox.phase, "host_outbox");
         assert_eq!(outbox.status, "completed");
         assert_eq!(
@@ -2028,7 +2197,7 @@ mod tests {
         }
         let settings = settings();
         let report = run(&store, &settings, None, &mut || NOW);
-        let outbox = &report.phases[3];
+        let outbox = &report.phases[4];
         assert_eq!(outbox.status, "completed");
         assert_eq!(
             outbox.processed,
@@ -2072,11 +2241,121 @@ mod tests {
             ExecutionState::Queued,
             "the other Work is untouched by the scoped pass"
         );
-        let retention = &report.phases[6];
+        let coverage = &report.phases[1];
+        assert_eq!(coverage.phase, "review_coverage");
+        assert_eq!(coverage.status, "skipped");
+        assert_eq!(
+            coverage.reason.as_deref(),
+            Some("work_scope"),
+            "the install-wide scan never runs inside a --work pass"
+        );
+        let retention = &report.phases[7];
         assert_eq!(retention.phase, "retention_sweep");
         assert_eq!(retention.status, "skipped");
         assert_eq!(retention.reason.as_deref(), Some("work_scope"));
         assert!(!report.aborted);
+    }
+
+    /// The coverage phase enumerates the fixture remote's open
+    /// changes, classifies a never-reviewed `(change, head)` as
+    /// `never_run`, and records exactly one arm — `source=reconciler`,
+    /// the observed head as evidence — plus the per-head coverage
+    /// row. A second pass over the same remote state mints nothing:
+    /// the open arm covers the head and the coverage row records the
+    /// `open_arm` dedup.
+    #[test]
+    fn the_coverage_phase_arms_an_uncovered_head_once() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let repository = config().host.repository.clone();
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-9"),
+            display_number: Some(9),
+        };
+        let actor = HostActorRef {
+            host: HostInstanceId::trusted("host-local"),
+            actor: HostActorId::trusted("bot-lane"),
+        };
+        let mut host = FixtureGithub::new();
+        host.register_change(&change, "lane/cr-9", "main", "head-1", &actor);
+
+        let first = run_supervised(&store, &settings, &mut host, None, &mut || NOW);
+        assert_eq!(first.phases[1].phase, "review_coverage");
+        assert_eq!(first.phases[1].status, "completed");
+        assert_eq!(first.phases[1].processed, 1);
+
+        let arms = store.transact(|tx| tx.review_arms()).unwrap();
+        assert_eq!(arms.len(), 1, "exactly one arm for the uncovered head");
+        assert_eq!(arms[0].change, change);
+        assert_eq!(arms[0].event_head.object, "head-1");
+        assert_eq!(arms[0].source, ArmSource::Reconciler);
+        assert_eq!(arms[0].state, ReviewArmState::Pending);
+
+        let rows = store
+            .transact(|tx| tx.review_coverage(&repository))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].class, CoverageClass::NeverRun);
+        assert_eq!(rows[0].head.object, "head-1");
+        assert_eq!(
+            rows[0].decision,
+            format!("arm:{}", arms[0].arm_id),
+            "the never_run emit names the minted arm"
+        );
+
+        let second = run_supervised(&store, &settings, &mut host, None, &mut || NOW);
+        assert_eq!(second.phases[1].status, "completed");
+        let arms_after = store.transact(|tx| tx.review_arms()).unwrap();
+        assert_eq!(
+            arms_after.len(),
+            1,
+            "the open arm covers the head — no second emit"
+        );
+        let rows = store
+            .transact(|tx| tx.review_coverage(&repository))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the coverage row is overwritten in place");
+        assert_eq!(rows[0].class, CoverageClass::Covered);
+        assert_eq!(rows[0].decision, format!("open_arm:{}", arms[0].arm_id));
+    }
+
+    /// A malformed `[selector]` — which an absent
+    /// `reconcile.repositories` resolves its managed set through — is
+    /// a bounded `config_error` skip on the coverage phase, never a
+    /// `run` startup abort or a per-tick pass abort: the same
+    /// bounded-error rule the `propose` boundary applies. The pass
+    /// starts, coverage reports the recorded reason, and every other
+    /// phase still runs.
+    #[test]
+    fn a_malformed_selector_section_skips_only_the_coverage_phase() {
+        let installation: workloop_config::Installation =
+            serde_json::from_value(serde_json::json!({
+                "actor_id": "op",
+                "actor_kind": "human",
+                "selector": "not-a-selector-object"
+            }))
+            .unwrap();
+        let settings = PassSettings::from_installation(&installation, Vec::new())
+            .expect("a bad selector never blocks run startup");
+        let err = settings
+            .reconcile
+            .as_ref()
+            .expect_err("the deferred resolution records the validation error");
+        assert!(err.contains("selector"), "{err}");
+
+        let store = SqliteStore::in_memory(2).unwrap();
+        let report = run(&store, &settings, None, &mut || NOW);
+        assert_eq!(report.phases[1].phase, "review_coverage");
+        assert_eq!(report.phases[1].status, "skipped");
+        assert_eq!(report.phases[1].reason.as_deref(), Some("config_error"));
+        assert!(
+            report.phases[1].held.iter().any(|h| h.contains("selector")),
+            "the held detail names the failing section: {:?}",
+            report.phases[1].held
+        );
+        assert!(!report.aborted, "the rest of the pass still runs");
+        assert_eq!(report.phases[8].status, "completed");
     }
 
     #[test]
@@ -2088,7 +2367,7 @@ mod tests {
         settings.retention.max_bodies = 0;
         let report = run(&store, &settings, None, &mut || NOW);
         assert!(report.aborted);
-        let retention = &report.phases[6];
+        let retention = &report.phases[7];
         assert_eq!(retention.status, "failed");
         assert!(
             retention
@@ -2098,8 +2377,8 @@ mod tests {
             "{:?}",
             retention.reason
         );
-        assert_eq!(report.phases[7].status, "skipped");
-        assert_eq!(report.phases[7].reason.as_deref(), Some("pass_aborted"));
+        assert_eq!(report.phases[8].status, "skipped");
+        assert_eq!(report.phases[8].reason.as_deref(), Some("pass_aborted"));
         // Earlier phases still reported their durable progress.
         assert_eq!(report.phases[0].status, "completed");
         assert_eq!(
@@ -2116,7 +2395,7 @@ mod tests {
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(value["schema_version"], "1");
         assert_eq!(value["kind"], "tick_report");
-        assert!(value["phases"].as_array().unwrap().len() == 8);
+        assert!(value["phases"].as_array().unwrap().len() == 9);
         assert_eq!(value["aborted"], false);
     }
 
@@ -2154,6 +2433,7 @@ mod tests {
                 "completed",
                 "completed",
                 "completed",
+                "skipped",
                 "skipped",
                 "skipped",
                 "skipped",
@@ -3164,7 +3444,7 @@ mod tests {
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
         assert_eq!(
             issue_facts(&store, &w).last().unwrap(),
             &("rev-1".into(), "digest-1".into(), IssueState::Open)
@@ -3191,7 +3471,7 @@ mod tests {
         let mut adapter = production_adapter(FakeGitHub::new());
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
         assert_eq!(
             issue_facts(&store, &w).last().unwrap(),
             &(String::new(), String::new(), IssueState::Unavailable),
@@ -3253,7 +3533,7 @@ mod tests {
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
         for w in [&w1, &w2] {
             assert_eq!(head_facts(&store, w), vec!["head-1".to_string()]);
             let observations = store.transact(|tx| tx.observations_for_work(w)).unwrap();
@@ -3446,11 +3726,11 @@ mod tests {
         let mut adapter = production_adapter(FakeGitHub::new());
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(report.phases[3].phase, "host_outbox");
+        assert_eq!(report.phases[4].phase, "host_outbox");
         assert_eq!(
-            report.phases[3].status, "completed",
+            report.phases[4].status, "completed",
             "the bounded drain completes with the item held: {:?}",
-            report.phases[3]
+            report.phases[4]
         );
         assert!(
             matches!(intent_status(&store, &push_id), HostActionStatus::Pending),
@@ -3469,7 +3749,7 @@ mod tests {
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
         assert_eq!(
             statuses(&report),
-            vec!["completed"; 8],
+            vec!["completed"; 9],
             "no outstanding intents means an empty outbox report"
         );
     }
@@ -3641,7 +3921,7 @@ mod tests {
             calls += 1;
             if calls <= 4 { NOW } else { NOW + TICK as i64 }
         });
-        assert_eq!(report.phases.len(), 8);
+        assert_eq!(report.phases.len(), 9);
         assert_eq!(report.phases[0].status, "completed");
         assert_eq!(
             report.phases[0].deferred.len(),
@@ -3961,7 +4241,7 @@ mod tests {
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
         assert!(
             issue_facts(&store, &w).is_empty(),
             "a foreign-adapter work is skipped, never read: {:?}",
@@ -4640,7 +4920,7 @@ mod tests {
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
         assert!(
             head_facts(&store, &w).is_empty(),
             "a finished Work's change is never re-read: {:?}",
@@ -5266,7 +5546,7 @@ mod tests {
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
-        assert_eq!(statuses(&report), vec!["completed"; 8]);
+        assert_eq!(statuses(&report), vec!["completed"; 9]);
 
         // The adopted change is a refresh subject: the poll recorded
         // the head plus BOTH branch positions — the source branch's

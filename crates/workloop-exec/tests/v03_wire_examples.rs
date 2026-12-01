@@ -282,7 +282,7 @@ fn v03_operational_claims_separate_baseline_from_target() {
     for required in [
         "reconciles at most 8 items per tick",
         "the ≤ 16 reconciliation budget in the loop defaults is a v0.3 target",
-        "is not the phase-6 recovery-scheduling bound",
+        "is not the phase-7 recovery-scheduling bound",
     ] {
         assert!(
             loop_operational.contains(required),

@@ -375,7 +375,61 @@ fn v20_store_upgrades_to_v21() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 23, "the upgrade lands on the current format");
+        assert_eq!(version, 24, "the upgrade lands on the current format");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stamped-v20 file must already hold `executor_reconcile` — the
+/// v19→v20 migration installed it, so its absence means a truncated
+/// or foreign file, and open refuses `store.unsupported` untouched
+/// rather than reshaping it through the additive batch. A stamped-v19
+/// file legitimately lacks it and upgrades.
+#[test]
+fn a_v20_store_missing_executor_reconcile_is_refused() {
+    let root = temp_root("gate-v20");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE executor_reconcile; PRAGMA user_version=20;")
+            .unwrap();
+        drop(conn);
+        match SqliteStore::open(&db, 1) {
+            Err(StoreError::UnsupportedFormat { .. }) => {}
+            Err(e) => panic!("expected UnsupportedFormat, got {e:?}"),
+            Ok(_) => panic!("expected UnsupportedFormat, got an open store"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    // The v19 shape legitimately lacks v20's cursor table plus the
+    // v21/v22/v23/v24 tables — the additive batch installs them all.
+    let root = temp_root("gate-v19");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE executor_reconcile; \
+             DROP TABLE review_repository_service; \
+             DROP TABLE review_coverage; \
+             DROP TABLE adopted_artifacts; \
+             DROP TABLE verification_runs; \
+             DROP TABLE review_arm_events; \
+             DROP TABLE review_arms; \
+             PRAGMA user_version=19;",
+        )
+        .unwrap();
+        drop(conn);
+        SqliteStore::open(&db, 1).expect("a v19 store upgrades in place");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 24, "the upgrade lands on the current format");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

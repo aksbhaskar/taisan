@@ -386,6 +386,21 @@ pub trait GitHubApi {
         self.list_open_pulls_on_base(repository, target_branch)
     }
 
+    /// List every open pull request in the repository across all base
+    /// branches — the coverage reconciler's enumeration primitive
+    /// (`docs/review-arming.md` §6). The default answers unsupported
+    /// rather than guessing; an adapter that cannot enumerate open
+    /// changes holds the repository for a later pass instead of
+    /// scanning a partial list.
+    fn list_open_pull_requests(
+        &mut self,
+        _repository: &RepositoryRef,
+    ) -> Result<Vec<RemotePull>, ApiError> {
+        Err(ApiError::Refused {
+            reason: "open pull enumeration is not supported by this transport".into(),
+        })
+    }
+
     /// Alias used by callers naming the pull-request list.
     fn list_pulls_by_base(
         &mut self,

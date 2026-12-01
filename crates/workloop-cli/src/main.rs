@@ -238,7 +238,7 @@ enum Commands {
         #[arg(long)]
         resource: Vec<String>,
     },
-    /// Drive the eight-phase loop: one bounded pass with --once, one
+    /// Drive the nine-phase loop: one bounded pass with --once, one
     /// Work with --work, repeated until interrupted (or --ticks).
     Run {
         /// Run exactly one pass and exit.
@@ -2670,6 +2670,11 @@ mod tests {
         let settings = PassSettings {
             loop_config: Default::default(),
             retention: Default::default(),
+            reconcile: Ok(workloop_config::ReconcileSettings {
+                repositories: vec![repository()],
+                max_repositories_per_tick: 4,
+                max_pulls_per_repository: 16,
+            }),
             protected_paths: Vec::new(),
         };
         // Phase 1 retains issue snapshot bodies under
