@@ -1,0 +1,51 @@
+# taisan remote-execution reference environment — Lima / vz
+# Host: macOS >= 13 on Apple Silicon (arm64) — this recipe is arm64-only
+# (aarch64 guest image, vz; no Intel recipe is pinned). Guest: Ubuntu 24.04 minimal.
+# Tested: arm64, macOS 26.7.1.
+#
+# This file packages the recipe pinned by
+# docs/remote-execution-environment-selection.md (#373) for the v0.4 remote
+# executor quickstart (docs/remote-executor-quickstart.md). The only delta
+# from the pinned recipe is the `git` package below: the endpoint's managed
+# workspace materializes work/<id> from a git bundle, and the minimal cloud
+# image does not ship git.
+vmType: vz
+os: Linux
+arch: aarch64
+images:
+  - location: "https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261105/ubuntu-24.04-minimal-cloudimg-arm64.img"
+    arch: aarch64
+    digest: "sha256:3dc8370d923978d4b610fa7964d1b36ba040eefb43198809ca5bc8ac51777b18"
+cpus: 1
+memory: "1GiB"      # measured floor: 512MiB OOM-kills a 400MB working set
+disk: "10GiB"
+mounts: []          # no ambient home mount; artifacts move over transport
+mountType: virtiofs
+containerd:
+  system: false
+  user: false
+vmOpts:
+  vz:
+    rosetta:
+      enabled: false
+      binfmt: false
+video:
+  display: "none"
+upgradePackages: false
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      apt-get update
+      apt-get install -y bubblewrap git
+      cat >/etc/apparmor.d/bwrap <<'AA'
+      abi <abi/4.0>,
+      include <tunables/global>
+
+      profile bwrap /usr/bin/bwrap flags=(unconfined) {
+        userns,
+        include if exists <local/bwrap>
+      }
+      AA
+      apparmor_parser -r /etc/apparmor.d/bwrap

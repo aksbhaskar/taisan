@@ -1,0 +1,20 @@
+{
+  "issues": [
+    {
+      "issue": {
+        "repository": {
+          "host": "host-local",
+          "repository": "local-repo"
+        },
+        "issue": "1",
+        "display_number": 1
+      },
+      "state": "open",
+      "revision": "r1",
+      "content_digest": "d1",
+      "title": "quickstart smoke proposal"
+    }
+  ],
+  "cursor": null,
+  "fetched_unix_seconds": 1700000000
+}

@@ -1,0 +1,16 @@
+# Systemd user unit for the durable endpoint helper — install on the
+# endpoint as ~<guest-user>/.config/systemd/user/taisan-executor.service,
+# then `systemctl --user daemon-reload && systemctl --user enable --now
+# taisan-executor`. For boot persistence without login also run
+# `loginctl enable-linger <guest-user>`.
+[Unit]
+Description=taisan executor endpoint (serve)
+After=default.target
+
+[Service]
+ExecStart=/home/<guest-user>/taisan/bin/taisan-executor serve --config /home/<guest-user>/taisan/endpoint.toml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
