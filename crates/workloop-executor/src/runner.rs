@@ -1323,14 +1323,30 @@ impl Runner {
                         detail: format!("verify scratch dir: {e}"),
                     };
                 }
-                let mut extra_binds: Vec<PathBuf> = Vec::new();
-                for argv in &task.argv {
-                    for bind in containment::extra_binds(argv, None) {
-                        if !extra_binds.contains(&bind) {
-                            extra_binds.push(bind);
-                        }
+                // The submission's argv is not a mount declaration —
+                // the same rule the coordinator-side runner applies:
+                // an absolute-path element that exists on the host
+                // would bind that file into the command sandbox
+                // read-only, where the produced tree could read it
+                // back through the output tail — the endpoint
+                // credential file or content under the tmpfs-masked
+                // state root (extra binds render after `mask_roots`)
+                // alike. Every such element refuses the launch; the
+                // plan's extra binds are coordinator-derived only.
+                let refused_binds = refused_verify_command_binds(&task.argv);
+                if !refused_binds.is_empty() {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
                     }
+                    return LaunchOutcome::KnownNotStarted {
+                        code: "input_invalid",
+                        detail: format!(
+                            "verify argv elements name host paths outside the declared mounts: {}",
+                            bind_refusal_detail(&refused_binds)
+                        ),
+                    };
                 }
+                let mut extra_binds: Vec<PathBuf> = Vec::new();
                 // A declared-egress run re-execs the verifier binary
                 // as the in-sandbox relay — bind the gate-resolved
                 // executable and hand the spec that exact path
@@ -1506,8 +1522,9 @@ impl Runner {
             extra_binds,
             extra_rw_binds: vec![],
             supervised_binds: vec![],
-            // Commands resolve through PATH or extra_binds — the
-            // verifier executable never leads their argv.
+            // Commands resolve through PATH or the coordinator-derived
+            // extra binds — the verifier executable never leads their
+            // argv.
             worker: None,
             mask_roots: vec![mask_root],
             masked_files: vec![],
@@ -2771,6 +2788,37 @@ pub(crate) fn sanitize_branch_component(s: &str) -> String {
     isolation::sanitize_key(s)
 }
 
+/// The `verify-task` submission argv elements that would translate
+/// into host bind mounts — every absolute-path element that exists on
+/// the host and does not cover a supervisor-owned sandbox mount,
+/// exactly what `containment::extra_binds` binds for trusted argv.
+/// The submission's argv is never a mount declaration (the same rule
+/// the coordinator-side runner applies), so a non-empty result
+/// refuses the contained launch instead of becoming binds.
+fn refused_verify_command_binds(argv_set: &[Vec<String>]) -> Vec<PathBuf> {
+    let mut refused = Vec::new();
+    for argv in argv_set {
+        for bind in containment::extra_binds(argv, None) {
+            if !refused.contains(&bind) {
+                refused.push(bind);
+            }
+        }
+    }
+    refused
+}
+
+/// Render the refused submission-bind paths for a launch refusal —
+/// the first spelling plus the remaining count, so the recorded
+/// reason stays bounded no matter how many elements the submission
+/// named.
+fn bind_refusal_detail(refused: &[PathBuf]) -> String {
+    match refused.split_first() {
+        Some((first, [])) => format!("{}", first.display()),
+        Some((first, rest)) => format!("{} (+{} more)", first.display(), rest.len()),
+        None => String::new(),
+    }
+}
+
 /// Environment allowlist for the executor's own git invocations —
 /// the same sealed rules the supervisor's workspace path uses.
 fn git_env() -> workloop_core::ports::WorkerEnv {
@@ -3010,6 +3058,41 @@ mod tests {
                 .any(|a| a == "/opt/taisan/bin/taisan-verifier"),
             "the declared-egress relay binary is bound at the spec's spelling"
         );
+    }
+
+    #[test]
+    fn a_submission_argv_host_path_refuses_the_verify_launch() {
+        // The submission's argv is never a mount declaration: an
+        // absolute-path element naming an existing host file — the
+        // endpoint credential spelling, or content beneath the
+        // tmpfs-masked state root — would otherwise bind into the
+        // command sandbox and exfiltrate through the output tail.
+        // The refused set is exactly the elements that would have
+        // become binds, so the launch fails closed before any spawn.
+        let dir = std::env::temp_dir().join(format!("verify-bind-refusal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let credential = dir.join("endpoint.cred");
+        std::fs::write(&credential, b"secret").unwrap();
+        let refused = refused_verify_command_binds(&[
+            vec!["cat".into(), credential.to_string_lossy().into_owned()],
+            vec!["sh".into(), "-c".into(), "true".into()],
+        ]);
+        assert_eq!(refused, vec![credential.clone()]);
+        assert!(bind_refusal_detail(&refused).contains("endpoint.cred"));
+        // Bare command names, host-absent absolute spellings (sandbox
+        // paths like /workspace never exist on the host), and elements
+        // covering supervisor-owned mounts produce no bind and no
+        // refusal — they fail honestly inside the sandbox.
+        assert!(refused_verify_command_binds(&[vec!["cargo".into(), "test".into()]]).is_empty());
+        assert!(
+            refused_verify_command_binds(&[vec![
+                "/workspace/check.sh".into(),
+                "/taisan/out/report".into()
+            ]])
+            .is_empty()
+        );
+        assert!(refused_verify_command_binds(&[vec!["/tmp".into(), "/".into()]]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

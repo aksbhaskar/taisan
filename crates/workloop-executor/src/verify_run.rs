@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use workloop_core::executor::{
-    MAX_DIAGNOSTIC_CHARS, VERIFY_RESULT_V1_FORMAT, VerifyCommandEvidence, VerifyEnvironmentReport,
-    VerifyResultV1, VerifyTaskV1, item_content_digest, verify_argv_digest,
-    verify_command_set_digest, verify_environment_digest, verify_result_set_digest,
+    MAX_DIAGNOSTIC_CHARS, MAX_VERIFY_RESULT_BYTES, VERIFY_RESULT_V1_FORMAT, VerifyCommandEvidence,
+    VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1, executor_canonical_json,
+    item_content_digest, verify_argv_digest, verify_command_set_digest, verify_environment_digest,
+    verify_result_set_digest,
 };
 use workloop_core::ports::WorkerEnv;
 use workloop_exec::verify_cmd::{
@@ -289,7 +290,13 @@ pub fn run(params: &VerifyRun) -> i32 {
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let output_bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-            let mut output_tail = read_log_tail(&log_path, task.bounds.output_cap_bytes);
+            // A retained window can never outsize the wire result
+            // bound the body answers to, so the capture is capped by
+            // it even when the task negotiates a larger output cap.
+            let mut output_tail = read_log_tail(
+                &log_path,
+                task.bounds.output_cap_bytes.min(MAX_VERIFY_RESULT_BYTES),
+            );
             // The lossy UTF-8 rendering expands each invalid byte to a
             // three-byte replacement char — the recorded tail must
             // stay inside the declared byte count the wire validator
@@ -388,6 +395,39 @@ fn commit(
     refusal_reason: Option<String>,
     results: &[VerifyCommandEvidence],
 ) -> Result<(), i32> {
+    let bytes = render_body(
+        task,
+        command_set_digest,
+        environment,
+        status,
+        refusal_reason,
+        results,
+    )?;
+    write_atomic(&out_dir.join("verification.json"), &bytes).map_err(|_| 2)
+}
+
+/// Serialize the evidence body under the wire `verify-result/1`
+/// bound (`MAX_VERIFY_RESULT_BYTES`). The negotiated `output_cap`
+/// bounds each command's *capture*, not the collected body: the
+/// retained tails are the slack — the tail-less body is measured
+/// first, then every command keeps the largest trailing window its
+/// equal share of the remaining budget buys. `output_bytes` stays
+/// the honest total and `output_digest` covers the retained window,
+/// so a trimmed tail is recorded, never silent, and the incremental
+/// commits divide the same declared-command budget rather than
+/// drifting with how much has run. A body whose members alone exceed
+/// the bound cannot carry per-command evidence at all — the verdict
+/// degrades to a bounded `refused` body instead of an unparseable
+/// collection member.
+#[allow(clippy::too_many_arguments)]
+fn render_body(
+    task: &VerifyTaskV1,
+    command_set_digest: &str,
+    environment: &VerifyEnvironmentReport,
+    status: &str,
+    refusal_reason: Option<String>,
+    results: &[VerifyCommandEvidence],
+) -> Result<Vec<u8>, i32> {
     let environment_digest = verify_environment_digest(
         environment,
         &task.artifact_id,
@@ -396,23 +436,100 @@ fn commit(
         &task.verification_id,
     )
     .map_err(|_| 2)?;
-    let result_set_digest = verify_result_set_digest(results).map_err(|_| 2)?;
-    let result = VerifyResultV1 {
-        format_version: VERIFY_RESULT_V1_FORMAT.to_string(),
-        verification_id: task.verification_id.clone(),
-        artifact_id: task.artifact_id.clone(),
-        repository: task.repository.clone(),
-        produced_commit: task.produced_commit.clone(),
-        command_set_digest: command_set_digest.to_string(),
-        environment: environment.clone(),
-        environment_digest,
-        status: status.to_string(),
-        refusal_reason,
-        results: results.to_vec(),
-        result_set_digest,
+    let serialize = |results: &[VerifyCommandEvidence],
+                     status: &str,
+                     refusal_reason: Option<String>|
+     -> Result<Vec<u8>, i32> {
+        let result_set_digest = verify_result_set_digest(results).map_err(|_| 2)?;
+        let result = VerifyResultV1 {
+            format_version: VERIFY_RESULT_V1_FORMAT.to_string(),
+            verification_id: task.verification_id.clone(),
+            artifact_id: task.artifact_id.clone(),
+            repository: task.repository.clone(),
+            produced_commit: task.produced_commit.clone(),
+            command_set_digest: command_set_digest.to_string(),
+            environment: environment.clone(),
+            environment_digest: environment_digest.clone(),
+            status: status.to_string(),
+            refusal_reason,
+            results: results.to_vec(),
+            result_set_digest,
+        };
+        result.to_canonical_bytes().map_err(|_| 2)
     };
-    let bytes = result.to_canonical_bytes().map_err(|_| 2)?;
-    write_atomic(&out_dir.join("verification.json"), &bytes).map_err(|_| 2)
+    let refused = |reason: &str| serialize(&[], "refused", Some(reason.to_string()));
+
+    // First pass: the tail-less members measure the fixed surface the
+    // bound must cover — identity, repository, digests, per-command
+    // argv echo, and bounded details. If even that exceeds the bound
+    // the evidence cannot carry per-command results at all.
+    let mut trimmed = results.to_vec();
+    for entry in &mut trimmed {
+        entry.output_tail.clear();
+    }
+    let fixed_len = serialize(&trimmed, status, refusal_reason.clone())?.len() as u64;
+    if fixed_len > MAX_VERIFY_RESULT_BYTES {
+        return refused(
+            "verification evidence members exceed the result bound; per-command evidence withheld",
+        );
+    }
+    // Every declared command gets an equal share of the slack —
+    // stable across the incremental commits, which re-derive this
+    // division identically. The retained window is the largest
+    // trailing suffix whose JSON-serialized cost fits the share, so
+    // escaped renderings cannot drift the body over the bound.
+    let share = (MAX_VERIFY_RESULT_BYTES - fixed_len) / task.argv.len().max(1) as u64;
+    for (entry, source) in trimmed.iter_mut().zip(results.iter()) {
+        if source.output_tail.is_empty() {
+            continue;
+        }
+        let kept = retained_tail(&source.output_tail, share);
+        entry.output_digest = item_content_digest(kept.as_bytes());
+        entry.output_tail = kept;
+    }
+    let body = serialize(&trimmed, status, refusal_reason)?;
+    if body.len() as u64 > MAX_VERIFY_RESULT_BYTES {
+        return refused(
+            "verification evidence members exceed the result bound; per-command evidence withheld",
+        );
+    }
+    Ok(body)
+}
+
+/// The largest trailing window of `tail` whose canonical-serialized
+/// cost fits `serialized_budget` — contract-canonical escapes expand
+/// bytes on the wire (a `\n` renders as `\u000a`), so the budget is
+/// measured through the same canonical renderer the body uses, not
+/// the raw length.
+fn retained_tail(tail: &str, serialized_budget: u64) -> String {
+    let cost = |s: &str| {
+        executor_canonical_json(&serde_json::json!(s))
+            .map(|w| w.len() as u64 - 2)
+            .unwrap_or(u64::MAX)
+    };
+    if cost(tail) <= serialized_budget {
+        return tail.to_string();
+    }
+    // Binary search the longest suffix (fewest leading bytes
+    // dropped) whose rendered cost fits: the cost is non-increasing
+    // in `start`.
+    let mut lo = 0usize; // infeasible: cost(tail[lo..]) > budget
+    let mut hi = tail.len(); // feasible: the empty suffix always fits
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if tail.is_char_boundary(mid) && cost(&tail[mid..]) <= serialized_budget {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // Advance to a char boundary — dropping more bytes can only
+    // shrink the rendered cost.
+    let mut start = hi;
+    while !tail.is_char_boundary(start) {
+        start += 1;
+    }
+    tail[start..].to_string()
 }
 
 /// The in-sandbox relay entry point — `taisan-verifier
@@ -579,6 +696,102 @@ mod tests {
         assert!(
             !dir.join("out").join("verification.json").exists(),
             "no evidence is authored without a spec"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verbose_command_set_records_bounded_evidence() {
+        // The negotiated output cap bounds each command's capture,
+        // not the collected body: commands whose combined tails
+        // exceed MAX_VERIFY_RESULT_BYTES still land parseable
+        // evidence — the retained windows trim to fit while
+        // output_bytes stays the honest total, so collection never
+        // sees an over-bound verification.json.
+        let dir = fixture_dir("verbose");
+        let mut task = task(vec![
+            vec!["sh".into(), "-c".into(), "yes a | head -c 800000".into()],
+            vec!["sh".into(), "-c".into(), "yes b | head -c 800000".into()],
+        ]);
+        task.bounds.output_cap_bytes = 8 * 1024 * 1024;
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let bytes = std::fs::read(dir.join("out").join("verification.json")).unwrap();
+        assert!(
+            bytes.len() as u64 <= MAX_VERIFY_RESULT_BYTES,
+            "the collected member fits the wire result bound: {} bytes",
+            bytes.len()
+        );
+        let result = VerifyResultV1::parse(&bytes, 64).unwrap();
+        assert_eq!(result.status, "complete");
+        assert_eq!(result.results.len(), 2);
+        for entry in &result.results {
+            assert_eq!(entry.outcome, "pass");
+            assert_eq!(entry.output_bytes, 800_000);
+            assert!(
+                (entry.output_tail.len() as u64) < entry.output_bytes,
+                "the retained window trims while the true total stays honest"
+            );
+            assert!(!entry.output_tail.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evidence_members_alone_over_the_bound_refuse_bounded() {
+        // The floor: fixed members alone — a maximal argv echo plus
+        // bounded details — over the wire bound yields a `refused`
+        // verdict with per-command results withheld: bounded,
+        // parseable evidence, never an oversized collection member.
+        let dir = fixture_dir("floor");
+        let argv: Vec<String> = (0..32).map(|i| "x".repeat(1000) + &i.to_string()).collect();
+        let mut task = task(vec![argv]);
+        task.bounds.output_cap_bytes = 64 * 1024;
+        let environment = VerifyEnvironmentReport {
+            profile_id: task.environment.profile_id.clone(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+        };
+        let results: Vec<VerifyCommandEvidence> = (0..64)
+            .map(|_| VerifyCommandEvidence {
+                argv_digest: verify_argv_digest(&task.argv[0]).unwrap(),
+                argv: task.argv[0].clone(),
+                outcome: "pass".into(),
+                detail: "d".repeat(MAX_DIAGNOSTIC_CHARS),
+                exit_code: Some(0),
+                signal: None,
+                elapsed_ms: 1,
+                output_bytes: 4,
+                output_digest: item_content_digest(b"tail".as_slice()),
+                output_tail: "tail".into(),
+            })
+            .collect();
+        let command_set_digest = verify_command_set_digest(&task.argv).unwrap();
+        let body = render_body(
+            &task,
+            &command_set_digest,
+            &environment,
+            "complete",
+            None,
+            &results,
+        )
+        .unwrap();
+        assert!(
+            body.len() as u64 <= MAX_VERIFY_RESULT_BYTES,
+            "the floor still lands inside the bound: {} bytes",
+            body.len()
+        );
+        let result = VerifyResultV1::parse(&body, 64).unwrap();
+        assert_eq!(result.status, "refused");
+        assert!(result.results.is_empty());
+        assert!(
+            result
+                .refusal_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("result bound")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
