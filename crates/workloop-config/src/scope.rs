@@ -478,15 +478,65 @@ fn canonicalize_pattern(root: &Path, entry: &str) -> PathBuf {
 /// one non-`/` character, `*` matches any run without `/`, `**` crosses
 /// separators, and `[abc]`/`[a-z]` match one listed character.
 ///
-/// Matching is iterative: a mismatch backtracks to the most recent `*` or
-/// `**`, which absorbs one more text character per retry. The star's
-/// consumed range only grows, so total work is O(|pattern| x |text|) in
-/// the worst case — the byte bounds on entries and candidates bound the
-/// evaluation cost, and a `**`-heavy pattern cannot backtrack
-/// exponentially.
+/// Matching is Thompson-NFA simulation over pattern tokens: the active set
+/// holds every pattern position the consumed text could still reach, with
+/// star positions epsilon-closed past themselves (a star may always match
+/// empty). Each text character advances the whole set in one O(|pattern|)
+/// pass, so total work is O(|pattern| x |text|) with no backtracking —
+/// a `**`-heavy pattern cannot blow up, and mixed `*`/`**` interleavings
+/// still match the full documented language. Remembering only the most
+/// recent star cannot express that language: when a non-crossing `*`
+/// after a `**` hits `/`, the earlier `**` must remain resumable.
 fn glob_match(pattern: &str, text: &str) -> bool {
+    enum Token {
+        Literal(char),
+        /// `?` — one non-`/` character.
+        AnyChar,
+        /// `[abc]` / `[a-z]` — one listed character.
+        Class(Vec<char>),
+        /// `*` matches a run without `/`; `**` (`crosses`) also crosses
+        /// separators. Both may match empty.
+        Star {
+            crosses: bool,
+        },
+    }
+
     let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                let crosses = p.get(i + 1) == Some(&'*');
+                tokens.push(Token::Star { crosses });
+                i += if crosses { 2 } else { 1 };
+            }
+            '?' => {
+                tokens.push(Token::AnyChar);
+                i += 1;
+            }
+            '[' => match p[i + 1..].iter().position(|&c| c == ']') {
+                Some(offset) => {
+                    let close = i + 1 + offset;
+                    tokens.push(Token::Class(p[i + 1..close].to_vec()));
+                    i = close + 1;
+                }
+                // An unclosed `[` is a literal character.
+                None => {
+                    tokens.push(Token::Literal('['));
+                    i += 1;
+                }
+            },
+            '\\' if i + 1 < p.len() => {
+                tokens.push(Token::Literal(p[i + 1]));
+                i += 2;
+            }
+            c => {
+                tokens.push(Token::Literal(c));
+                i += 1;
+            }
+        }
+    }
 
     fn class_matches(class: &[char], tc: char) -> bool {
         let mut matched = false;
@@ -508,59 +558,48 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         matched
     }
 
-    /// The pattern length consumed when the token at `p[pi]` matches the
-    /// text character `tc` (`[` classes and `\` escapes span more than
-    /// one pattern character), else `None`. `*` is consumed by the outer
-    /// loop, never here.
-    fn match_one(p: &[char], pi: usize, tc: char) -> Option<usize> {
-        match p[pi] {
-            '?' => (tc != '/').then_some(1),
-            '[' => match p[pi + 1..].iter().position(|&c| c == ']') {
-                Some(offset) => {
-                    let close = pi + 1 + offset;
-                    class_matches(&p[pi + 1..close], tc).then_some(close + 1 - pi)
-                }
-                None => (tc == '[').then_some(1),
-            },
-            '\\' if pi + 1 < p.len() => (tc == p[pi + 1]).then_some(2),
-            c => (tc == c).then_some(1),
-        }
-    }
-
-    let mut pi = 0;
-    let mut ti = 0;
-    // The most recent star's resume point: the pattern index just past
-    // the star, the text index it next absorbs, and whether it crosses
-    // `/`. On a mismatch the star absorbs one more character and the
-    // pattern resumes after it.
-    let mut star: Option<(usize, usize, bool)> = None;
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            let step = if p.get(pi + 1) == Some(&'*') { 2 } else { 1 };
-            star = Some((pi + step, ti, step == 2));
-            pi += step;
-            continue;
-        }
-        if pi < p.len()
-            && let Some(consumed) = match_one(&p, pi, t[ti])
-        {
-            pi += consumed;
-            ti += 1;
-            continue;
-        }
-        match star {
-            Some((resume_pi, star_ti, crosses)) if crosses || t[star_ti] != '/' => {
-                star = Some((resume_pi, star_ti + 1, crosses));
-                pi = resume_pi;
-                ti = star_ti + 1;
+    let n = tokens.len();
+    let mut active = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    // Epsilon closure: an active star also activates the position past it,
+    // since a star may stop matching at any point. Positions are scanned
+    // in order, so one forward pass propagates through consecutive stars.
+    let close = |set: &mut [bool]| {
+        for i in 0..n {
+            if set[i] && matches!(tokens[i], Token::Star { .. }) {
+                set[i + 1] = true;
             }
-            _ => return false,
         }
+    };
+    active[0] = true;
+    close(&mut active);
+    for tc in text.chars() {
+        next.fill(false);
+        for i in 0..n {
+            if !active[i] {
+                continue;
+            }
+            let advance = match &tokens[i] {
+                // An absorbing star consumes the character and stays
+                // active; the position past it is already in the active
+                // set via closure and tries this character on its own.
+                Token::Star { crosses } if *crosses || tc != '/' => {
+                    next[i] = true;
+                    false
+                }
+                Token::Literal(c) => *c == tc,
+                Token::AnyChar => tc != '/',
+                Token::Class(class) => class_matches(class, tc),
+                Token::Star { .. } => false,
+            };
+            if advance {
+                next[i + 1] = true;
+            }
+        }
+        close(&mut next);
+        std::mem::swap(&mut active, &mut next);
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    active[n]
 }
 
 fn is_same_or_under(candidate: &Path, rule: &Path) -> bool {
@@ -610,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn glob_semantics_are_preserved_by_the_iterative_matcher() {
+    fn glob_semantics_hold_across_token_kinds() {
         assert!(glob_match("/a/b/c", "/a/b/c"));
         assert!(!glob_match("/a/*/c", "/a/b/x/c"));
         assert!(glob_match("/a/**/c", "/a/b/x/c"));
@@ -629,9 +668,64 @@ mod tests {
     }
 
     #[test]
+    fn a_star_after_double_star_falls_back_to_the_crossing_star() {
+        // `**/target/*` matches `a/target/x/target/y` with `**` covering
+        // `a/target/x` and `*` covering `y`. A matcher that remembers only
+        // the most recent star drops the `**` when the `*` starts, then
+        // fails on the `/` after `x` — an under-match a deny rule cannot
+        // afford.
+        assert!(glob_match("**/target/*", "a/target/x/target/y"));
+        assert!(!glob_match("**/target/*", "a/target/x/other/y"));
+        // The same fallback through several segments.
+        assert!(glob_match("**a*b", "za/zab"));
+        assert!(!glob_match("**a*b", "xa/ya"));
+        assert!(glob_match("*a**b", "xa/yb"));
+        assert!(!glob_match("*a**b", "xaybx"));
+        // `**` still crosses where a `*` cannot.
+        assert!(glob_match("a**b", "aX/Yb"));
+        assert!(glob_match("a**b", "ab"));
+        assert!(!glob_match("a*b", "a/b"));
+    }
+
+    #[test]
+    fn a_mixed_glob_deny_rule_denies_through_canonicalization() {
+        // The same fallback, end to end through the pattern
+        // canonicalization the deny path actually runs.
+        let entries = vec!["**/target/*".to_string()];
+        assert!(path_forbidden(
+            Path::new("/repo"),
+            Path::new("a/target/x/target/y"),
+            &entries
+        ));
+        assert!(!path_forbidden(
+            Path::new("/repo"),
+            Path::new("a/target/x/other/y"),
+            &entries
+        ));
+    }
+
+    #[test]
+    fn a_mixed_glob_allow_entry_widens_to_the_documented_language() {
+        // The matcher is shared with the allow arm: an allow entry whose
+        // `*` follows a `**` now covers spellings the old matcher
+        // under-matched. Forbidden rules still dominate via precedence.
+        let allowed = vec!["src/**/test/*.rs".to_string()];
+        assert!(path_allowed(
+            Path::new("/repo"),
+            Path::new("src/a/test/b/test/unit.rs"),
+            &allowed
+        ));
+        assert!(!path_allowed(
+            Path::new("/repo"),
+            Path::new("src/a/test/b/prod/unit.rs"),
+            &allowed
+        ));
+    }
+
+    #[test]
     fn a_star_heavy_pattern_cannot_backtrack_without_bound() {
         // A `**`-heavy pattern against a long non-matching candidate:
-        // the iterative matcher returns in bounded work where the old
+        // the NFA simulation returns in bounded work where the old
         // recursive walk would backtrack exponentially.
         let entries = vec!["**/**/**/**/**/**/**/**/z".to_string()];
         let long = format!("{}b", "a/".repeat(1500));

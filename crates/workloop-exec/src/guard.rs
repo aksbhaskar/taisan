@@ -12,7 +12,8 @@
 //!
 //! Anything the evaluator cannot statically evaluate is refused rather
 //! than passed through: shell expansions (`$VAR`, `${...}`, `~`, glob
-//! characters, command substitution inside double quotes), wrapper options
+//! characters, brace expansion, command substitution inside double
+//! quotes), wrapper options
 //! that shift the inner command's resolution root (`env -C`, `sudo -D`,
 //! `sudo -R`, `--chdir`, `--chroot`), and wrapper options outside the
 //! closed per-wrapper inventory.
@@ -79,10 +80,10 @@ pub enum RefusalReason {
     /// inputs the matcher's bounds reject.
     PathMatchRefused { path: String, detail: String },
     /// An argv word or redirect target carries a shell expansion
-    /// (`$VAR`, `${...}`, `~`, a glob character, or backticks inside
-    /// double quotes) the evaluator cannot statically evaluate. The
-    /// word is refused rather than matched literally, so a denied path
-    /// cannot be delivered through an expansion.
+    /// (`$VAR`, `${...}`, `~`, a glob character, a brace `{a,b}`/`{a..b}`,
+    /// or backticks inside double quotes) the evaluator cannot statically
+    /// evaluate. The word is refused rather than matched literally, so a
+    /// denied path cannot be delivered through an expansion.
     UnevaluableExpansion { token: String },
     /// A wrapper nested beyond [`MAX_WRAPPER_DEPTH`].
     WrapperDepthExceeded { wrapper: String, depth: usize },
@@ -343,8 +344,9 @@ struct Segment {
 /// expansion the evaluator cannot statically evaluate — parameter
 /// expansion (`$VAR`, `${...}`, `$'...'`, `$"..."`, `$((...))`), tilde
 /// expansion in expandable position, glob characters (`*`, `?`, `[`),
-/// or command substitution inside double quotes. Quoting is honored:
-/// `'$VAR'` is literal and stays unmarked.
+/// brace expansion (`{a,b}`, `{a..b}`), or command substitution inside
+/// double quotes. Quoting is honored: `'$VAR'` is literal and stays
+/// unmarked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Word {
     text: String,
@@ -370,6 +372,10 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut expandable = false;
+    // Whether the current word has begun — an empty quoted pair `''`/`""`
+    // leaves the buffer empty but still starts a word, so a `#` after it
+    // is a literal character for the shell, not a comment.
+    let mut word_begun = false;
     let mut chars = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
@@ -378,6 +384,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
         tokens: &mut Vec<Token>,
         word: &mut String,
         expandable: &mut bool,
+        word_begun: &mut bool,
     ) -> Result<(), String> {
         if !word.is_empty() {
             if word.len() > MAX_TOKEN_BYTES {
@@ -392,6 +399,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
             }
         }
         *expandable = false;
+        *word_begun = false;
         Ok(())
     }
 
@@ -458,8 +466,14 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         match c {
-            '\'' => in_single = true,
-            '"' => in_double = true,
+            '\'' => {
+                in_single = true;
+                word_begun = true;
+            }
+            '"' => {
+                in_double = true;
+                word_begun = true;
+            }
             '\\' => {
                 let Some(next) = chars.next() else {
                     return Err("unterminated escape".into());
@@ -495,25 +509,34 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 expandable = true;
                 word.push(c);
             }
-            '#' if word.is_empty() => {
-                // A shell comment runs to the end of the line.
+            // Brace expansion (`{a,b}`, `{a..b}`) expands an unquoted
+            // word into several argv words; the evaluator cannot
+            // enumerate them, so the word is refused like a glob.
+            '{' | '}' => {
+                expandable = true;
+                word.push(c);
+            }
+            '#' if word.is_empty() && !word_begun => {
+                // A shell comment runs to the end of the line — but only
+                // at a true word start: after an empty quoted pair `''`
+                // the `#` is a literal word character to the shell.
                 for next in chars.by_ref() {
                     if next == '\n' {
-                        flush(&mut tokens, &mut word, &mut expandable)?;
+                        flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
                         tokens.push(Token::Separator);
                         break;
                     }
                 }
             }
             '|' => {
-                flush(&mut tokens, &mut word, &mut expandable)?;
+                flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
                 if chars.peek() == Some(&'|') {
                     chars.next();
                 }
                 tokens.push(Token::Separator);
             }
             '&' => {
-                flush(&mut tokens, &mut word, &mut expandable)?;
+                flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
                 if chars.peek() == Some(&'&') {
                     chars.next();
                 } else if chars.peek() == Some(&'>') {
@@ -526,11 +549,11 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Separator);
             }
             ';' => {
-                flush(&mut tokens, &mut word, &mut expandable)?;
+                flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
                 tokens.push(Token::Separator);
             }
             '<' | '>' => {
-                flush(&mut tokens, &mut word, &mut expandable)?;
+                flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
                 // Consume the remaining redirection punctuation (`>>`,
                 // `>&`, `<>`, ...). The target is the next word.
                 while matches!(chars.peek(), Some('<') | Some('>') | Some('&')) {
@@ -545,13 +568,13 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 // `a |\nb` is a shell line continuation, `a\n;b` stays
                 // a refusal at segment build.
                 let had_word = !word.is_empty();
-                flush(&mut tokens, &mut word, &mut expandable)?;
+                flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
                 if had_word || !matches!(tokens.last(), Some(Token::Separator)) {
                     tokens.push(Token::Separator);
                 }
             }
             c if c.is_whitespace() => {
-                flush(&mut tokens, &mut word, &mut expandable)?;
+                flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
             }
             _ => word.push(c),
         }
@@ -559,7 +582,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
     if in_single || in_double {
         return Err("unterminated quote".into());
     }
-    flush(&mut tokens, &mut word, &mut expandable)?;
+    flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
     Ok(tokens)
 }
 
@@ -1412,6 +1435,75 @@ mod tests {
     fn wrapper_options_and_env_assignments_are_stripped_recursively() {
         let policy = GuardPolicy::new(std::env::temp_dir(), vec!["cat".to_string()], Vec::new());
         assert!(evaluate_command("sudo env FOO=1 nice -n 2 timeout 5 cat ok", &policy).is_ok());
+    }
+
+    #[test]
+    fn a_hash_after_an_empty_quote_is_a_word_character_not_a_comment() {
+        // `cat ''#;rm -rf secret/file`: the `''` pair starts a word, so
+        // the shell reads `#` literally and the `;` still separates —
+        // argv `cat #` then `rm -rf secret/file`. Treating `#` as a
+        // comment would hide the second segment from evaluation.
+        let root = std::env::temp_dir();
+        let policy = GuardPolicy::new(
+            root.clone(),
+            vec!["cat".to_string()],
+            vec!["secret".to_string()],
+        );
+        let refusal = evaluate_command("cat ''#;rm -rf secret/file", &policy)
+            .expect_err("the segment after ';' must be evaluated");
+        assert_eq!(refusal.segment_index, 2);
+        // An empty double-quoted pair behaves the same way.
+        let refusal = evaluate_command("cat \"\"#;rm -rf secret/file", &policy)
+            .expect_err("the segment after ';' must be evaluated");
+        assert_eq!(refusal.segment_index, 2);
+        // A `#` at a real word start is still a comment.
+        assert!(evaluate_command("cat ok # comment", &policy).is_ok());
+        assert!(evaluate_command("cat ''#literal", &policy).is_ok());
+    }
+
+    #[test]
+    fn brace_expansion_is_refused_as_unevaluable() {
+        // `cat {secret,public}/file` expands to `cat secret/file
+        // public/file` in the shell — matching the literal token would
+        // leave the forbidden path unchecked.
+        let root = std::env::temp_dir();
+        let policy = GuardPolicy::new(
+            root.clone(),
+            vec!["cat".to_string()],
+            vec!["secret".to_string()],
+        );
+        let refusal = evaluate_command("cat {secret,public}/file", &policy)
+            .expect_err("brace expansion is refused");
+        assert!(matches!(
+            refusal.reason,
+            RefusalReason::UnevaluableExpansion { .. }
+        ));
+        // A range form expands the same way.
+        assert!(evaluate_command("cat {1..9}/file", &policy).is_err());
+        // Quoted braces are literal and stay evaluable.
+        assert!(evaluate_command("cat '{a,b}'", &policy).is_ok());
+        assert!(evaluate_command("cat \"{a,b}\"", &policy).is_ok());
+    }
+
+    #[test]
+    fn unquoted_braces_are_refused_even_inside_executor_argv() {
+        // `find -exec ... {}` uses `{}` as find's own replacement string —
+        // the shell passes it literally — but the evaluator refuses every
+        // unquoted brace spelling the same way it refuses an unclosed `[`
+        // (fail-closed). Quoting `'{}'` keeps the idiom usable.
+        let root = std::env::temp_dir();
+        let policy = GuardPolicy::new(
+            root.clone(),
+            vec!["find".to_string()],
+            vec!["secret".to_string()],
+        );
+        assert!(evaluate_command("find . -exec cat '{}' \\;", &policy).is_ok());
+        let refusal = evaluate_command("find . -exec cat {} \\;", &policy)
+            .expect_err("unquoted braces are refused");
+        assert!(matches!(
+            refusal.reason,
+            RefusalReason::UnevaluableExpansion { .. }
+        ));
     }
 
     #[test]
