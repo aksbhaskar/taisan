@@ -3874,18 +3874,31 @@ fn attribute_change(
 ) -> Result<Option<(WorkId, Option<ExecutionId>)>, StoreError> {
     store.transact(|tx| {
         // An adoption binding is the coordinator-authorized attribution:
-        // recorded before any intent or observation exists (#382).
-        for work in tx.works()? {
-            if let Some(binding) = &work.change_binding
-                && binding.change == *change
-            {
-                let execution = tx
-                    .executions_for_work(&work.id)?
-                    .into_iter()
-                    .max_by_key(|execution| execution.ordinal)
-                    .map(|execution| execution.id);
-                return Ok(Some((work.id.clone(), execution)));
-            }
+        // recorded before any intent or observation exists (#382). The
+        // same change can carry several bindings — admission refuses
+        // re-adoption only while a *live* Work owns the change, so a
+        // terminal Work's binding survives beside a later adopter's.
+        // The live owner wins; with no live owner the newest binding
+        // is the freshest authority.
+        let live: Vec<WorkId> = tx
+            .nonterminal_executions()?
+            .iter()
+            .map(|execution| execution.work_id.clone())
+            .collect();
+        if let Some(work) = tx
+            .works()?
+            .into_iter()
+            .filter(
+                |work| matches!(&work.change_binding, Some(binding) if binding.change == *change),
+            )
+            .max_by_key(|work| (live.contains(&work.id), work.created_seq))
+        {
+            let execution = tx
+                .executions_for_work(&work.id)?
+                .into_iter()
+                .max_by_key(|execution| execution.ordinal)
+                .map(|execution| execution.id);
+            return Ok(Some((work.id.clone(), execution)));
         }
         for intent in tx.action_intents()? {
             let carried = matches!(
