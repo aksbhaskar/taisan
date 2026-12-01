@@ -63,7 +63,9 @@ run. All other cells are `fixture` class.
 
 Every fault row runs against the live endpoint over the real
 authenticated session for both bound Workers; faults are injected
-only at the session-factory boundary, never inside the endpoint.
+only at the coordinator-side session boundary — the fault-injecting
+session factory, or a raw `RemoteExecutor` session where a row
+issues shapes directly — never inside the endpoint.
 
 | Row | Required semantics | Scenario / coverage |
 | --- | --- | --- |

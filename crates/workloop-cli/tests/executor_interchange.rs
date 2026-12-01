@@ -1964,73 +1964,77 @@ fn a_lost_response_replays_the_recorded_command() {
 /// operation id with identical bytes returns the stored receipt
 /// byte-for-byte; the same id with different bytes is refused
 /// `conflicting_replay`. This is the endpoint ledger's own rule —
-/// exercised directly because no driver path ever mints a conflict.
+/// exercised directly because no driver path ever mints a conflict —
+/// and it holds under each bound Worker implementation.
 #[test]
 fn a_duplicate_delivery_replays_and_a_conflict_is_refused() {
-    let root = tmp_root("dup-ep");
-    let ep = endpoint(&root, ENDPOINT_ID, endpoint_worker_argv(&WORKER_IMPLS[0]));
-    let binding = CoordinatorEndpoint::resolve(&ep.bound()).unwrap();
-    let mut session = {
-        let stream = UnixStream::connect(&ep.socket).unwrap();
-        match RemoteExecutor::connect(stream, &binding, now_ms()) {
-            Ok(s) => s,
-            Err(e) => panic!("socket connect failed: {e:?}"),
-        }
-    };
+    for imp in WORKER_IMPLS {
+        let id = imp.id;
+        let root = tmp_root(&format!("dup-ep-{id}"));
+        let ep = endpoint(&root, ENDPOINT_ID, endpoint_worker_argv(imp));
+        let binding = CoordinatorEndpoint::resolve(&ep.bound()).unwrap();
+        let mut session = {
+            let stream = UnixStream::connect(&ep.socket).unwrap();
+            match RemoteExecutor::connect(stream, &binding, now_ms()) {
+                Ok(s) => s,
+                Err(e) => panic!("{id}: socket connect failed: {e:?}"),
+            }
+        };
 
-    let request_id = "e-dup:req:1";
-    let invocation_id = "inv-dup";
-    let digest = "ab".repeat(32);
-    // A `prepare` on an unknown request is a recorded typed result —
-    // the ledger semantics this row proves apply to every op kind;
-    // `prepare` is the kind whose receipt vocabulary admits `refused`.
-    let payload = json!({});
-    let first = session
-        .issue(
-            "dup:op:1",
-            OperationKind::Prepare,
-            request_id,
-            invocation_id,
-            &digest,
-            payload.clone(),
-        )
-        .unwrap();
-    let replay = session
-        .issue(
-            "dup:op:1",
-            OperationKind::Prepare,
-            request_id,
-            invocation_id,
-            &digest,
-            payload,
-        )
-        .unwrap();
-    assert_eq!(
-        first.receipt_digest, replay.receipt_digest,
-        "a duplicate delivery returned a different receipt"
-    );
-    assert_eq!(first.result, replay.result);
+        let request_id = "e-dup:req:1";
+        let invocation_id = "inv-dup";
+        let digest = "ab".repeat(32);
+        // A `prepare` on an unknown request is a recorded typed result —
+        // the ledger semantics this row proves apply to every op kind;
+        // `prepare` is the kind whose receipt vocabulary admits `refused`.
+        let payload = json!({});
+        let first = session
+            .issue(
+                "dup:op:1",
+                OperationKind::Prepare,
+                request_id,
+                invocation_id,
+                &digest,
+                payload.clone(),
+            )
+            .unwrap();
+        let replay = session
+            .issue(
+                "dup:op:1",
+                OperationKind::Prepare,
+                request_id,
+                invocation_id,
+                &digest,
+                payload,
+            )
+            .unwrap();
+        assert_eq!(
+            first.receipt_digest, replay.receipt_digest,
+            "{id}: a duplicate delivery returned a different receipt"
+        );
+        assert_eq!(first.result, replay.result);
 
-    let conflict = session
-        .issue(
-            "dup:op:1",
-            OperationKind::Prepare,
-            request_id,
-            invocation_id,
-            &digest,
-            json!({"launch_config_digest": "forged"}),
-        )
-        .unwrap();
-    assert_eq!(
-        conflict.result.get("status").and_then(|s| s.as_str()),
-        Some("refused"),
-        "a conflicting delivery was not refused: {:?}",
-        conflict.result
-    );
-    assert_eq!(
-        conflict.result.get("reason").and_then(|s| s.as_str()),
-        Some("conflicting_replay")
-    );
+        let conflict = session
+            .issue(
+                "dup:op:1",
+                OperationKind::Prepare,
+                request_id,
+                invocation_id,
+                &digest,
+                json!({"launch_config_digest": "forged"}),
+            )
+            .unwrap();
+        assert_eq!(
+            conflict.result.get("status").and_then(|s| s.as_str()),
+            Some("refused"),
+            "{id}: a conflicting delivery was not refused: {:?}",
+            conflict.result
+        );
+        assert_eq!(
+            conflict.result.get("reason").and_then(|s| s.as_str()),
+            Some("conflicting_replay")
+        );
+    }
 }
 
 /// A hard partition after start: every pass fails with a transport
