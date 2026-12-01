@@ -86,6 +86,34 @@ pub trait RemoteTransport {
         &mut self,
         command: &ExecutorCommandV1,
     ) -> Result<ExecutorReceiptV1, TransportError>;
+
+    /// Deliver the one-Invocation runtime credential over the
+    /// authenticated session (contract §7): a session message, never
+    /// an executor operation — the secret lands only in the endpoint's
+    /// staged file, not in a durable receipt store. Callers deliver
+    /// only after a `prepared` receipt resolves and before the `start`
+    /// operation is issued.
+    fn deliver_credential(
+        &mut self,
+        request_id: &str,
+        invocation_id: &str,
+        launch_config_digest: &str,
+        secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError>;
+}
+
+/// The endpoint's answer to a `credential/1` session delivery
+/// (contract §7): staged into the request's launch, or refused with a
+/// typed reason — a terminal placement verdict, never a retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialDeliveryOutcome {
+    /// The endpoint staged the secret under the bound launch
+    /// configuration.
+    Staged,
+    /// The endpoint refused — the reason names the typed class
+    /// (`request_unknown`, `not_prepared`, `secret_invalid`,
+    /// `secret_oversize`, `unavailable`), never secret material.
+    Refused { reason: String },
 }
 
 /// A session-level fault: the transport broke, or a receipt could not

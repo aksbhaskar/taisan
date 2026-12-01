@@ -102,6 +102,12 @@ pub struct RemoteLaunch<'a> {
     /// "missing, zero, or unsupported required limit refuses
     /// binding" set).
     pub limits: &'a ExecutorLimits,
+    /// The installation's worker boundary declaration (contract §7):
+    /// credential/provider/host names only — the dispatch resolves the
+    /// reference at send time and the declared host set the launch
+    /// config carries. `None` (no configured boundary) reproduces the
+    /// pre-#562 launch shape byte-for-byte.
+    pub worker_egress: Option<&'a crate::boundary::BoundaryConfig>,
     pub now_unix_seconds: i64,
 }
 

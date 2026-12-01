@@ -263,6 +263,37 @@ impl<C: Read + Write> workloop_exec::remote_reconcile::RemoteTransport for Remot
             }
         })
     }
+
+    fn deliver_credential(
+        &mut self,
+        request_id: &str,
+        invocation_id: &str,
+        launch_config_digest: &str,
+        secret: &[u8],
+    ) -> Result<
+        workloop_exec::remote_reconcile::CredentialDeliveryOutcome,
+        workloop_exec::remote_reconcile::TransportError,
+    > {
+        RemoteExecutor::deliver_credential(
+            self,
+            request_id,
+            invocation_id,
+            launch_config_digest,
+            secret,
+        )
+        .map(|ack| {
+            if ack.status == "staged" {
+                workloop_exec::remote_reconcile::CredentialDeliveryOutcome::Staged
+            } else {
+                workloop_exec::remote_reconcile::CredentialDeliveryOutcome::Refused {
+                    reason: ack.reason.unwrap_or_else(|| "refused".into()),
+                }
+            }
+        })
+        .map_err(|e| workloop_exec::remote_reconcile::TransportError {
+            detail: e.to_string(),
+        })
+    }
 }
 
 /// The framed channel over an `ssh` subprocess's stdio — the

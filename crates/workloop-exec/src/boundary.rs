@@ -168,6 +168,15 @@ impl RuntimeBoundary {
         &self.config.relay_exe
     }
 
+    /// The boundary's declared (non-secret) configuration — the remote
+    /// dispatch path reads `credential_ref`, `provider_config`, and
+    /// `model_api_hosts` to declare the same boundary to the endpoint
+    /// (contract §7); it never invokes `ensure`, which would stage
+    /// local files and start a local proxy.
+    pub fn config(&self) -> &BoundaryConfig {
+        &self.config
+    }
+
     /// The content identity the containment gate records: the
     /// credential *reference* (never its value), the provider-config
     /// content digest, and the model-API host set. A change to any of

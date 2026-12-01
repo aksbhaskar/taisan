@@ -85,8 +85,8 @@ configuration.
 The immutable launch configuration contains an installation-configured
 launch-profile ID and digest, an opaque Worker binding digest, the
 read-only or writable workspace grant, sandbox-profile digest, mount grants,
-runtime-credential delivery reference, resource limits, data bounds, and
-deadline. The local Worker adapter configuration holds the Worker argv,
+runtime-credential delivery reference, the declared model-API egress host
+set, resource limits, data bounds, and deadline. The local Worker adapter configuration holds the Worker argv,
 declaration, and runtime identity. Their digest binds them without adding
 runtime-specific types to Core or the executor transport. The configuration
 excludes secret values. The executor rejects a launch whose configuration
@@ -505,7 +505,14 @@ channel bound to the authenticated endpoint and immutable launch
 configuration. The executor stages it in a mode-0600 file and exposes only
 that selected runtime credential to the Worker through the existing
 read-only runtime-auth mount. The executor retains the file only while the
-Invocation may run and removes it after stop proof. Secret values never appear
+Invocation may run: it removes it after stop proof, on a refused or
+proven-not-started start answer, when a `prepared` record's bound deadline
+expires, and when a re-prepare supersedes the prepared set it was bound to.
+The mount and the egress grant are containment mechanisms — a launch whose
+profile carries no sandbox primitive cannot provide either, so it never
+declares the `runtime_auth_delivery` or `worker_model_egress` capabilities
+and refuses a launch carrying those declarations at prepare. Secret values
+never appear
 in argv, request bodies, operation receipts, reports, or logs. Endpoint
 administration credentials, SSH agent sockets, keyrings, and host credentials
 are unavailable inside the Worker.
@@ -517,7 +524,13 @@ branch, PR, review, comment, thread action, or ready transition.
 
 The executor applies the v0.3 mount, PID, network, and credential controls,
 including the mandatory CONNECT proxy that allows only the configured
-model-API hosts. No remote profile may weaken those controls. Review and
+model-API hosts. The host set is governed on both sides: the coordinator's
+launch configuration declares it, the endpoint's configured
+`worker_model_api_hosts` allowlist must contain it, and a declared host
+outside the endpoint allowlist refuses the request at prepare with
+`capability_missing`. Granted egress is containment-only — a launch whose
+profile carries no sandbox primitive never mounts the proxy. No remote
+profile may weaken those controls. Review and
 invariant-check workspaces are enforced read-only at the executor filesystem
 boundary. A Worker declaration or request flag alone does not prove that a
 workspace is read-only. Preflight refuses dispatch if the selected

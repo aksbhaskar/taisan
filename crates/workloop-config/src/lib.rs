@@ -997,7 +997,7 @@ impl Installation {
         let mut model_api_hosts = Vec::new();
         for entry in &self.worker_model_api_hosts {
             let host = entry.trim().to_lowercase();
-            if !crate::profile::is_bare_host_name(&host) {
+            if !workloop_core::executor::is_bare_host_name(&host) {
                 return Err(format!(
                     "installation worker_model_api_hosts: '{entry}' is not a bare host name"
                 ));
@@ -1062,7 +1062,7 @@ impl Installation {
         let mut allowlist = Vec::new();
         for entry in &self.verification_egress_allowlist {
             let host = entry.trim().to_lowercase();
-            if !crate::profile::is_bare_host_name(&host) {
+            if !workloop_core::executor::is_bare_host_name(&host) {
                 return Err(format!(
                     "installation verification_egress_allowlist: '{entry}' is not a bare host name"
                 ));
@@ -1257,7 +1257,7 @@ impl Installation {
             check_dispatch_token("placement.endpoint.endpoint_id", &section.endpoint_id, 256)?
                 .to_string();
         let host = section.host.trim().to_lowercase();
-        if !crate::profile::is_bare_host_name(&host) {
+        if !workloop_core::executor::is_bare_host_name(&host) {
             return Err("installation placement.endpoint.host: is not a bare host name".into());
         }
         if section.port == 0 {

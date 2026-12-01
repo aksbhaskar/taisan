@@ -3065,6 +3065,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             profile_id: self.isolation_profile.id,
             deadline_unix_ms,
             limits: &self.remote_limits,
+            worker_egress: self.runtime_boundary.as_ref().map(|b| b.config()),
             now_unix_seconds,
         };
         match port.dispatch(store, request, &invocation_id, &body, &launch) {

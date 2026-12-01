@@ -33,14 +33,19 @@ const BASE_CAPABILITIES: &[&str] = &[
     "runtime_deadline",
     "bounded_output",
     "bounded_storage",
-    "runtime_auth_delivery",
 ];
 
 /// Capabilities declared only when the configured profile carries a
 /// sandbox primitive — the honest report the AC requires: an
 /// uncontained profile never claims namespace or read-only
-/// enforcement.
-const CONTAINED_CAPABILITIES: &[&str] = &["containment_namespaces", "workspace_read_only"];
+/// enforcement, and it cannot mount a staged runtime credential
+/// either (the mount is a containment mechanism), so
+/// `runtime_auth_delivery` lives here as well.
+const CONTAINED_CAPABILITIES: &[&str] = &[
+    "containment_namespaces",
+    "workspace_read_only",
+    "runtime_auth_delivery",
+];
 
 /// The verification capability, declared only when the endpoint is
 /// configured with a verifier (`#383`): an endpoint without
@@ -48,6 +53,15 @@ const CONTAINED_CAPABILITIES: &[&str] = &["containment_namespaces", "workspace_r
 /// receives refuses `capability_missing` — the same honesty rule the
 /// contained set follows.
 const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
+
+/// Worker model-API egress (contract §7), declared only when the
+/// endpoint is configured with a worker egress allowlist AND the
+/// profile carries a sandbox primitive — the proxy socket mount and
+/// the relay wrap are containment mechanisms, so an uncontained
+/// endpoint never claims egress it cannot grant, and a launch
+/// declaring hosts it does not allow refuses `capability_missing`
+/// at prepare.
+const WORKER_EGRESS_CAPABILITIES: &[&str] = &["worker_model_egress"];
 
 /// The executor service: one configured endpoint identity, one
 /// incarnation, one execution slot, a durable receipt store.
@@ -109,6 +123,7 @@ impl ExecutorService {
         config: EndpointConfig,
         port: std::sync::Arc<dyn ProcessControlPort + Send + Sync>,
     ) -> Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
         let profile = config.profile().expect("profile resolves");
         let state = EndpointState::open(config.state_root.clone()).map_err(|e| e.to_string())?;
         let endpoint_credential = config.endpoint_credential().map_err(|e| e.to_string())?;
@@ -160,21 +175,30 @@ impl ExecutorService {
         &self.endpoint_identity_digest
     }
 
+    /// Whether the configured profile carries a sandbox primitive —
+    /// the one fact the contained-capability set and the §7 boundary
+    /// gates share.
+    fn contained(&self) -> bool {
+        self.config
+            .profile()
+            .map(|p| p.sandbox_primitive.is_some())
+            .unwrap_or(false)
+    }
+
     /// The capabilities this endpoint honestly declares: the base
     /// enforced set plus the contained set only when the configured
     /// profile carries a sandbox primitive.
     pub fn declared_capabilities(&self) -> Vec<String> {
         let mut caps: Vec<String> = BASE_CAPABILITIES.iter().map(|s| s.to_string()).collect();
-        if self
-            .config
-            .profile()
-            .map(|p| p.sandbox_primitive.is_some())
-            .unwrap_or(false)
-        {
+        let contained = self.contained();
+        if contained {
             caps.extend(CONTAINED_CAPABILITIES.iter().map(|s| s.to_string()));
         }
         if self.config.verification.is_some() {
             caps.extend(VERIFICATION_CAPABILITIES.iter().map(|s| s.to_string()));
+        }
+        if contained && !self.config.worker_model_api_hosts.is_empty() {
+            caps.extend(WORKER_EGRESS_CAPABILITIES.iter().map(|s| s.to_string()));
         }
         caps
     }
@@ -777,6 +801,81 @@ impl ExecutorService {
             }
         }
 
+        // The §7 worker egress declaration: a worker launch's declared
+        // model-API hosts must live inside the endpoint's configured
+        // allowlist — an unlisted host refuses the whole request, never
+        // degrades to a no-egress launch silently. Verify tasks declare
+        // their own separately governed egress_hosts and never carry
+        // this member.
+        if task_kind == "worker" {
+            // The runtime-auth mount is a containment mechanism — a
+            // mount declaration on an uncontained profile is a launch
+            // the endpoint can never honor, so it refuses at prepare
+            // with the same `capability_missing` the required-capability
+            // check uses, never at start after the inputs are staged.
+            if runtime_auth_mount && !self.contained() {
+                return json!({
+                    "status": "refused",
+                    "reason": "capability_missing",
+                    "diagnostic": "runtime_auth_mount requires a contained profile",
+                });
+            }
+            let declared_hosts: Vec<String> = match launch_config.get("model_api_hosts") {
+                None => Vec::new(),
+                Some(serde_json::Value::Array(a)) => {
+                    // A non-string element is a malformed declaration —
+                    // refuse it rather than silently narrowing the set
+                    // the endpoint enforces.
+                    let mut hosts = Vec::with_capacity(a.len());
+                    for v in a {
+                        match v.as_str() {
+                            Some(host) => hosts.push(host.to_string()),
+                            None => {
+                                return json!({
+                                    "status": "refused",
+                                    "reason": "input_invalid",
+                                    "diagnostic": "launch_config.model_api_hosts carries a non-string element",
+                                });
+                            }
+                        }
+                    }
+                    hosts
+                }
+                Some(_) => {
+                    return json!({
+                        "status": "refused",
+                        "reason": "input_invalid",
+                        "diagnostic": "launch_config.model_api_hosts is not a string array",
+                    });
+                }
+            };
+            let unlisted: Vec<&String> = declared_hosts
+                .iter()
+                .filter(|h| !self.config.worker_model_api_hosts.contains(h))
+                .collect();
+            if !unlisted.is_empty() {
+                return json!({
+                    "status": "refused",
+                    "reason": "capability_missing",
+                    "diagnostic": format!(
+                        "worker launch declares model-API hosts outside the endpoint allowlist: {unlisted:?}"
+                    ),
+                });
+            }
+            // Declared hosts grant egress only through the proxy —
+            // a containment mechanism — so a host declaration on an
+            // uncontained profile refuses at prepare, the same class
+            // the unlisted-host gate uses, never a launch that would
+            // fail at start.
+            if !declared_hosts.is_empty() && !self.contained() {
+                return json!({
+                    "status": "refused",
+                    "reason": "capability_missing",
+                    "diagnostic": "worker launch declares model-API egress hosts but the launch is uncontained",
+                });
+            }
+        }
+
         let record = RequestRecord {
             installation_id: command.installation_id.clone(),
             endpoint_id: command.endpoint_id.clone(),
@@ -837,9 +936,19 @@ impl ExecutorService {
         };
         let payload = &command.payload;
         let payload_str = |k: &str| payload.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+        // A terminal start answer releases the staged runtime
+        // credential: the durable refusal or the proven-absent launch
+        // means this request can never consume the staged secret
+        // (re-delivery re-stages idempotently while `prepared`), so
+        // the file's retention ends with the answer — never waiting
+        // on a stop proof that requires a process record. The
+        // `incarnation_mismatch` refusal is the exception: the bound
+        // incarnation may still arrive and legitimately mount it.
+        let release_staged = |record: &RequestRecord| self.runner.release_credential(record);
         if payload_str("prepared_id") != record.prepared_id
             || payload_str("launch_config_digest") != record.launch_config_digest
         {
+            release_staged(&record);
             return json!({
                 "status": "refused",
                 "reason": "request_identity_mismatch",
@@ -858,6 +967,7 @@ impl ExecutorService {
             .flatten()
             .is_some()
         {
+            release_staged(&record);
             return json!({
                 "status": "refused",
                 "reason": "request_identity_mismatch",
@@ -903,6 +1013,7 @@ impl ExecutorService {
                     .iter()
                     .any(|r| r.request_id != record.request_id && r.is_live()) =>
             {
+                release_staged(&record);
                 return json!({
                     "status": "refused",
                     "reason": "limit_exceeded",
@@ -911,6 +1022,7 @@ impl ExecutorService {
             }
             Ok(_) => {}
             Err(e) => {
+                release_staged(&record);
                 return json!({
                     "status": "refused",
                     "reason": "unavailable",
@@ -952,7 +1064,10 @@ impl ExecutorService {
                 // Durable proof no process exists — the request stays
                 // prepared-but-fenced; the coordinator decides the next
                 // step with typed evidence. The start intent releases
-                // with the same durability the answer claims.
+                // with the same durability the answer claims, and the
+                // staged credential's retention ends with it: no
+                // process can ever consume the mount now.
+                release_staged(&record);
                 record.state = "prepared".into();
                 if let Err(e) = self.state.put_request(&record) {
                     return json!({

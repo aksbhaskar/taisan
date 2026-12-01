@@ -463,18 +463,40 @@ scope of #386. What changes:
 | Coordinator `allowed_effects` | `host_write: false` | per policy |
 | Endpoint `worker_argv` | fixture worker | `taisan-worker-claude` |
 | Endpoint `isolation_profile_id` | `taisan-reference-v0.1` | `taisan-reference-v0.1` (unchanged) |
+| Endpoint `worker_model_api_hosts` | absent | `["api.anthropic.com"]` — the launch's declared hosts must be a subset |
 | Selector | `propose --snapshot` / omitted | `public-issue-selector` via `[intake.selector]` |
 
-**Known limit, stated plainly:** the shipped coordinator driver builds
-every remote launch with `runtime_auth_mount: false` — no runtime/model
-credential is ever staged for a remote Worker. The `credential/1`
-delivery operation and the endpoint's staged-runtime-auth machinery
-exist and are covered by the transport contract, but no shipped code
-path mints a launch declaring the mount. Consequence: a remote
-`taisan-worker-claude` Invocation launches and reports honestly, but
-the `claude` runtime cannot authenticate — remote real-model work is
-not achievable on this revision. The smoke's remote rows (coding,
-review under containment) are the verifiable v0.4 surface.
+**The §7 boundary path (#562):** when the coordinator's worker egress
+is configured, a remote launch declares `runtime_auth_mount: true` and
+the `model_api_hosts` set in its launch configuration. The coordinator
+resolves `worker_credential_ref` at dispatch and delivers the secret
+as a `credential/1` session message between `prepare` and `start`; the
+endpoint stages it mode-0600 bound to `launch_config_digest` and
+mounts it read-only — the secret never enters argv, receipts, or logs.
+The provider contract (`taisan.worker.bindings/1`) crosses as a
+digested `provider` prepare item and is re-validated endpoint-side at
+launch. Declared hosts must be a subset of the endpoint's
+`worker_model_api_hosts` allowlist — an unlisted host refuses at
+prepare with `capability_missing`, and the `worker_model_egress`
+capability is only declared when the allowlist is configured and the
+profile carries a sandbox primitive. A granted launch gets a
+per-Invocation CONNECT proxy plus the in-sandbox `__sandbox-relay`;
+egress and the runtime-auth mount are containment mechanisms — a
+profile without a sandbox primitive refuses a launch declaring either
+at prepare with `capability_missing`. Deploy-time requirements on the
+endpoint host:
+the `taisan-worker-claude` binary and the `claude` runtime must be
+present, and the endpoint's `worker_model_api_hosts` must list the
+model API host the runtime calls.
+
+Preflight the boundary as a pair before relying on it: a partially
+configured boundary fails closed, but at prepare time, not at install
+time. `worker_credential_ref` without a contained endpoint profile, or
+declared hosts the endpoint's `worker_model_api_hosts` does not list,
+both refuse `capability_missing` at prepare — so check the endpoint
+profile carries a sandbox primitive and the allowlists line up on both
+sides. Hosts-only configuration (egress without a runtime credential)
+is legal: `runtime_auth_mount` simply stays false.
 
 ## 9. Pointing at a second Linux machine
 

@@ -47,7 +47,7 @@ use workloop_exec::remote_dispatch::RemoteDispatchError;
 use workloop_exec::remote_driver::{
     ProtocolDriver, RemoteSessionFactory, RemoteSweepEnv, drive_remote,
 };
-use workloop_exec::remote_reconcile::{RemoteTransport, TransportError};
+use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
 use workloop_exec::request_v2::{InvariantSetConfig, V2BudgetBounds, V2Dispatch};
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_exec::workspace::RepositorySource;
@@ -397,6 +397,16 @@ impl RemoteTransport for ScriptedTransport {
                 detail: "scripted transport fault".into(),
             }),
         }
+    }
+
+    fn deliver_credential(
+        &mut self,
+        _request_id: &str,
+        _invocation_id: &str,
+        _launch_config_digest: &str,
+        _secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        Ok(CredentialDeliveryOutcome::Staged)
     }
 }
 

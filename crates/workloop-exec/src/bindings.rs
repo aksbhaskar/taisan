@@ -59,6 +59,14 @@ const MAX_FIELD_CHARS: usize = 1024;
 ///   (`docs/runtime-bindings.md`); under containment the override can
 ///   never widen egress past the supervisor's CONNECT allowlist.
 pub fn validate(path: &Path, credential_bytes: Option<&[u8]>) -> Result<(), String> {
+    load(path, credential_bytes).map(|_| ())
+}
+
+/// `validate` plus the validated document bytes: the caller that
+/// exports or mounts the contract uses exactly the bytes the
+/// descriptor-level validation proved — a stat-then-reread gap can
+/// never stage a different document than the one checked.
+pub fn load(path: &Path, credential_bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let metadata =
         std::fs::symlink_metadata(path).map_err(|e| format!("provider_config.unreadable: {e}"))?;
     if !metadata.is_file() {
@@ -125,7 +133,7 @@ pub fn validate(path: &Path, credential_bytes: Option<&[u8]>) -> Result<(), Stri
             );
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// Read the contract document through an already-open descriptor.

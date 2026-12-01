@@ -379,9 +379,13 @@ impl Runner {
             .map_err(|e| Refusal::new("unavailable", e.to_string()))?;
 
         let mut request_seen = false;
+        let mut provider_seen = false;
         let mut manifest_entries: Vec<serde_json::Value> = Vec::new();
         for item in items {
-            if !matches!(item.dest.as_str(), "request" | "input" | "workspace") {
+            if !matches!(
+                item.dest.as_str(),
+                "request" | "input" | "workspace" | "provider"
+            ) {
                 return Err(Refusal::new(
                     "input_invalid",
                     format!(
@@ -430,6 +434,19 @@ impl Runner {
                         ));
                     }
                     staging.join("input").join(&item.path)
+                }
+                "provider" => {
+                    if provider_seen {
+                        return Err(Refusal::new(
+                            "input_invalid",
+                            "duplicate provider contract item",
+                        ));
+                    }
+                    // The provider contract stages at a fixed name —
+                    // its declared path is never consulted, so nothing
+                    // submitted can steer the mount source.
+                    provider_seen = true;
+                    staging.join("provider-config")
                 }
                 _ => {
                     if !path_is_safe(&item.path) {
@@ -517,9 +534,10 @@ impl Runner {
         self.request_dir(record).join("runtime-auth").is_file()
     }
 
-    /// Remove the staged credential — after stop proof the file's
-    /// retention ends (contract §7).
-    fn release_credential(&self, record: &RequestRecord) {
+    /// Remove the staged credential — after stop proof, and on every
+    /// terminal not-started answer the file's retention ends
+    /// (contract §7).
+    pub(crate) fn release_credential(&self, record: &RequestRecord) {
         let _ = std::fs::remove_file(self.request_dir(record).join("runtime-auth"));
     }
 
@@ -678,6 +696,108 @@ impl Runner {
             }
         }
 
+        // --- §7 worker egress: declared-host CONNECT proxy ------------
+        // Declared model-API hosts grant egress only through the
+        // proxy — declared hosts on an uncontained launch refuse, the
+        // same refusal the verify egress applies. The proxy serves
+        // the declaration probe and the launch alike: both mount the
+        // same boundary (the coordinator-side `contained_exec` fills
+        // the grant for probes and launches the same way).
+        let declared_hosts: Vec<String> = record
+            .launch_config_body
+            .get("model_api_hosts")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let proxy = if declared_hosts.is_empty() {
+            None
+        } else {
+            if !matches!(gate, containment::Gate::Ready { .. }) {
+                return LaunchOutcome::KnownNotStarted {
+                    code: "capability_missing",
+                    detail: "worker launch declares model-API egress hosts but the launch is uncontained".into(),
+                };
+            }
+            let sock_tag = &sha256_hex("worker-egress", record.request_id.as_bytes())[..16];
+            let egress_dir = self.state.root().join("egress");
+            // Proxy setup is pre-spawn machinery — its failure proves
+            // no Worker exists, so the answer is `known_not_started`,
+            // never the `live_unknown` fence that would hold the
+            // execution slot for a launch that cannot have happened.
+            let sock_dir = match workloop_exec::egress::socket_dir(&egress_dir) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    return LaunchOutcome::KnownNotStarted {
+                        code: "unavailable",
+                        detail: format!("worker.egress_unavailable: {e}"),
+                    };
+                }
+            };
+            let sock = sock_dir.join(format!("worker-{sock_tag}.sock"));
+            let evidence = egress_dir.join(format!("worker-{sock_tag}-egress.jsonl"));
+            match workloop_exec::egress::ConnectProxy::start(&sock, declared_hosts, &evidence) {
+                Ok(proxy) => Some(proxy),
+                Err(e) => {
+                    return LaunchOutcome::KnownNotStarted {
+                        code: "unavailable",
+                        detail: format!("worker.egress_unavailable: {e}"),
+                    };
+                }
+            }
+        };
+        let proxy_sock = proxy.as_ref().map(|p| p.sock_path().to_path_buf());
+        // The relay executable is the executor binary's own
+        // `__sandbox-relay` — bound read-only like every argv path.
+        let relay_exe = if proxy.is_some() {
+            match std::env::current_exe() {
+                Ok(exe) if exe.is_absolute() && exe.exists() => Some(exe),
+                _ => {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::KnownNotStarted {
+                        code: "unavailable",
+                        detail: "worker.egress_unavailable: no sandbox relay executable".into(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        // The staged provider contract, when one was staged —
+        // re-validated at launch against the staged credential the
+        // same way the coordinator-side boundary validates every
+        // grant (a staged credential makes the containment check
+        // meaningful; without one the check is structural).
+        let provider_config = {
+            let path = prepared.join("provider-config");
+            if path.is_file() {
+                let staged_secret = if record.runtime_auth_mount {
+                    std::fs::read(dir.join("runtime-auth")).ok()
+                } else {
+                    None
+                };
+                match workloop_exec::bindings::validate(&path, staged_secret.as_deref()) {
+                    Ok(()) => Some(path),
+                    Err(why) => {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
+                        return LaunchOutcome::KnownNotStarted {
+                            code: "input_invalid",
+                            detail: format!("provider contract refused: {why}"),
+                        };
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
         // --- Worker declaration: unchanged `describe` contract --------
         let declaration = match &gate {
             containment::Gate::Uncontained => {
@@ -699,6 +819,16 @@ impl Runner {
             containment::Gate::Ready { primitive, worker } => {
                 let gitconfig = scratch.join("gitconfig");
                 let describe_argv = adapter::describe_argv(&self.worker_argv);
+                let mut extra_binds = containment::extra_binds(&describe_argv, worker.as_deref());
+                // A granted proxy runs its relay as the sandbox init —
+                // the same wrap the launch gets, so the declaration
+                // observes the boundary the run will.
+                let describe_exec = if let Some(exe) = &relay_exe {
+                    extra_binds.push(exe.clone());
+                    containment::relay_wrapped(&describe_argv, exe)
+                } else {
+                    describe_argv.clone()
+                };
                 let plan = containment::MountPlan {
                     workspace: Some((workspace.clone(), true)),
                     request: None,
@@ -706,20 +836,25 @@ impl Runner {
                     out: None,
                     gitconfig: Some(gitconfig),
                     runtime_auth: None,
-                    provider_config: None,
-                    proxy_sock: None,
+                    provider_config: provider_config.clone(),
+                    proxy_sock: proxy_sock.clone(),
                     toolchain: None,
                     caches: vec![],
                     ca_bundles: containment::ca_trust_binds(&self.profile),
-                    extra_binds: containment::extra_binds(&describe_argv, worker.as_deref()),
+                    extra_binds,
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
                     mask_roots: vec![self.state.root().to_path_buf()],
                     masked_files: vec![],
                 };
-                let outer = containment::bwrap_args(primitive, &plan, &describe_argv, "/workspace");
-                let contained = containment::contained_env(&env, None);
+                let outer = containment::bwrap_args(primitive, &plan, &describe_exec, "/workspace");
+                let contained = containment::contained_env(
+                    &env,
+                    proxy_sock
+                        .is_some()
+                        .then_some(workloop_exec::egress::RELAY_PROXY_URL),
+                );
                 match adapter::observe_worker_declaration_v2_with_argv(
                     &PortRef(self.port.as_ref()),
                     &outer,
@@ -728,6 +863,9 @@ impl Runner {
                 ) {
                     Ok((_, surface)) => surface,
                     Err(why) => {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
                         return LaunchOutcome::KnownNotStarted {
                             code: "input_invalid",
                             detail: format!("worker declaration unavailable: {why}"),
@@ -741,6 +879,9 @@ impl Runner {
         // configuration pinned — a drifted adapter is a configuration
         // refusal, never a quiet substitution.
         if let Err(detail) = self.check_worker_binding(record, &declaration) {
+            if let Some(proxy) = proxy {
+                proxy.shutdown();
+            }
             return LaunchOutcome::KnownNotStarted {
                 code: "configuration_mismatch",
                 detail,
@@ -769,6 +910,17 @@ impl Runner {
                     containment::SANDBOX_OUT.into(),
                 ]);
                 let input_dir = dir.join("prepared/input");
+                let mut extra_binds = containment::extra_binds(&inner, worker.as_deref());
+                // A granted proxy runs its relay as the sandbox init —
+                // the worker argv never sees the socket path; the
+                // contained environment points HTTPS_PROXY at the
+                // relay.
+                let exec_argv = if let Some(exe) = &relay_exe {
+                    extra_binds.push(exe.clone());
+                    containment::relay_wrapped(&inner, exe)
+                } else {
+                    inner.clone()
+                };
                 let plan = containment::MountPlan {
                     workspace: Some((workspace.clone(), record.workspace_grant == "read_only")),
                     request: Some(self.prepared_request(record)),
@@ -780,12 +932,12 @@ impl Runner {
                     } else {
                         None
                     },
-                    provider_config: None,
-                    proxy_sock: None,
+                    provider_config: provider_config.clone(),
+                    proxy_sock: proxy_sock.clone(),
                     toolchain: None,
                     caches: vec![],
                     ca_bundles: containment::ca_trust_binds(&self.profile),
-                    extra_binds: containment::extra_binds(&inner, worker.as_deref()),
+                    extra_binds,
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
@@ -793,14 +945,22 @@ impl Runner {
                     masked_files: vec![],
                 };
                 if let Some(reason) = containment::plan_denial(&plan) {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
                     return LaunchOutcome::KnownNotStarted {
                         code: "capability_missing",
                         detail: format!("mount plan denied: {reason}"),
                     };
                 }
                 (
-                    containment::bwrap_args(primitive, &plan, &inner, "/workspace"),
-                    containment::contained_env(&env, None),
+                    containment::bwrap_args(primitive, &plan, &exec_argv, "/workspace"),
+                    containment::contained_env(
+                        &env,
+                        proxy_sock
+                            .is_some()
+                            .then_some(workloop_exec::egress::RELAY_PROXY_URL),
+                    ),
                     workspace.clone(),
                 )
             }
@@ -835,24 +995,46 @@ impl Runner {
                     local_deadline_unix_ms: local_deadline_ms,
                 };
                 if let Err(e) = self.state.put_process(&record.request_id, &process) {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
                     return LaunchOutcome::Unknown {
                         code: "process_identity_unavailable",
                         detail: format!("process identity could not be recorded: {e}"),
                     };
+                }
+                // The declared-host grant lives exactly as long as the
+                // worker it serves: held in-memory until stop proof
+                // releases it.
+                if let Some(proxy) = proxy {
+                    self.egress_proxies
+                        .lock()
+                        .expect("egress proxy lock")
+                        .insert(record.request_id.clone(), proxy);
                 }
                 LaunchOutcome::Started {
                     evidence_ref,
                     identity_digest,
                 }
             }
-            Err(SpawnError::Refused { reason }) => LaunchOutcome::KnownNotStarted {
-                code: "known_not_started",
-                detail: format!("spawn refused: {reason}"),
-            },
-            Err(SpawnError::Unknown { reason, .. }) => LaunchOutcome::Unknown {
-                code: "process_identity_unavailable",
-                detail: format!("spawn outcome unknown: {reason}"),
-            },
+            Err(SpawnError::Refused { reason }) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown();
+                }
+                LaunchOutcome::KnownNotStarted {
+                    code: "known_not_started",
+                    detail: format!("spawn refused: {reason}"),
+                }
+            }
+            Err(SpawnError::Unknown { reason, .. }) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown();
+                }
+                LaunchOutcome::Unknown {
+                    code: "process_identity_unavailable",
+                    detail: format!("spawn outcome unknown: {reason}"),
+                }
+            }
         }
     }
 
@@ -1803,7 +1985,19 @@ impl Runner {
             return;
         };
         for record in requests {
-            if !record.is_live() || record.bound_incarnation_id != current_incarnation {
+            if record.bound_incarnation_id != current_incarnation {
+                continue;
+            }
+            // A `prepared` request whose bound deadline already passed
+            // can never launch — `launch` refuses it the same
+            // `limit_exceeded` — so its staged credential's retention
+            // ends here instead of lingering for an acknowledgement
+            // that may never arrive.
+            if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
+                self.release_credential(&record);
+                continue;
+            }
+            if !record.is_live() {
                 continue;
             }
             let Ok(Some(process)) = self.state.process(&record.request_id) else {
@@ -2097,10 +2291,16 @@ impl Runner {
     /// own in-flight input — never a foreign one — so re-staging is
     /// the repair, not a reset.
     pub fn clear_torn_prepare(&self, request_id: &str) {
-        let prepared = self.state.request_path(request_id).join("prepared");
+        let dir = self.state.request_path(request_id);
+        let prepared = dir.join("prepared");
         if prepared.is_dir() {
             let _ = std::fs::remove_dir_all(&prepared);
         }
+        // A fresh prepared set invalidates the staged credential too:
+        // it was delivered bound to the launch identity being replaced,
+        // so it never rides into a launch under a different digest —
+        // delivery re-stages under the new prepared set.
+        let _ = std::fs::remove_file(dir.join("runtime-auth"));
     }
 
     // -----------------------------------------------------------------

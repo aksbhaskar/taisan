@@ -27,6 +27,7 @@ use workloop_exec::adapter::WorkerDeclaration;
 use workloop_exec::scripted::{ScriptedProcessControl, SpawnPlan};
 use workloop_exec::self_effect;
 use workloop_executor::adapter::RemoteExecutor;
+use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::service::ExecutorService;
 use workloop_executor::state::EndpointState;
@@ -117,6 +118,7 @@ fn endpoint_config(dir: &Path) -> EndpointConfig {
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
         verification: None,
+        worker_model_api_hosts: Vec::new(),
     }
 }
 
@@ -142,6 +144,30 @@ fn fixture(name: &str) -> Fixture {
     let dir = test_dir(name);
     write_credentials(&dir);
     let config = endpoint_config(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    Fixture {
+        service,
+        port,
+        _dir: dir,
+        state,
+    }
+}
+
+/// A fixture endpoint carrying a worker model-API egress allowlist —
+/// the §7 governance surface (`worker_model_egress` capability +
+/// the prepare-time subset gate).
+fn egress_fixture(name: &str, hosts: &[&str]) -> Fixture {
+    let dir = test_dir(name);
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.worker_model_api_hosts = hosts.iter().map(|s| s.to_string()).collect();
     let port = ScriptedProcessControl::new();
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
@@ -800,6 +826,188 @@ fn read_only_grant_without_containment_is_refused() {
     assert_eq!(receipt.result["reason"], "capability_missing");
 }
 
+// ---------------------------------------------------------------------
+// §7 worker boundary: model-API egress governance + provider staging
+// ---------------------------------------------------------------------
+
+/// The `worker_model_egress` capability is honest: declared only when
+/// the endpoint configures a model-API allowlist AND the profile can
+/// contain the proxy mount — an empty allowlist denies every Worker
+/// egress declaration, and an allowlisted but uncontained endpoint
+/// still cannot claim the grant.
+#[test]
+fn worker_model_egress_capability_is_honest() {
+    let fx = fixture("egress-honesty-off");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "worker_model_egress"),
+        "no allowlist, no egress capability"
+    );
+    // The fixture profile carries no sandbox primitive: the allowlist
+    // alone can never produce the proxy-mounted grant the capability
+    // names, so it stays undeclared.
+    let fx = egress_fixture("egress-honesty-on", &["api.model.example"]);
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "worker_model_egress"),
+        "an uncontained endpoint never claims worker egress"
+    );
+}
+
+/// A malformed worker model-API allowlist fails config validation at
+/// boot — the endpoint never runs a gate whose own rule set it could
+/// not parse (bare lowercase hosts, sorted and deduplicated).
+#[test]
+fn a_malformed_worker_model_api_allowlist_fails_boot() {
+    let dir = test_dir("worker-egress-bad-allowlist");
+    write_credentials(&dir);
+    // Entries the CONNECT proxy could only ever deny — a port, a
+    // scheme, a path, a wildcard, an unsorted set — refuse at the load
+    // boundary, never as allowlist members that can match nothing.
+    for hosts in [
+        vec!["api.example:443"],
+        vec!["https://api.example"],
+        vec!["api.example/path"],
+        vec!["*.api.example"],
+        vec!["b.example", "a.example"],
+    ] {
+        let mut config = endpoint_config(&dir);
+        config.worker_model_api_hosts = hosts.iter().map(|s| s.to_string()).collect();
+        let port = ScriptedProcessControl::new();
+        match ExecutorService::boot_with_port(config, Arc::new(port)) {
+            Err(e) => assert!(
+                e.contains("worker model-API host"),
+                "unexpected error for {hosts:?}: {e}"
+            ),
+            Ok(_) => panic!("allowlist {hosts:?} must refuse boot"),
+        }
+    }
+}
+
+/// A worker launch's declared model-API hosts must live inside the
+/// endpoint's configured allowlist — an unlisted host refuses the
+/// whole request at prepare, never degrades to a no-egress launch.
+#[test]
+fn a_worker_launch_refuses_unlisted_model_api_hosts() {
+    let fx = egress_fixture("worker-egress-unlisted", &["api.model.example"]);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["model_api_hosts"] = json!(["unlisted.example"]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// An allowlisted declaration still refuses on an uncontained
+/// endpoint: the egress grant is a containment mechanism, so the
+/// subset gate passing cannot produce a launch — the prepare answers
+/// `capability_missing`, and `worker_model_egress` is absent from the
+/// honest capability set.
+#[test]
+fn a_worker_launch_inside_the_allowlist_still_refuses_uncontained() {
+    let fx = egress_fixture("worker-egress-ok", &["api.model.example"]);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["model_api_hosts"] = json!(["api.model.example"]);
+    config["required_capabilities"] = json!(["worker_model_egress"]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "worker_model_egress"),
+        "an uncontained endpoint never claims worker egress"
+    );
+}
+
+/// A non-string `model_api_hosts` element is a malformed declaration,
+/// not a narrowed one — the prepare refuses `input_invalid` instead of
+/// silently dropping the element the endpoint was asked to enforce.
+#[test]
+fn a_worker_launch_refuses_a_non_string_model_api_host() {
+    let fx = egress_fixture("worker-egress-non-string", &["api.model.example"]);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["model_api_hosts"] = json!(["api.model.example", 7]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// Declared model-API egress requires containment: on an endpoint
+/// whose profile carries no sandbox primitive a launch naming hosts
+/// refuses at prepare `capability_missing` — the proxy mount is a
+/// containment mechanism, never an uncontained grant, so the refusal
+/// lands before any input is staged.
+#[test]
+fn model_api_egress_without_containment_refuses_at_prepare() {
+    let fx = egress_fixture("worker-egress-uncontained", &["api.model.example"]);
+    let deadline = now_seconds() + 3600;
+    let mut config = launch_config(deadline);
+    config["model_api_hosts"] = json!(["api.model.example"]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// A `provider`-destined prepare item stages at the fixed
+/// `provider-config` name — the declared path is never consulted, and
+/// at most one such item may cross.
+#[test]
+fn a_provider_item_stages_at_the_fixed_name() {
+    let fx = fixture("provider-stage");
+    let config = launch_config(now_seconds() + 3600);
+    let mut payload = prepare_payload(&config);
+    let doc = br#"{"format_version":"taisan.worker.bindings/1","model":"model-a"}"#;
+    payload["items"].as_array_mut().unwrap().push(json!({
+        "item_id": "provider-config",
+        "dest": "provider",
+        "path": "anything/at/all",
+        "digest": item_content_digest(doc),
+        "bytes": doc.len(),
+        "data_b64": workloop_executor::auth::base64_nopad_encode(doc),
+    }));
+    let receipt =
+        issue(&fx.service, "op-prepare", OperationKind::Prepare, payload).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    assert_eq!(
+        std::fs::read(
+            fx.state
+                .request_path(REQUEST_ID)
+                .join("prepared/provider-config")
+        )
+        .expect("provider contract staged at the fixed name"),
+        doc
+    );
+}
+
 #[test]
 fn foreign_endpoint_identity_is_refused() {
     let fx = fixture("identity");
@@ -1167,9 +1375,10 @@ fn credential_delivery_stages_and_binds() {
     let mut adapter =
         RemoteExecutor::connect(client, &coordinator_binding(), now_ms()).expect("session");
 
-    // A launch requiring the staged credential.
+    // A prepared request the credential binds to — staging is bound
+    // to the launch-config digest, independent of the mount flag.
     let mut config_json = launch_config(now_seconds() + 3600);
-    config_json["runtime_auth_mount"] = json!(true);
+    config_json["runtime_auth_mount"] = json!(false);
     let receipt = adapter
         .issue(
             "op-prepare",
@@ -1214,6 +1423,154 @@ fn credential_delivery_stages_and_binds() {
 
     drop(adapter);
     served.join().expect("session ended").expect("stream");
+}
+
+/// An uncontained endpoint refuses `runtime_auth_mount` at prepare —
+/// the mount is a containment mechanism the profile cannot provide —
+/// and never advertises `runtime_auth_delivery` in its honest
+/// capability set.
+#[test]
+fn an_uncontained_endpoint_refuses_runtime_auth_at_prepare() {
+    let fx = fixture("uncontained-runtime-auth");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "runtime_auth_delivery"),
+        "an uncontained endpoint never claims runtime-auth delivery"
+    );
+    let mut config = launch_config(now_seconds() + 3600);
+    config["runtime_auth_mount"] = json!(true);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// The staged `runtime-auth` file's retention ends with the terminal
+/// answer, not with a stop proof that requires a process record: a
+/// refused start, a proven-not-started start, and a `prepared` record
+/// whose bound deadline has passed each drop the file.
+#[test]
+fn staged_credentials_are_removed_after_start_refusal_or_prepare_expiry() {
+    // (a) A refused start — the durable answer is terminal for the
+    // request, so the staged secret's retention ends with it.
+    let fx = fixture("cred-refused-start");
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = fx.state.request_path(REQUEST_ID).join("runtime-auth");
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    assert!(staged.is_file(), "the credential is staged");
+
+    let receipt = issue(
+        &fx.service,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": "prep-wrong",
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert!(
+        !staged.exists(),
+        "a refused start releases the staged credential"
+    );
+
+    // (b) A start that can prove no process exists releases the same
+    // way — here a staged provider contract the launch's re-validation
+    // refuses, a `known_not_started` independent of the deadline sweep.
+    let fx = fixture("cred-not-started");
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let mut payload = prepare_payload(&config);
+    let doc = b"not-a-bindings-document";
+    payload["items"].as_array_mut().unwrap().push(json!({
+        "item_id": "provider-config",
+        "dest": "provider",
+        "path": "provider-config",
+        "digest": item_content_digest(doc),
+        "bytes": doc.len(),
+        "data_b64": workloop_executor::auth::base64_nopad_encode(doc),
+    }));
+    let receipt =
+        issue(&fx.service, "op-prepare", OperationKind::Prepare, payload).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = fx.state.request_path(REQUEST_ID).join("runtime-auth");
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    let receipt = issue(
+        &fx.service,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "known_not_started");
+    assert!(
+        !staged.exists(),
+        "a proven-not-started answer releases the staged credential"
+    );
+
+    // (c) A `prepared` request whose bound deadline has passed can
+    // never launch — the sweep's next pass drops the staged secret
+    // without waiting on an acknowledgement that may never arrive.
+    let fx = fixture("cred-prepared-expiry");
+    let deadline = now_seconds() + 2;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = fx.state.request_path(REQUEST_ID).join("runtime-auth");
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // Any incoming op ticks the deadline sweep.
+    let _ = issue(&fx.service, "op-observe", OperationKind::Observe, json!({}));
+    assert!(
+        !staged.exists(),
+        "an expired prepared request's staged credential is swept"
+    );
 }
 
 fn service_fixture_state(dir: &Path) -> EndpointState {
