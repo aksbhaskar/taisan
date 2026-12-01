@@ -932,8 +932,8 @@ fn attention_derivation_reflects_durable_record_mutations() {
         &req(
             "att-ack",
             CommandBody::Acknowledge {
-                work_id: w.clone(),
-                expected_work_version: 1,
+                work_id: Some(w.clone()),
+                expected_work_version: Some(1),
                 attention_id: version,
             },
         ),

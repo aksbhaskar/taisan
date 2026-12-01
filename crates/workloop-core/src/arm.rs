@@ -368,6 +368,15 @@ pub(crate) fn arm_review_tx(
         let expected = open.recorded_seq;
         open.event_head = req.event_head.clone();
         open.resolved_head = None;
+        // The recorded content is now the newer event's — every field
+        // `same_event_content` dedups on follows it: a replay of the
+        // newer delivery dedups, while a replay of the superseded
+        // delivery lands on the stale path above instead of a false
+        // "identity reused" conflict.
+        open.delivery = req.delivery.clone();
+        open.source = req.source;
+        open.author = req.author.clone();
+        open.emitted_at_unix_seconds = Some(event_emitted_at);
         // Same ingest-time clamp the arm record applies: a future
         // producer stamp cannot push the quiet-window anchor forward.
         open.last_head_update_unix_seconds = event_emitted_at;

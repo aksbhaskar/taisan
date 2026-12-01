@@ -180,8 +180,8 @@ pub struct AttentionView {
     /// under a different id.
     pub attention_id: String,
     /// The Work this Attention anchors to; `None` for records that carry
-    /// no Work (e.g., an unbound review-arm drop). Such items have no
-    /// acknowledgement surface — the ack flow is work-scoped.
+    /// no Work (e.g., an unbound review-arm drop). Such items acknowledge
+    /// under their own scope (`att:arm:` ids ack against the arm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<WorkId>,
     pub reason: String,
@@ -264,6 +264,49 @@ pub(crate) fn derivable_attention_ids(
     Ok(attention_views(tx, work_id, &execution, now_unix_seconds)?
         .into_iter()
         .map(|a| a.attention_id)
+        .collect())
+}
+
+/// Dropped review arms whose recorded binding cannot anchor the
+/// per-work attention derivation — the set the global scan reads.
+/// "Bound" means the recorded decision can actually derive: the
+/// per-work loop only runs when the Work has a current Execution, so
+/// a bound Work with none is covered nowhere and the arm record must
+/// surface unbound instead.
+fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>, StoreError> {
+    let mut out = Vec::new();
+    for arm in tx.dropped_arms()? {
+        let bound = match &arm.bound_work_id {
+            Some(w) => tx.work(w)?.is_some() && current_execution(tx, w)?.is_some(),
+            None => false,
+        };
+        if !bound {
+            out.push(arm);
+        }
+    }
+    Ok(out)
+}
+
+/// The unbound Attention versions the global scan derives right now,
+/// before the acknowledgement filter, each with the scope its ack
+/// records under — the arm itself. These are the only ids a work-less
+/// `acknowledge` may name, the same derivable-only rule the Work path
+/// applies.
+pub(crate) fn derivable_unbound_attention_ids(
+    tx: &dyn ReadView,
+) -> Result<Vec<(WorkId, String)>, StoreError> {
+    Ok(unbound_dropped_arms(tx)?
+        .into_iter()
+        .map(|arm| {
+            let closed = arm
+                .closed_reason
+                .clone()
+                .unwrap_or_else(|| "dropped".into());
+            (
+                WorkId(arm.arm_id.clone()),
+                format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
+            )
+        })
         .collect())
 }
 
@@ -802,24 +845,25 @@ pub fn attention(
     // the standing arm record directly. A bound drop is already
     // derived from that Work's `review_arm_dropped` recovery decision.
     if work_id.is_none() {
-        for arm in tx.dropped_arms()? {
-            // "Bound" means the recorded decision can actually derive:
-            // the per-work loop only runs when the Work has a current
-            // Execution, so a bound Work with none is covered nowhere
-            // and the arm record must surface here instead.
-            let bound = match &arm.bound_work_id {
-                Some(w) => tx.work(w)?.is_some() && current_execution(tx, w)?.is_some(),
-                None => false,
-            };
-            if bound {
-                continue;
-            }
+        for arm in unbound_dropped_arms(tx)? {
+            // The ack scope for an unbound item is the arm itself:
+            // `acknowledge` (without a Work) writes the same
+            // `attention_acks` row under it, and the same
+            // acknowledgement filter the per-work derivation applies
+            // retires the item here.
             let closed = arm
                 .closed_reason
                 .clone()
                 .unwrap_or_else(|| "dropped".into());
+            let attention_id = format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed);
+            if tx
+                .attention_acks(&WorkId(arm.arm_id.clone()))?
+                .contains(&attention_id)
+            {
+                continue;
+            }
             out.push(AttentionView {
-                attention_id: format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
+                attention_id,
                 work_id: None,
                 reason: "review_arm_dropped".into(),
                 evidence: vec![format!(

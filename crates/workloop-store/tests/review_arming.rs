@@ -1622,3 +1622,394 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
     assert!(!events_gone, "the ingest-side event log retires at v25");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- Supersession moves the delivery-dedup identity to the newer event ----
+//
+// INV-001: the open arm's recorded content after supersession is the
+// newer event's, so its delivery identity replaces the superseded one —
+// a faithful at-least-once retry of the superseded delivery is `stale`
+// evidence for its own revision, never a "delivery identity reused"
+// conflict, and a retry of the superseding delivery dedups.
+
+#[test]
+fn a_superseding_event_moves_delivery_dedup_to_the_newer_delivery() {
+    let store = store();
+    let delivery = |event_id: &str| DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: event_id.into(),
+    };
+    let mut first = request(None, "aaa");
+    first.delivery = Some(delivery("d1"));
+    arm_review(&store, &config(), &first, NOW).unwrap();
+
+    let mut newer = request(None, "bbb");
+    newer.delivery = Some(delivery("d2"));
+    newer.emitted_at_unix_seconds = Some(NOW + 10);
+    let outcome = arm_review(&store, &config(), &newer, NOW + 10).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.event_head, rev("bbb"));
+    assert_eq!(
+        arm.delivery,
+        Some(delivery("d2")),
+        "the superseding delivery becomes the recorded one"
+    );
+
+    // A faithful retry of the newer delivery dedups against the arm.
+    let outcome = arm_review(&store, &config(), &newer, NOW + 20).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Duplicate { .. }),
+        "{outcome:?}"
+    );
+
+    // A faithful retry of the superseded delivery — the at-least-once
+    // replay the dedup exists for — predates the recorded head update:
+    // stale evidence for its own revision, never a false conflict.
+    let outcome = arm_review(&store, &config(), &first, NOW + 30).unwrap();
+    let ArmOutcome::Stale { arm_id } = outcome else {
+        panic!("a replayed superseded delivery must be stale, not a delivery conflict: {outcome:?}")
+    };
+    assert_eq!(arm_id, arm.arm_id);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.event_head, rev("bbb"));
+    assert_eq!(arm.delivery, Some(delivery("d2")));
+}
+
+// --- An unbound arm drop is acknowledgeable --------------------------------
+//
+// INV-002: every surfaced Attention must be acknowledgeable. An unbound
+// `att:arm:` item carries no Work, so `acknowledge` without a Work
+// scope writes the same ack row under the arm's own scope, and the
+// derivable-only rule still gates the id.
+
+fn global_attention(store: &SqliteStore) -> Vec<workloop_core::projection::AttentionView> {
+    let result = store
+        .transact(|tx| workloop_core::projection::attention(tx, None, NOW + 10000))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = result else {
+        panic!("attention query must resolve")
+    };
+    views
+}
+
+fn acknowledge(key: &str, body: CommandBody) -> CommandRequest {
+    CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: key.into(),
+        body,
+    }
+}
+
+#[test]
+fn an_unbound_arm_drop_is_acknowledged_without_a_work_scope() {
+    let store = store();
+    // The wedge the projection covers: an unbound arm drops past the
+    // revisit bound and surfaces in the global scan with `work_id: None`.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-foreign"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(
+        open_arm(&store).unwrap().hold_reason,
+        Some(ArmHold::BindingUnresolvable)
+    );
+    service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Dropped);
+
+    let attention_id = global_attention(&store)
+        .iter()
+        .find(|v| v.reason == "review_arm_dropped")
+        .expect("the unbound drop surfaces")
+        .attention_id
+        .clone();
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "ack-unbound",
+            CommandBody::Acknowledge {
+                work_id: None,
+                expected_work_version: None,
+                attention_id: attention_id.clone(),
+            },
+        ),
+        NOW + 20000,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "the unbound ack must be accepted: {decision:?}"
+    );
+    assert!(
+        !global_attention(&store)
+            .iter()
+            .any(|v| v.attention_id == attention_id),
+        "the acknowledged item retires from the global scan"
+    );
+}
+
+#[test]
+fn an_unbound_acknowledgement_still_requires_a_derivable_id() {
+    let store = store();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "ack-bogus",
+            CommandBody::Acknowledge {
+                work_id: None,
+                expected_work_version: None,
+                attention_id: "att:arm:nope:review_arm_dropped:x".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Rejected { .. }),
+        "an id the scan does not derive is refused: {decision:?}"
+    );
+
+    // A mismatched pair — a Work without its version — is a request
+    // error, never an unbound ack.
+    let (work, _) = submit(&store, "ack-pair");
+    let work = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("work exists");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "ack-half",
+            CommandBody::Acknowledge {
+                work_id: Some(work.id.clone()),
+                expected_work_version: None,
+                attention_id: "att:x".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Rejected { reason, .. } = decision else {
+        panic!("a half-scoped ack is invalid: {decision:?}")
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+}
+
+// --- An adopted review-only Work can complete ------------------------------
+//
+// INV-003: the adopted Work never mints a producing writer or
+// write-scoped stage intents, so the writer and `push_ref` /
+// `open_change_request` gates cannot apply to it — its completion is
+// the review lane's discharge alone: a sealed complete round on the
+// bound change's current target.
+
+#[test]
+fn an_adopted_work_succeeds_on_its_review_lane_evidence() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let work_id = arm.bound_work_id.clone().unwrap();
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+    let execution = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .expect("the adopted Work has a live Execution");
+    let request_id = arm
+        .armed_request_id
+        .clone()
+        .expect("the armed review minted a request");
+
+    // The review vehicle resolves: request consumed, Review Invocation
+    // done, Execution waiting on evidence.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+
+    // The review delivers: a sealed complete round on the bound
+    // change's current target (head + the adopted binding's recorded
+    // target-branch revision).
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("aaa"),
+                    base: None,
+                    target_revision: Some(rev("main-tip")),
+                },
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW + 500,
+        },
+        NOW + 500,
+    )
+    .unwrap();
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 600).unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "an adopted review-only Work completes on the review lane alone: {e:?} {report:?}"
+    );
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("succeeded")
+    );
+}
+
+/// The negative half of INV-003: waiving the writer and stage-effect
+/// gates for an adopted Work never waives the review lane itself — a
+/// discharged review that sealed no round leaves the adopted Work
+/// waiting, not succeeded.
+#[test]
+fn an_adopted_work_without_a_sealed_round_stays_waiting() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    let work_id = arm.bound_work_id.clone().unwrap();
+    let execution = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 600).unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "no sealed round means the review lane is undischarged: {e:?} {report:?}"
+    );
+}
+
+/// The unbound ack replays the same recorded decision under its
+/// idempotency key — `Some(T)` serializes as `T`, so the Option-shaped
+/// body keeps the work-scoped canonical payload byte-identical.
+#[test]
+fn an_unbound_acknowledgement_replays_the_same_decision() {
+    let store = store();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("work/w-foreign"), "aaa"),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    let attention_id = global_attention(&store)
+        .iter()
+        .find(|v| v.reason == "review_arm_dropped")
+        .expect("the unbound drop surfaces")
+        .attention_id
+        .clone();
+    let request = acknowledge(
+        "ack-replay",
+        CommandBody::Acknowledge {
+            work_id: None,
+            expected_work_version: None,
+            attention_id,
+        },
+    );
+
+    let first = handle_command(&store, &config(), &request, NOW + 20000).unwrap();
+    let second = handle_command(&store, &config(), &request, NOW + 20010).unwrap();
+    assert_eq!(
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&second).unwrap(),
+        "the replay returns the recorded decision byte-for-byte"
+    );
+    assert!(
+        matches!(first, CommandDecision::Accepted { .. }),
+        "{first:?}"
+    );
+}

@@ -770,7 +770,7 @@ fn decide(
         } => decide_acknowledge(
             tx,
             req,
-            work_id,
+            work_id.as_ref(),
             *expected_work_version,
             attention_id,
             now_unix_seconds,
@@ -2173,12 +2173,27 @@ fn resources_keys_of(tx: &dyn ReadView, execution: &Execution) -> Result<Vec<Str
 fn decide_acknowledge(
     tx: &mut dyn TxView,
     req: &CommandRequest,
-    work_id: &WorkId,
-    expected_version: WorkVersion,
+    work_id: Option<&WorkId>,
+    expected_version: Option<WorkVersion>,
     attention_id: &str,
     now_unix_seconds: i64,
 ) -> Verdict {
-    let work = match check_work(tx, work_id, expected_version)? {
+    let (work_id, expected_version) = match (work_id, expected_version) {
+        (Some(w), Some(v)) => (w.clone(), v),
+        (None, None) => return decide_acknowledge_unbound(tx, req, attention_id),
+        _ => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    work_id.cloned(),
+                    vec!["work_id and expected_work_version must be given together".into()],
+                ),
+                vec![],
+            ));
+        }
+    };
+    let work = match check_work(tx, &work_id, expected_version)? {
         Ok(w) => w,
         Err(mut d) => {
             fix_command_id(tx, &mut d);
@@ -2189,7 +2204,7 @@ fn decide_acknowledge(
     // (docs/decisions.md); accepting an id the saved state does not
     // currently derive would persist a row that hides the condition once
     // it later surfaces with the same id.
-    let derivable = crate::projection::derivable_attention_ids(tx, work_id, now_unix_seconds)?;
+    let derivable = crate::projection::derivable_attention_ids(tx, &work_id, now_unix_seconds)?;
     if !derivable.iter().any(|id| id == attention_id) {
         return Ok((
             rejected_now(
@@ -2214,7 +2229,50 @@ fn decide_acknowledge(
             committed_at: seq,
         },
         vec![Effect::InsertAttentionAck {
-            work_id: work_id.clone(),
+            work_id,
+            attention_id: attention_id.to_string(),
+            actor_id: req.actor.external_id.clone(),
+        }],
+    ))
+}
+
+/// The work-less half of `acknowledge`: an unbound Attention — today the
+/// `att:arm:` review-arm drop — records its ack against the arm's own
+/// scope, the same row shape the Work path writes.
+fn decide_acknowledge_unbound(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    attention_id: &str,
+) -> Verdict {
+    // The derivable-only rule is the Work path's: accepting an id the
+    // global scan does not currently derive would persist a row that
+    // hides the condition once it later surfaces with the same id.
+    let derivable = crate::projection::derivable_unbound_attention_ids(tx)?;
+    let Some((scope, _)) = derivable.iter().find(|(_, id)| id == attention_id) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                None,
+                vec![format!(
+                    "attention_id {attention_id} does not name a currently derivable Attention version"
+                )],
+            ),
+            vec![],
+        ));
+    };
+    let seq = tx.alloc_seq()?;
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: None,
+            work_version: None,
+            effect: CommandEffect::StateChanged,
+            committed_at: seq,
+        },
+        vec![Effect::InsertAttentionAck {
+            work_id: scope.clone(),
             attention_id: attention_id.to_string(),
             actor_id: req.actor.external_id.clone(),
         }],
@@ -6040,10 +6098,13 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
-    // An adopted Work's artifact was produced outside this Work — the
-    // convergence evidence below, not a producing Invocation, decides
-    // completion (#382).
-    let adopted = work.change_binding.is_some();
+    // An adopted Work has no producing writer of its own: one the
+    // `adopt` Command admitted converges externally produced heads —
+    // the convergence evidence below, not a producing Invocation,
+    // decides completion (#382) — and a review-arm-adopted
+    // (provenance-Adopted) Work never mints write-scoped stage intents:
+    // its completion is the review lane's discharge alone (#311).
+    let adopted = work.change_binding.is_some() || work.provenance == WorkProvenance::Adopted;
     if !adopted
         && !invocations.iter().any(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
@@ -6082,7 +6143,9 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
     // Required stage effects: a `push_ref` whose receipt proves the
     // produced revision landed, and an `open_change_request` whose
     // receipt opened the change. Both must be `applied` with matching
-    // normalized facts — recorded at receipt time.
+    // normalized facts — recorded at receipt time. An adopted Work
+    // mints neither — provenance binds at creation and can never be
+    // promoted — so the stage-effect gate does not apply to it.
     let intents = tx.action_intents()?;
     let push_applied = intents.iter().any(|i| {
         i.work_id == work.id
@@ -6096,7 +6159,9 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
     });
     // An adopted Work never owes the open stage — the change request
     // exists externally — and owes the push stage only once a producing
-    // Invocation has something to republish (#382).
+    // Invocation has something to republish (#382). A review-arm-adopted
+    // Work has no producing writer at all, so the gate never applies
+    // (#311).
     let stages_satisfied = if adopted {
         producing_done.is_none() || push_applied
     } else {

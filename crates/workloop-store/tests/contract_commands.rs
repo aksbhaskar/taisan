@@ -1283,8 +1283,8 @@ fn acknowledge_replays_the_same_decision() {
     let ack = req(
         "ak2",
         CommandBody::Acknowledge {
-            work_id: work_id.clone(),
-            expected_work_version: 1,
+            work_id: Some(work_id.clone()),
+            expected_work_version: Some(1),
             attention_id: store
                 .transact(|tx| {
                     let workloop_core::projection::QueryResult::Found { value, .. } =
@@ -2699,8 +2699,8 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(req(
             "mx-ack",
             CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: store
                     .transact(|tx| {
                         let workloop_core::projection::QueryResult::Found { value, .. } =
