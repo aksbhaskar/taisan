@@ -39,7 +39,7 @@ Read-only remote rows (`InvariantCheck`, `Review`) declare a
 `read_only` workspace grant, which the endpoint enforces only under
 a real containment sandbox. The fixture isolation profile
 (`fixture-worker-v0.1`, `sandbox_primitive: None`) carries no
-sandbox primitive, so the endpoint answers `start` with the honest
+sandbox primitive, so the endpoint answers `prepare` with the honest
 `capability_missing` refusal — the same durable signature both bound
 Workers share. Those cells are recorded with the `live` claim class:
 what the row proves is live capability honesty, not a fixture-modeled
@@ -49,7 +49,7 @@ run. All other cells are `fixture` class.
 
 | Row | Required semantics | Scenario / coverage |
 | --- | --- | --- |
-| EI-ROLE-01 | All four Invocation roles (Coding, Fix, InvariantCheck, Review) run through the normal driver with actual child processes over the real transport, and every `(role, placement)` cell binds an identical adapter-neutral signature — executor op sequence, invocation state, report classifications, artifact states, collection verdict, handoff state, exit code, review-fact count, sealed rounds, fence class — across the two bound Worker implementations. | `the_common_role_table_is_identical_across_workers` (4 roles × 2 placements × 2 Workers; one signature assertion per cell). |
+| EI-ROLE-01 | All four Invocation roles (Coding, Fix, InvariantCheck, Review) run through the normal driver over the real transport — local cells and remote producing cells launch actual Worker child processes, while remote InvariantCheck/Review cells settle at the honest `capability_missing` `prepare` refusal without spawning a child — and every `(role, placement)` cell binds an identical adapter-neutral signature — executor op sequence, invocation state, report classifications, artifact states, collection verdict, handoff state, exit code, review-fact count, sealed rounds, fence class — across the two bound Worker implementations. | `the_common_role_table_is_identical_across_workers` (4 roles × 2 placements × 2 Workers; one signature assertion per cell). |
 
 ## Configuration-only swaps
 
@@ -68,12 +68,12 @@ only at the session-factory boundary, never inside the endpoint.
 | Row | Required semantics | Scenario / coverage |
 | --- | --- | --- |
 | EI-FLT-01 | Lost response: a command lands on the endpoint ledger but its receipt is dropped on the wire; the next pass replays the recorded command byte-for-byte and the endpoint returns the stored receipt — the run converges with exactly one extra `prepare` on the wire and one op row in the coordinator ledger. | `a_lost_response_replays_the_recorded_command`. |
-| EI-FLT-02 | Duplicate delivery replays the recorded receipt; a conflicting delivery under the same operation id is refused (`request_identity_mismatch`), never re-executed. | `a_duplicate_delivery_replays_and_a_conflict_is_refused` (a raw `UnixStream::pair()` + `serve_stream` probe issues both shapes directly). |
+| EI-FLT-02 | Duplicate delivery replays the recorded receipt; a conflicting delivery under the same operation id is refused (`conflicting_replay`), never re-executed. | `a_duplicate_delivery_replays_and_a_conflict_is_refused` (a real `RemoteExecutor` session over the endpoint socket issues both shapes directly). |
 | EI-FLT-03 | Partition: a severed session within the retry bound fences nothing and stalls progress honestly; healing the session resumes the reconcile and the run converges to the same signature. | `a_partition_defers_progress_and_heals`. |
 | EI-FLT-04 | Coordinator disconnect: sessions are disposable — a fresh session re-binds the same recorded incarnation and the reconcile continues where the ledger left off. | `a_coordinator_disconnect_resumes_on_a_fresh_session`. |
 | EI-FLT-05 | Executor restart / reboot identity: an endpoint that reboots under a fresh incarnation fences the bound incarnation (`incarnation_changed`), never silently resuming the old binding. | `an_endpoint_reboot_fences_the_bound_incarnation`. |
 | EI-FLT-06 | Stale source/head: a request whose declared head is not the accepted head refuses `request.head_stale` — a named refusal, never a guess. | `a_stale_head_is_a_named_refusal_never_a_guess`. |
-| EI-FLT-07 | Capability denial: a declared `read_only` grant the profile cannot enforce refuses `capability_missing` at `start` — identical for both bound Workers. | `a_capability_gap_is_a_typed_refusal`. |
+| EI-FLT-07 | Capability denial: a declared `read_only` grant the profile cannot enforce refuses `capability_missing` at `prepare` — identical for both bound Workers. | `a_capability_gap_is_a_typed_refusal`. |
 | EI-FLT-08 | Stop proof: a stopping execution mints `request_stop` on the wire, and the endpoint's `stopped` receipt carries the bound proof — the collection verdict stays honest (a resident writer produced no artifact). | `a_stop_request_produces_the_bound_proof`. |
 | EI-FLT-09 | Partial output/collection: a produced set missing the declared artifact is `invalid` — never `Acknowledged`, never `Present` evidence — the same verdict for every bound Worker. | `a_partial_output_is_never_acknowledged`. |
 | EI-FLT-10 | Acknowledgement/retention: after `acknowledged`, the endpoint's request dir keeps durable metadata (binding, ops, ack tombstone) while every WIP body is reclaimed. | `acknowledgement_reclaims_retained_output`. |

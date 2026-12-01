@@ -16,13 +16,14 @@
 //! coordinator and endpoint state roots are disjoint trees, and
 //! produced output crosses only inside `collect` receipts (git object
 //! bundles plus `out/` members). Worker identity lives exclusively in
-//! configuration: `worker_argv` on each side and the seeded request's
-//! `adapter_binding` — the scenario functions below carry no
+//! `worker_argv` configuration on each side — seeded requests carry
+//! no `adapter_binding`, and the scenario functions below carry no
 //! adapter-name branch.
 //!
-//! Claim classes (`docs/executor-conformance-matrix.md`): rows that
-//! need the containment sandbox (`bwrap`) are *live* claims — they run
-//! where a real sandbox exists and record `skipped` otherwise; every
+//! Claim classes (`docs/executor-conformance-matrix.md`): remote
+//! read-only rows are *live* claims — they run everywhere, and the
+//! signature they record is the endpoint's honest `capability_missing`
+//! `prepare` refusal under the sandbox-less fixture profile; every
 //! other row is a *fixture* claim runnable anywhere git and a posix
 //! spawn exist.
 
@@ -1785,8 +1786,8 @@ fn the_common_role_table_is_identical_across_workers() {
 
 /// Remote read roles declare a `read_only` workspace grant, which the
 /// endpoint enforces only under a real containment sandbox — on a
-/// fixture profile the `start` answers `capability_missing`, an honest
-/// identical refusal both bound Workers share.
+/// fixture profile the `prepare` answers `capability_missing`, an
+/// honest identical refusal both bound Workers share.
 fn remote_read_only_needs_sandbox(role: &InvocationRole) -> bool {
     matches!(
         role,
@@ -1825,28 +1826,31 @@ fn a_worker_swap_is_a_config_field_not_a_branch() {
     );
 }
 
-/// The executor column is equally a config field: two endpoints,
-/// identical configuration, alternate as the bound executor — the
-/// run shape is unchanged.
+/// The executor column is equally a config field: under each bound
+/// Worker, two identically configured endpoints alternate as the
+/// bound executor — the run shape is unchanged.
 #[test]
 fn an_executor_swap_is_a_config_field_not_a_branch() {
-    let root = tmp_root("swap-executor");
-    let mut sigs = Vec::new();
-    for (i, ep_id) in [ENDPOINT_ID, ENDPOINT_B_ID].iter().enumerate() {
-        let mut ep = endpoint(&root, ep_id, endpoint_worker_argv(&WORKER_IMPLS[i % 2]));
-        let (_rig, _seeded, sig) = run_role_cell(
-            &format!("swap-ep-{ep_id}"),
-            InvocationRole::Coding,
-            Some(&mut ep),
-            None,
-            false,
+    for imp in WORKER_IMPLS {
+        let id = imp.id;
+        let root = tmp_root(&format!("swap-executor-{id}"));
+        let mut sigs = Vec::new();
+        for ep_id in [ENDPOINT_ID, ENDPOINT_B_ID] {
+            let mut ep = endpoint(&root, ep_id, endpoint_worker_argv(imp));
+            let (_rig, _seeded, sig) = run_role_cell(
+                &format!("swap-ep-{ep_id}-{id}"),
+                InvocationRole::Coding,
+                Some(&mut ep),
+                None,
+                false,
+            );
+            sigs.push(sig);
+        }
+        assert_eq!(
+            sigs[0], sigs[1],
+            "{id}: the bound executor is configuration — the run shape holds"
         );
-        sigs.push(sig);
     }
-    assert_eq!(
-        sigs[0], sigs[1],
-        "the bound executor is configuration — the run shape holds"
-    );
 }
 
 // =====================================================================
@@ -2178,7 +2182,7 @@ fn a_stale_head_is_a_named_refusal_never_a_guess() {
 }
 
 /// A declared capability gap: a read-only role reaches an endpoint
-/// whose fixture profile cannot enforce the grant — `start` is a
+/// whose fixture profile cannot enforce the grant — `prepare` is a
 /// typed `capability_missing` refusal, identical for every bound
 /// Worker, never a silent downgrade.
 #[test]
