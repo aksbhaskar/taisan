@@ -17,6 +17,21 @@
 //! that shift the inner command's resolution root (`env -C`, `sudo -D`,
 //! `sudo -R`, `--chdir`, `--chroot`), and wrapper options outside the
 //! closed per-wrapper inventory.
+//!
+//! This evaluator is not wired to a production call site in this
+//! repository: the supervised seams spawn declared argv — the
+//! operator-configured worker argv and the request-declared
+//! `verification_argv` — behind the environment allowlist and, for
+//! profiles carrying a sandbox primitive, namespace containment, so
+//! the exec boundary here is that isolation rather than a per-command
+//! gate. The evaluator exists for the boundary that owns
+//! command-proposal evaluation: in the source deployment that is the
+//! tool-call hook on the operations lane, which
+//! `docs/source-workflow-audit.md` maps to a hooks.v1 stdin-boundary
+//! checker. Choosing an in-repo seam — and the source a
+//! `GuardPolicy`'s `allowed_commands` and `forbidden_paths` would be
+//! built from — is an open integration decision, not a property of
+//! this module.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
