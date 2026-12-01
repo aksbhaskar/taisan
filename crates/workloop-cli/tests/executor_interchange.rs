@@ -441,14 +441,23 @@ impl Drop for Endpoint {
     }
 }
 
+/// Wait until the endpoint's listener actually accepts — a stale
+/// socket file outlives its listener (the old thread drops it and the
+/// file persists until the new `serve_unix` removes and re-binds), so
+/// existence is not boundness. The probe connection is served on its
+/// own thread and dropped on EOF, exactly like a coordinator
+/// disconnect.
 fn wait_for_socket(socket: &Path) {
     for _ in 0..100 {
-        if socket.exists() {
+        if UnixStream::connect(socket).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("endpoint socket {} never appeared", socket.display());
+    panic!(
+        "endpoint socket {} never accepted a connection",
+        socket.display()
+    );
 }
 
 /// Boot a real endpoint on a unix socket under its own root — the
@@ -1483,6 +1492,11 @@ struct Signature {
     /// local run, `[prepare, start, observe, collect, acknowledge]`
     /// for a completed remote run.
     ops: Vec<String>,
+    /// The refusal classes the recorded receipts carry (`status` ==
+    /// `refused` → `reason`), in op order — a remote read-only cell's
+    /// signature is its `capability_missing` refusal itself, so the
+    /// class is part of what interchange must prove equal.
+    refusals: Vec<String>,
     invocation: String,
     report: Vec<String>,
     artifact: Vec<String>,
@@ -1499,6 +1513,30 @@ fn signature_of(rig: &Rig, seeded: &Seeded) -> Signature {
     let inv = invocation_for(&rig.store, &seeded.request_id);
     Signature {
         ops: op_shape(&rig.store, &seeded.request_id),
+        refusals: ops(&rig.store, &seeded.request_id)
+            .iter()
+            .filter_map(|o| {
+                let body = o.receipt_body.as_ref()?;
+                // An unparseable or reason-less refused receipt still
+                // belongs in the signature — a silent absence would
+                // make two identically broken runs compare equal.
+                let reason = match ExecutorReceiptV1::parse(body) {
+                    Err(_) => "<unparseable>".to_string(),
+                    Ok(receipt) => {
+                        let result = &receipt.result;
+                        if result.get("status").and_then(|s| s.as_str()) != Some("refused") {
+                            return None;
+                        }
+                        result
+                            .get("reason")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("<no-reason>")
+                            .to_string()
+                    }
+                };
+                Some(reason)
+            })
+            .collect(),
         invocation: format!("{invocation:?}"),
         report: report_classifications(&rig.store, &seeded.execution_id),
         artifact: artifact_states(&rig.store, &seeded.execution_id),
@@ -1692,6 +1730,12 @@ fn assert_terminal_shape(role: &InvocationRole, remote: bool, sig: &Signature, t
              capability refusal, nothing further: {sig:?}"
         );
         assert_eq!(sig.invocation, "None", "{tag}: {sig:?}");
+        assert_eq!(
+            sig.refusals,
+            ["capability_missing"],
+            "{tag}: a remote read-only row's refusal is not the honest \
+             capability gap the row claims: {sig:?}"
+        );
     } else {
         assert_eq!(
             sig.invocation, "Some(Done)",
@@ -2237,7 +2281,7 @@ fn a_capability_gap_is_a_typed_refusal() {
 fn a_stop_request_produces_the_bound_proof() {
     for imp in WORKER_IMPLS {
         let id = imp.id;
-        let (rig, _ep, seeded, driver, factory) =
+        let (rig, ep, seeded, driver, factory) =
             fault_rig(&format!("stop-{id}"), endpoint_hang_argv(imp));
         let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
         sup.consume_requests(&rig.store, now()).unwrap();
@@ -2309,6 +2353,10 @@ fn a_stop_request_produces_the_bound_proof() {
                     && c.operation_kind == OperationKind::RequestStop),
             "{id}: no stop request reached the wire"
         );
+        // The stopped receipt must carry the bound incarnation — any
+        // `stopped` status on any receipt is not the proof the row
+        // claims.
+        let bound_incarnation = ep.service.incarnation().to_string();
         assert!(
             ops(&rig.store, &seeded.request_id).iter().any(|o| {
                 o.receipt_body
@@ -2316,6 +2364,10 @@ fn a_stop_request_produces_the_bound_proof() {
                     .and_then(|b| ExecutorReceiptV1::parse(b).ok())
                     .is_some_and(|r| {
                         r.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
+                            && r.result
+                                .pointer("/proof/incarnation_id")
+                                .and_then(|s| s.as_str())
+                                == Some(bound_incarnation.as_str())
                     })
             }),
             "{id}: no bound stop proof recorded: {:?}",
@@ -2524,11 +2576,19 @@ fn declared_verification_runs_on_the_endpoint() {
             .store
             .transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))
             .unwrap();
+        // The pass must land on the exact produced commit the
+        // acknowledged handoff names — a bare Pass outcome says nothing
+        // about which revision it verified.
+        let produced = handoff
+            .produced
+            .as_deref()
+            .expect("an acknowledged handoff names its produced commit");
         assert!(
             results
                 .iter()
-                .any(|r| r.result == VerificationOutcome::Pass),
-            "{id}: no pass evidence recorded: {results:?}, runs {runs:?}"
+                .any(|r| r.result == VerificationOutcome::Pass && r.produced == produced),
+            "{id}: no pass evidence on the produced commit {produced}: \
+             {results:?}, runs {runs:?}"
         );
     }
 }

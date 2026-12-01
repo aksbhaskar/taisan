@@ -356,7 +356,8 @@ fn git_rev_parse(ws: &Path, rev: &str) -> Option<String> {
 /// Stage everything and commit on the managed branch — the produced
 /// commit a real Worker leaves for handoff. A no-op outside a git
 /// worktree; inside one a failed add/commit is a worker-side failure.
-fn git_commit_produced(ws: &Path) {
+/// `remote` selects the remote-custody manifest gate below.
+fn git_commit_produced(ws: &Path, remote: bool) {
     let is_repo = Command::new("git")
         .arg("-C")
         .arg(ws)
@@ -366,32 +367,70 @@ fn git_commit_produced(ws: &Path) {
     if !is_repo {
         return;
     }
-    for argv in [
-        vec!["add", "-A"],
-        vec![
-            "-c",
-            "user.email=contract-worker@localhost",
-            "-c",
-            "user.name=contract-worker",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "contract worker produced",
-        ],
-    ] {
+    let run = |argv: &[&str]| -> bool {
         let status = Command::new("git")
             .arg("-C")
             .arg(ws)
-            .args(&argv)
+            .args(argv)
             .status()
             .unwrap_or_else(|e| {
                 eprintln!("git {argv:?} failed to spawn: {e}");
                 std::process::exit(1);
             });
-        if !status.success() {
-            eprintln!("git {argv:?} failed: {status}");
-            std::process::exit(1);
+        status.success()
+    };
+    // Locally the manifest is written after the commit on purpose, so
+    // the slot must never enter the produced revision — sweep a
+    // leftover `artifact.json` (file or symlink; a directory is user
+    // content) from an earlier run before the staging pass can carry
+    // it. Remote custody keeps the slot for the force-add gate below.
+    if !remote {
+        let slot = ws.join("artifact.json");
+        let lingering = std::fs::symlink_metadata(&slot)
+            .map(|m| !m.is_dir())
+            .unwrap_or(false);
+        if lingering && std::fs::remove_file(&slot).is_err() {
+            eprintln!("failed to sweep a stale manifest slot before commit");
         }
+    }
+    if !run(&["add", "-A"]) {
+        eprintln!("git add -A failed");
+        std::process::exit(1);
+    }
+    // Under remote custody the produced commit must carry the declared
+    // manifest — `add -A` honors `.gitignore`, and a managed repository
+    // that ignores `artifact.json` would otherwise produce a commit the
+    // handoff's descriptor can never resolve. The slot is staged by
+    // force under the same regular-file gate the descriptor
+    // declaration applies, so commit and descriptor cover the same
+    // bytes; anything else (a symlink, a directory, an absent slot) is
+    // left to the plain sweep. `.gitignore` decides repository
+    // content, never evidence. The gate is remote-only: locally the
+    // manifest is written after the commit on purpose, and a leftover
+    // `artifact.json` from an earlier run must not be captured into a
+    // later produced revision.
+    let manifest_regular = remote
+        && std::fs::symlink_metadata(ws.join("artifact.json"))
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+    // A failed force-add does not abort the commit: the missing
+    // manifest resolves `Missing` under the declared descriptor — a
+    // loud verdict, not a silent no-op.
+    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
+        eprintln!("git add of the manifest slot failed — produced state may be incomplete");
+    }
+    if !run(&[
+        "-c",
+        "user.email=contract-worker@localhost",
+        "-c",
+        "user.name=contract-worker",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "contract worker produced",
+    ]) {
+        eprintln!("git commit failed");
+        std::process::exit(1);
     }
 }
 
@@ -472,7 +511,7 @@ fn run_request(args: &Args, ws: &Path) {
         write_bound_manifest(args, ws, &request);
     }
     if (args.git_commit || remote) && !read_only {
-        git_commit_produced(ws);
+        git_commit_produced(ws, remote);
     }
     if !remote && args.mode == "clean-exit" && !read_only {
         write_bound_manifest(args, ws, &request);
