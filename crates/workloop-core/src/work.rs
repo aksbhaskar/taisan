@@ -891,6 +891,18 @@ fn valid_adopt_branch(branch: &str) -> bool {
         && !branch.starts_with("refs/")
 }
 
+/// The binding pins exact commit objects: a symbolic name or a short
+/// id is not an exact object and is refused at admission rather than
+/// left for a later dispatch to reject (#382). `CommitRevision` itself
+/// stays grammar-agnostic — non-git worlds legitimately carry other
+/// object ids — so the 40-hex rule lives at this admission seam.
+fn exact_commit_object(object: &str) -> bool {
+    object.len() == 40
+        && object
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// `adopt`: admit an already-open change request into bounded
 /// review/fix convergence (#382). The command carries the same spec
 /// fields `submit` carries plus the exact binding — change identity,
@@ -994,6 +1006,25 @@ fn decide_adopt(
             vec![],
         ));
     }
+    // The head/base pair pins exact commit objects — the values the
+    // review/fix diff compares against. A symbolic name or a short id
+    // cannot name "the observed head" and would surface only later as
+    // a stuck dispatch; it is an admission refusal instead.
+    for (kind, revision) in [("head", head), ("base", base)] {
+        if !exact_commit_object(&revision.object) {
+            return Ok((
+                rejected(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    None,
+                    vec![format!(
+                        "{kind} {revision} is not an exact 40-hex commit object"
+                    )],
+                )?,
+                vec![],
+            ));
+        }
+    }
     // One owner per change: a live Work already bound to this change
     // request owns its convergence. `current_work_id` returns the
     // existing owner so the caller can inspect or release it.
@@ -1027,17 +1058,28 @@ fn decide_adopt(
     // head only when no newer observation contradicts it — a moved
     // head is `stale_head`, not a silently adopted lie. Absence of any
     // observation is not disagreement: the first refresh records it.
-    let mut recorded_head: Option<CommitRevision> = None;
-    for obs in tx.all_observations()? {
-        if let ObservationFact::ChangeHead {
-            change: observed,
-            head: observed_head,
-        } = &obs.fact
-            && observed == change
-        {
-            recorded_head = Some(observed_head.clone());
-        }
-    }
+    // The newest position is ordered by observed time with insertion
+    // order breaking ties — the same ordering `current_target`
+    // derives — so a delayed older observation cannot shadow the head
+    // the coordinator actually last saw.
+    let recorded_head = tx
+        .all_observations()?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, obs)| {
+            if let ObservationFact::ChangeHead {
+                change: observed,
+                head: observed_head,
+            } = &obs.fact
+                && observed == change
+            {
+                Some((obs.observed_unix_seconds, index, observed_head.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(t, i, _)| (*t, *i))
+        .map(|(_, _, h)| h);
     if let Some(recorded) = recorded_head
         && &recorded != head
     {

@@ -15,7 +15,7 @@ taisan adopt \
   --intent <goal> \
   --issue <repo:number> --issue-revision <r> --issue-digest <d>   (repeatable triples)
   --constraint <text> --verification <argv>                      (repeatable)
-  --change <n> --source-branch <b> --target-branch <b> \
+  --change <id> [--change-number <n>] --source-branch <b> --target-branch <b> \
   --head <sha> --base <sha>
 ```
 
@@ -27,6 +27,14 @@ The CLI never fabricates or resolves any of them — the operator reads the
 values off the repository host and passes them verbatim. An arbitrary PR
 URL alone cannot authorize anything; there is no URL form of this command.
 
+`--change` is the host's **durable change-request id**, not its display
+number — for GitHub that is the pull request's node id (the `id` field of
+`gh pr view <n> --json id`, shaped `PR_…`), which is the id every recorded
+observation and host action binds. `--change-number` carries the display
+number as presentation metadata only. A bare numeric `--change` with no
+`--change-number` is refused as a usage error rather than recorded as a
+binding that can never match the host's view of the change.
+
 ## What an accepted adopt binds
 
 All of the following commits in the single acceptance transaction:
@@ -36,7 +44,8 @@ All of the following commits in the single acceptance transaction:
   repository is a fork PR — an unsupported shape refused at admission.
 - **Exact target.** Source and target branch names (exact branch names,
   distinct — no `owner:branch` cross-repository form and no `refs/pull/*`
-  pseudo-refs) plus the observed head/base `CommitRevision`s, recorded on
+  pseudo-refs) plus the observed head/base `CommitRevision`s — exact
+  40-hex commit objects, not symbolic names or short ids — recorded on
   the Work as its change binding. The binding supersedes any receipt scan
   when the target is derived later: the Work never opens a change request,
   so none is required for the target to exist.
@@ -72,7 +81,7 @@ the command's idempotency key:
 
 | Code | Condition |
 | --- | --- |
-| `invalid_request` | Empty intent; a non-exact branch name; `source_branch == target_branch`; a duplicated source issue |
+| `invalid_request` | Empty intent; a non-exact branch name; `source_branch == target_branch`; a non-exact head or base object (not 40-hex); a duplicated source issue |
 | `ineligible` | The change, head, or base repository is not the bound repository (the fork-PR shape); a live Work is already bound to this change — the rejection names the owning Work id; a declared source issue is already claimed |
 | `stale_head` | A recorded `ChangeHead` observation for this change names a different head than the one being bound |
 | `unsupported_capability` | A capability the spec requires is undeclared |

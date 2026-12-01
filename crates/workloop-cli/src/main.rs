@@ -161,10 +161,15 @@ enum Commands {
         /// Verification command line; repeatable, space-separated.
         #[arg(long)]
         verification: Vec<String>,
-        /// The change request's id in the bound repository — e.g. the
-        /// pull request number.
+        /// The change request's durable id in the bound repository —
+        /// the host's native id (for GitHub, the pull request's node
+        /// id `PR_…`), never its display number.
         #[arg(long)]
         change: String,
+        /// The change request's display number — presentation
+        /// metadata only, never identity.
+        #[arg(long)]
+        change_number: Option<u64>,
         /// The branch the change request draws its head from, in the
         /// bound repository.
         #[arg(long)]
@@ -452,6 +457,31 @@ fn parse_issue(
 
 fn parse_head(s: &str, repository: &RepositoryRef) -> Result<CommitRevision, String> {
     CommitRevision::new(repository.clone(), s).map_err(|e| format!("head '{s}': {e}"))
+}
+
+/// The change-request ref `adopt` binds: `change` is the host's
+/// durable native id verbatim and `number` the explicitly supplied
+/// display number. A bare numeric `change` with no `number` is almost
+/// certainly the display number the host's observations never match —
+/// refuse it rather than record a binding that cannot converge.
+fn adopt_change_ref(
+    change: &str,
+    number: Option<u64>,
+    repository: &RepositoryRef,
+) -> Result<ChangeRequestRef, String> {
+    let change_request =
+        ChangeRequestId::new(change).map_err(|e| format!("change '{change}': {e}"))?;
+    if number.is_none() && change_request.as_str().bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "change '{change}' is a display number, not a durable change id; \
+             pass the host's native id to --change and the number to --change-number"
+        ));
+    }
+    Ok(ChangeRequestRef {
+        repository: repository.clone(),
+        change_request,
+        display_number: number,
+    })
 }
 
 fn parse_resource(
@@ -744,6 +774,7 @@ fn run(cli: Cli) -> i32 {
             constraint,
             verification,
             change,
+            change_number,
             source_branch,
             target_branch,
             head,
@@ -779,11 +810,10 @@ fn run(cli: Cli) -> i32 {
                 Err(m) => return usage("adopt", &m),
             };
             let repository = &config.host.repository;
-            let change = match ChangeRequestId::new(&change) {
-                Ok(id) => id,
-                Err(e) => return usage("adopt", &format!("change '{change}': {e}")),
+            let change = match adopt_change_ref(&change, change_number, repository) {
+                Ok(r) => r,
+                Err(m) => return usage("adopt", &m),
             };
-            let display_number = change.as_str().parse::<u64>().ok();
             let head = match parse_head(&head, repository) {
                 Ok(h) => h,
                 Err(m) => return usage("adopt", &m),
@@ -798,11 +828,7 @@ fn run(cli: Cli) -> i32 {
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
                 binding: Box::new(AdoptBinding {
-                    change: ChangeRequestRef {
-                        repository: repository.clone(),
-                        change_request: change,
-                        display_number,
-                    },
+                    change,
                     source_branch,
                     target_branch,
                     head,
@@ -2884,5 +2910,30 @@ mod tests {
             .expect("the v1 path under the harness profile also refuses");
         assert!(err.contains("sandbox primitive"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The adopt binding's change identity is the host's durable native
+    /// id verbatim; the display number is explicit metadata supplied
+    /// through its own flag — never derived from the id.
+    #[test]
+    fn adopt_binds_the_native_change_id_with_an_explicit_display_number() {
+        let repo = repository();
+        let r = adopt_change_ref("PR_kwDOabc123", Some(559), &repo).unwrap();
+        assert_eq!(r.change_request.as_str(), "PR_kwDOabc123");
+        assert_eq!(r.display_number, Some(559));
+        // A bare number names the display, never the durable id —
+        // refused rather than recorded as a binding no observation or
+        // action can match.
+        let e = adopt_change_ref("559", None, &repo).unwrap_err();
+        assert!(e.contains("--change-number"), "{e}");
+        // Naming both flags explicitly is the escape hatch.
+        let r = adopt_change_ref("559", Some(559), &repo).unwrap();
+        assert_eq!(r.change_request.as_str(), "559");
+        assert_eq!(r.display_number, Some(559));
+        // A native id without a display number binds too — metadata is
+        // optional, identity is not.
+        let r = adopt_change_ref("cr-7", None, &repo).unwrap();
+        assert_eq!(r.change_request.as_str(), "cr-7");
+        assert_eq!(r.display_number, None);
     }
 }

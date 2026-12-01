@@ -5119,10 +5119,18 @@ mod tests {
         CommitRevision::new(config().host.repository.clone(), object).unwrap()
     }
 
+    /// A 40-hex commit object spelling — the adopt binding pins exact
+    /// objects, so bound test heads/bases are hex-shaped. `tag` must be
+    /// a hex digit; distinct tags give distinct objects.
+    fn hex40(tag: char) -> String {
+        tag.to_string().repeat(40)
+    }
+
     /// The adopt binding the CLI mints once the boundary resolver has
     /// fixed the change identity and the exact head/base — Core never
-    /// resolves these references itself.
-    fn adopt_body(change_id: &str, head: &str, base: &str) -> CommandBody {
+    /// resolves these references itself. `head`/`base` are hex tags
+    /// expanded to 40-hex objects.
+    fn adopt_body(change_id: &str, head: char, base: char) -> CommandBody {
         CommandBody::Adopt {
             intent: "converge the existing change".into(),
             sources: vec![],
@@ -5132,8 +5140,8 @@ mod tests {
                 change: change_ref(change_id),
                 source_branch: "feat-adopted".into(),
                 target_branch: "main".into(),
-                head: adopt_rev(head),
-                base: adopt_rev(base),
+                head: adopt_rev(&hex40(head)),
+                base: adopt_rev(&hex40(base)),
             }),
         }
     }
@@ -5182,7 +5190,7 @@ mod tests {
     #[test]
     fn an_adopted_change_enters_review_convergence_under_the_normal_driver() {
         let store = SqliteStore::in_memory(2).unwrap();
-        let d = adopt(&store, "k-adopt-1", adopt_body("pr-7", "head-a", "base-a"));
+        let d = adopt(&store, "k-adopt-1", adopt_body("pr-7", 'a', 'b'));
         let CommandDecision::Accepted {
             work_id,
             effect: CommandEffect::WorkCreated { execution_id },
@@ -5200,8 +5208,8 @@ mod tests {
         assert_eq!(binding.change, change_ref("pr-7"));
         assert_eq!(binding.source_branch, "feat-adopted");
         assert_eq!(binding.target_branch, "main");
-        assert_eq!(binding.head.object, "head-a");
-        assert_eq!(binding.base.object, "base-a");
+        assert_eq!(binding.head.object, hex40('a'));
+        assert_eq!(binding.base.object, hex40('b'));
         assert_eq!(binding.adopted_by.external_id, "op");
         // The writer reservation is the change's own source branch —
         // republish lands there, never on `work/<id>` (#382).
@@ -5246,7 +5254,7 @@ mod tests {
 
         // The remote: the change's head sits on its own source branch.
         let mut fake = FakeGitHub::new();
-        let mut pull = FakeGitHub::pull("head-a");
+        let mut pull = FakeGitHub::pull(&hex40('a'));
         pull.id = "pr-7".into();
         pull.source_branch = "feat-adopted".into();
         pull.target_branch = "main".into();
@@ -5254,7 +5262,7 @@ mod tests {
         fake.branches
             .insert(cfg_key("main"), Ok(Some("tb-1".into())));
         fake.branches
-            .insert(cfg_key("feat-adopted"), Ok(Some("head-a".into())));
+            .insert(cfg_key("feat-adopted"), Ok(Some(hex40('a'))));
         let mut adapter = production_adapter(fake);
         let settings = settings();
         let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
@@ -5263,14 +5271,14 @@ mod tests {
         // The adopted change is a refresh subject: the poll recorded
         // the head plus BOTH branch positions — the source branch's
         // observed state is the republish push guard's expected_prior.
-        assert_eq!(head_facts(&store, &work_id), vec!["head-a".to_string()]);
+        assert_eq!(head_facts(&store, &work_id), vec![hex40('a')]);
         let branches = branch_facts(&store, &work_id);
         assert!(
             branches.contains(&("main".to_string(), "tb-1".to_string())),
             "target branch observed: {branches:?}"
         );
         assert!(
-            branches.contains(&("feat-adopted".to_string(), "head-a".to_string())),
+            branches.contains(&("feat-adopted".to_string(), hex40('a'))),
             "source branch observed: {branches:?}"
         );
 
@@ -5298,7 +5306,7 @@ mod tests {
     #[test]
     fn adopt_rejects_a_missing_goal_and_a_non_exact_binding() {
         let store = SqliteStore::in_memory(2).unwrap();
-        let mut body = adopt_body("pr-8", "head-b", "base-b");
+        let mut body = adopt_body("pr-8", 'c', 'd');
         let CommandBody::Adopt { intent, .. } = &mut body else {
             unreachable!()
         };
@@ -5321,7 +5329,7 @@ mod tests {
             ("", "main"),
             ("main", "main"),
         ] {
-            let mut body = adopt_body("pr-8", "head-b", "base-b");
+            let mut body = adopt_body("pr-8", 'c', 'd');
             let CommandBody::Adopt { binding, .. } = &mut body else {
                 unreachable!()
             };
@@ -5353,7 +5361,7 @@ mod tests {
             RepositoryId::trusted("fork/repo"),
         );
         // A change in the foreign repository.
-        let mut body = adopt_body("pr-9", "head-c", "base-c");
+        let mut body = adopt_body("pr-9", 'e', 'f');
         let CommandBody::Adopt { binding, .. } = &mut body else {
             unreachable!()
         };
@@ -5370,7 +5378,7 @@ mod tests {
             "foreign change refused: {d:?}"
         );
         // A head in the foreign repository — the fork-PR shape.
-        let mut body = adopt_body("pr-9", "head-c", "base-c");
+        let mut body = adopt_body("pr-9", 'e', 'f');
         let CommandBody::Adopt { binding, .. } = &mut body else {
             unreachable!()
         };
@@ -5387,7 +5395,7 @@ mod tests {
             "foreign head refused: {d:?}"
         );
         // A base in the foreign repository.
-        let mut body = adopt_body("pr-9", "head-c", "base-c");
+        let mut body = adopt_body("pr-9", 'e', 'f');
         let CommandBody::Adopt { binding, .. } = &mut body else {
             unreachable!()
         };
@@ -5415,7 +5423,7 @@ mod tests {
     #[test]
     fn adopt_replays_the_recorded_decision_and_refuses_a_changed_body() {
         let store = SqliteStore::in_memory(2).unwrap();
-        let body = adopt_body("pr-10", "head-d", "base-d");
+        let body = adopt_body("pr-10", '0', '1');
         let first = adopt(&store, "k-adopt-dup", body.clone());
         let CommandDecision::Accepted {
             work_id: Some(work_id),
@@ -5436,7 +5444,7 @@ mod tests {
             "the replay minted no second Work"
         );
 
-        let mut other = adopt_body("pr-10", "head-d", "base-d");
+        let mut other = adopt_body("pr-10", '0', '1');
         let CommandBody::Adopt { intent, .. } = &mut other else {
             unreachable!()
         };
@@ -5478,18 +5486,14 @@ mod tests {
                         subject_execution_id: None,
                         fact: ObservationFact::ChangeHead {
                             change: change.clone(),
-                            head: adopt_rev("head-seen"),
+                            head: adopt_rev(&hex40('2')),
                         },
                         observed_unix_seconds: NOW,
                     },
                 })
             })
             .unwrap();
-        let d = adopt(
-            &store,
-            "k-adopt-stale",
-            adopt_body("pr-11", "head-old", "base-e"),
-        );
+        let d = adopt(&store, "k-adopt-stale", adopt_body("pr-11", '3', '4'));
         assert!(
             matches!(
                 d,
@@ -5502,14 +5506,108 @@ mod tests {
         );
         // Binding the observed head admits — the pin is the freshest
         // position on file.
-        let d = adopt(
-            &store,
-            "k-adopt-fresh",
-            adopt_body("pr-11", "head-seen", "base-e"),
-        );
+        let d = adopt(&store, "k-adopt-fresh", adopt_body("pr-11", '2', '4'));
         assert!(
             matches!(d, CommandDecision::Accepted { .. }),
             "the agreeing head admits: {d:?}"
+        );
+    }
+
+    /// Newest-observation ordering (#382): the recorded head the
+    /// stale-head check compares against is the newest by
+    /// (observed time, insertion index) — the position
+    /// `current_target` derives. A delayed older observation inserted
+    /// after a newer one does not shadow it in either direction.
+    #[test]
+    fn adopt_compares_the_bound_head_against_the_newest_recorded_observation() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let record = |change: ChangeRequestRef, head: char, at: i64| {
+            store
+                .transact(|tx| {
+                    tx.apply(&Effect::InsertObservation {
+                        observation: Observation {
+                            delivery: None,
+                            subject_work_id: None,
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangeHead {
+                                change,
+                                head: adopt_rev(&hex40(head)),
+                            },
+                            observed_unix_seconds: at,
+                        },
+                    })
+                })
+                .unwrap();
+        };
+        // The newer observation lands first; the delayed older one is
+        // inserted second — insertion order alone would name the stale
+        // head as the recorded position.
+        let change = change_ref("pr-17");
+        record(change.clone(), '2', NOW);
+        record(change, '3', NOW - 60);
+        let d = adopt(&store, "k-adopt-order", adopt_body("pr-17", '2', '4'));
+        assert!(
+            matches!(d, CommandDecision::Accepted { .. }),
+            "the newest observed head admits: {d:?}"
+        );
+
+        // Binding the superseded head is still `stale_head` — the
+        // newest position, not the last-inserted one, disagrees.
+        let change = change_ref("pr-18");
+        record(change.clone(), '2', NOW);
+        record(change, '3', NOW - 60);
+        let d = adopt(&store, "k-adopt-order-stale", adopt_body("pr-18", '3', '4'));
+        assert!(
+            matches!(
+                d,
+                CommandDecision::Rejected {
+                    reason: RejectionCode::StaleHead,
+                    ..
+                }
+            ),
+            "binding the superseded head is stale: {d:?}"
+        );
+    }
+
+    /// Non-exact objects (#382): a symbolic name or a short id cannot
+    /// pin "the observed head" — admission refuses the shape rather
+    /// than leaving it for a later dispatch to reject.
+    #[test]
+    fn adopt_rejects_a_non_exact_head_or_base() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        for (index, object, kind) in [
+            (0, "refs/pull/9/head", "head"),
+            (1, "abc123", "head"),
+            (2, "origin/main", "base"),
+            // Uppercase hex is not the canonical object spelling the
+            // host reports — an admitted-but-never-matching binding is
+            // refused here, not left to diverge downstream.
+            (3, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "head"),
+        ] {
+            let mut body = adopt_body("pr-16", 'a', 'b');
+            let CommandBody::Adopt { binding, .. } = &mut body else {
+                unreachable!()
+            };
+            if kind == "head" {
+                binding.head = adopt_rev(object);
+            } else {
+                binding.base = adopt_rev(object);
+            }
+            let d = adopt(&store, &format!("k-adopt-nonexact-{index}"), body);
+            assert!(
+                matches!(
+                    d,
+                    CommandDecision::Rejected {
+                        reason: RejectionCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "a non-exact {kind} ({object}) is refused: {d:?}"
+            );
+        }
+        assert!(
+            store.transact(|tx| tx.works()).unwrap().is_empty(),
+            "no refused adoption left a Work behind"
         );
     }
 
@@ -5518,11 +5616,7 @@ mod tests {
     #[test]
     fn a_second_adopt_of_the_same_change_is_ineligible() {
         let store = SqliteStore::in_memory(2).unwrap();
-        let first = adopt(
-            &store,
-            "k-adopt-own1",
-            adopt_body("pr-12", "head-f", "base-f"),
-        );
+        let first = adopt(&store, "k-adopt-own1", adopt_body("pr-12", '5', '6'));
         let CommandDecision::Accepted {
             work_id: Some(owner),
             ..
@@ -5530,11 +5624,7 @@ mod tests {
         else {
             panic!("adopt rejected: {first:?}")
         };
-        let d = adopt(
-            &store,
-            "k-adopt-own2",
-            adopt_body("pr-12", "head-f", "base-f"),
-        );
+        let d = adopt(&store, "k-adopt-own2", adopt_body("pr-12", '5', '6'));
         assert!(
             matches!(
                 &d,
@@ -5548,11 +5638,7 @@ mod tests {
         );
         // A different change under a different branch still admits —
         // ownership is per change, not per installation.
-        let d = adopt(
-            &store,
-            "k-adopt-own3",
-            adopt_body("pr-13", "head-g", "base-g"),
-        );
+        let d = adopt(&store, "k-adopt-own3", adopt_body("pr-13", '7', '8'));
         assert!(
             matches!(d, CommandDecision::Accepted { .. }),
             "a distinct change admits: {d:?}"
@@ -5568,11 +5654,7 @@ mod tests {
     fn an_adopted_works_fix_stops_at_the_recorded_bound() {
         let store = SqliteStore::in_memory(2).unwrap();
         let change = change_ref("pr-14");
-        let d = adopt(
-            &store,
-            "k-adopt-budget",
-            adopt_body("pr-14", "head-h", "base-h"),
-        );
+        let d = adopt(&store, "k-adopt-budget", adopt_body("pr-14", '9', 'e'));
         let CommandDecision::Accepted {
             work_id: Some(work_id),
             effect: CommandEffect::WorkCreated { execution_id },
@@ -5581,7 +5663,7 @@ mod tests {
         else {
             panic!("adopt rejected: {d:?}")
         };
-        let head = adopt_rev("head-h");
+        let head = adopt_rev(&hex40('9'));
         // A sealed round plus its Fix judgment is the durable record a
         // completed Review leaves behind — bound to the adopted
         // change's exact target. Each review cycle seals a new round:
@@ -5776,11 +5858,7 @@ mod tests {
         let first;
         {
             let store = SqliteStore::open(&db, 2).unwrap();
-            first = adopt(
-                &store,
-                "k-adopt-reopen",
-                adopt_body("pr-15", "head-i", "base-i"),
-            );
+            first = adopt(&store, "k-adopt-reopen", adopt_body("pr-15", 'a', 'b'));
             let CommandDecision::Accepted {
                 work_id: Some(w), ..
             } = &first
@@ -5796,8 +5874,8 @@ mod tests {
             .expect("the adopted work survives the reopen");
         let binding = work.change_binding.expect("the binding is durable");
         assert_eq!(binding.change, change_ref("pr-15"));
-        assert_eq!(binding.head.object, "head-i");
-        assert_eq!(binding.base.object, "base-i");
+        assert_eq!(binding.head.object, hex40('a'));
+        assert_eq!(binding.base.object, hex40('b'));
         let executions = reopened
             .transact(|tx| tx.executions_for_work(&work_id))
             .unwrap();
@@ -5807,11 +5885,7 @@ mod tests {
             Some(InvocationRole::Review),
             "the seeded role survives the restart"
         );
-        let replayed = adopt(
-            &reopened,
-            "k-adopt-reopen",
-            adopt_body("pr-15", "head-i", "base-i"),
-        );
+        let replayed = adopt(&reopened, "k-adopt-reopen", adopt_body("pr-15", 'a', 'b'));
         assert_eq!(
             format!("{replayed:?}"),
             format!("{first:?}"),
