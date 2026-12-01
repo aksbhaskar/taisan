@@ -1006,8 +1006,7 @@ fn check_paths(
         // carries an operand for every command, not only the wrapper
         // inventory — the evaluator cannot attribute it to a known
         // option, so the value is checked more aggressively than a
-        // bare operand (it cannot benefit from the env-assignment
-        // carve-out). It denies only when it lands on a forbidden
+        // bare operand. It denies only when it lands on a forbidden
         // rule; an empty value contributes nothing.
         if token.starts_with('-')
             && let Some((head, value)) = token.split_once('=')
@@ -1018,6 +1017,23 @@ fn check_paths(
             // tool `=path` literally), so the un-stripped remainder is
             // a candidate too — a rule may name a leading-`=` path.
             deny(&token[head.len()..])?;
+            continue;
+        }
+        // A `=` in a non-dash operand may carry a path the command
+        // resolves: `key=value` operand grammars (`dd of=`, `git -c`
+        // config values), env data that redirects the inner command's
+        // resolution (`env GIT_DIR=`), and spellings like `NAME=value`
+        // that are env assignments only in command-word position —
+        // after the program word the shell hands them to the command
+        // verbatim (`cat p=q` opens a file named `p=q`). The evaluator
+        // cannot attribute the value to a known grammar, so both the
+        // whole spelling and a non-empty value are candidates — the
+        // same posture as `=`-attached option values above.
+        if let Some((_, value)) = token.split_once('=') {
+            deny(token)?;
+            if !value.is_empty() {
+                deny(value)?;
+            }
             continue;
         }
         // A path operand attached to a `-`-form wrapper option
@@ -1074,12 +1090,11 @@ fn path_candidate(token: &str) -> bool {
     if token.starts_with('-') && token != "-" {
         return false;
     }
-    if is_env_assignment(token) {
-        return false;
-    }
     // Path-like spellings the deny matcher must always inspect. Bare
     // names are also inspected: a configured bare rule is a valid
     // relative path and must not be bypassed by omitting `./`.
+    // `=`-carrying operands never reach here — they are checked on the
+    // whole spelling and the value before this gate.
     true
 }
 

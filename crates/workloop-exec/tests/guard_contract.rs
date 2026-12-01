@@ -916,6 +916,120 @@ fn option_attached_values_are_deny_checked() {
 }
 
 #[test]
+fn name_value_operands_are_checked_as_paths_and_values() {
+    let root = Root::new("name-value-operand");
+    // `NAME=value` is an env assignment only in command-word position;
+    // after the program word the shell hands it to the command verbatim.
+    // A file literally named `p=q` is a valid operand — `cat p=q` opens
+    // it, and a symlink under that spelling must not skip the deny.
+    std::os::unix::fs::symlink(root.path().join("secret/file"), root.path().join("p=q")).unwrap();
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let refusal = evaluate_command("cat p=q", &policy)
+        .expect_err("a NAME=value operand is a literal path to cat");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The exec vector takes the same path.
+    let refusal = evaluate_argv(&["cat".to_string(), "p=q".to_string()], &policy)
+        .expect_err("the argv form must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // `key=value` operand grammars carry the path in the value — the
+    // `dd if=`/`of=` spelling denies on the value even though the whole
+    // token names a different (nonexistent) literal path.
+    let policy = guard_policy(root.path(), &["dd"], &["secret"]);
+    for command in ["dd of=secret/file", "dd if=secret/file of=public/out"] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // A `key=value` name need not be a shell identifier: `git -c` takes
+    // dotted config keys whose values can name executables and paths,
+    // and `k=v` grammars the evaluator cannot attribute are checked on
+    // the value the same way.
+    let policy = guard_policy(root.path(), &["git", "dd", "cat"], &["secret"]);
+    for command in [
+        "git -c core.sshCommand=secret/evil status",
+        "git -c core.pager=secret/evil log",
+        "cat notanenv=secret/file",
+        "dd of=secret/x=y",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The value splits on the FIRST `=`: `of=b=secret` hands dd the
+    // value `b=secret` — not `secret` — so it stays allowed; splitting
+    // on the last `=` would over-deny here and must not regress.
+    assert!(evaluate_command("dd of=b=secret", &policy).is_ok());
+    // The same operand rule reaches shell `-c` recursion.
+    let policy = guard_policy(root.path(), &["bash", "dd"], &["secret"]);
+    let refusal = evaluate_command("bash -c 'dd of=secret/file'", &policy)
+        .expect_err("the -c recursion must deny the same way");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // Wrapper env-assignment operands are checked the same way: an env
+    // value naming a forbidden path can redirect the inner command's
+    // file resolution (`GIT_DIR`, `LD_PRELOAD`), so it fails closed.
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let refusal = evaluate_command("env GIT_DIR=secret cat public/file", &policy)
+        .expect_err("an env value naming a forbidden path fails closed");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // `env -- FOO=x cmd` puts the assignment after `--`: the outer
+    // operand loop treats it as a literal operand (whole spelling only),
+    // and unwrap hands it to the inner segment where it lands in
+    // command-word position — EnvAssignmentPrefix refuses there. The
+    // deny stays closed through that second path; pin the dependency so
+    // teaching unwrap to strip post-`--` assignments cannot silently
+    // reopen the value bypass.
+    let refusal = evaluate_command("env -- GIT_DIR=secret cat public/file", &policy)
+        .expect_err("a post-`--` env assignment refuses as an inner prefix");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::EnvAssignmentPrefix { .. }
+    ));
+    // Benign assignment-shaped operands stay allowed, and a rule that
+    // literally names the `NAME=value` spelling still denies on the
+    // whole token — a file with that name is a real operand path.
+    assert!(evaluate_command("env FOO=bar cat public/file", &policy).is_ok());
+    assert!(evaluate_command("cat FOO=bar", &policy).is_ok());
+    let policy = guard_policy(root.path(), &["cat"], &["FOO=bar"]);
+    let refusal = evaluate_command("cat FOO=bar", &policy)
+        .expect_err("a rule naming the literal spelling still denies");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // An operand the matcher cannot evaluate fails closed like any
+    // other candidate — the whole `NAME=value` spelling is checked
+    // first, so an over-bound token refuses there.
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    let long = format!("A=secret/{}", "x".repeat(MAX_PATH_BYTES));
+    let refusal = evaluate_command(&format!("cat {long}"), &policy)
+        .expect_err("an over-bound operand must refuse");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::PathMatchRefused { .. }
+    ));
+}
+
+#[test]
 fn a_long_operand_refuses_under_a_configured_forbidden_list() {
     let root = Root::new("long-operand");
     // The evaluator cannot tell a data argument from a path spelling —
