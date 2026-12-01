@@ -1,0 +1,14 @@
+# ~/.ssh/config block on the coordinator host.
+#
+# The placement endpoint descriptor's `host` value (`taisan-exec`) is
+# passed verbatim to `ssh -T -o BatchMode=yes -p <port> <host>` — this
+# Host block resolves it to the guest's forwarded sshd, the dedicated
+# identity, and the endpoint account. `Port` here and `port` in the
+# placement descriptor must agree (the -p flag wins, keep them equal so
+# interactive checks dial the same peer).
+Host taisan-exec
+    HostName 127.0.0.1
+    Port 60022
+    User <guest-user>
+    IdentityFile ~/.ssh/taisan_executor_ed25519
+    IdentitiesOnly yes

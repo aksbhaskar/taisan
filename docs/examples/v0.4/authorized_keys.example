@@ -1,0 +1,9 @@
+# Append to ~<guest-user>/.ssh/authorized_keys on the endpoint.
+#
+# `restrict` disables pty, forwarding, and every other session feature;
+# `command=` pins the only command this key may run — the stdio↔socket
+# bridge of the durable `taisan-executor serve` process. The coordinator
+# side runs `ssh -T -o BatchMode=yes <host>` with no remote command:
+# this forced command is the whole remote surface.
+# Replace <guest-user> and the key body; keep it one line.
+restrict,command="/home/<guest-user>/taisan/bin/taisan-executor connect --config /home/<guest-user>/taisan/endpoint.toml" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYEXAMPLEKEYEXAMPLEKEYEXAMPLE taisan-coordinator

@@ -1,0 +1,79 @@
+{
+  "actor_id": "actor-quickstart",
+  "actor_kind": "human",
+  "host_instance": "host-local",
+  "repository": "local-repo",
+  "adapter": "fixture",
+  "contract_version": 1,
+  "capabilities": [
+    "repository_read",
+    "issue_read",
+    "issue_list",
+    "change_request_create",
+    "change_request_read",
+    "review_findings_read",
+    "checks_read",
+    "push_ref"
+  ],
+  "host_actors": {
+    "publication": "fixture-agent"
+  },
+  "host_credentials": {},
+  "required_checks": [],
+  "capacity": 1,
+  "worker_argv": [
+    "/home/operator/bin/workloop-fixture-worker",
+    "clean-exit",
+    "--wire",
+    "v2",
+    "--git-commit"
+  ],
+  "worker_isolation_profile": "taisan-reference-v0.1",
+  "worker_dispatch": {
+    "source_path": "/home/operator/src/quickstart-source",
+    "budget": {
+      "max_turns": 200,
+      "max_report_bytes": 1048576,
+      "max_log_bytes": 33554432,
+      "max_verification_commands": 8,
+      "max_continuation_refs": 4
+    },
+    "invariant_set": {
+      "id": "quickstart-invariants",
+      "revision": 1,
+      "items": [
+        "no-todo"
+      ]
+    },
+    "capabilities": []
+  },
+  "workspace_root": "workspaces",
+  "allowed_effects": {
+    "workspace_write": true,
+    "host_write": false,
+    "network": false
+  },
+  "placement": {
+    "schema_version": 1,
+    "endpoint": {
+      "installation_id": "inst-quickstart",
+      "endpoint_id": "ep-linux-1",
+      "kind": "ssh",
+      "host": "taisan-exec",
+      "port": 60022,
+      "expected_identity_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "endpoint_credential_ref": "file:/home/operator/.config/taisan/executor/endpoint.cred",
+      "coordinator_credential_ref": "file:/home/operator/.config/taisan/executor/coordinator.cred",
+      "allowed_protocols": [
+        "taisan.executor/1"
+      ]
+    },
+    "roles": {
+      "coding": "remote",
+      "fix": "remote",
+      "invariant_check": "remote",
+      "review": "remote"
+    },
+    "verification": "remote"
+  }
+}

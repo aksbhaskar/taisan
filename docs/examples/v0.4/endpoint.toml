@@ -1,0 +1,50 @@
+# taisan-executor endpoint configuration — contained reference profile.
+#
+# `taisan-reference-v0.1` is the only production-legal profile (the
+# contract-harness `fixture-worker-v0.1` is refused at the coordinator's
+# run boundary): it carries the bwrap sandbox primitive, so the endpoint
+# declares `containment_namespaces` and `workspace_read_only` — required
+# by remote Review/InvariantCheck launches. The endpoint host (or Lima
+# guest) must have bubblewrap — on Ubuntu 24.04 also the AppArmor
+# profile in docs/examples/v0.4/lima-taisan-exec.yaml.
+#
+# The coordinator record's `worker_isolation_profile` MUST equal
+# `isolation_profile_id` here — any other value is a terminal
+# `configuration_mismatch` on every remote dispatch
+# (docs/remote-executor-quickstart.md §7.3).
+#
+# Replace <guest-user> with the endpoint account name. Keep credential
+# files mode 0600, owned by that user.
+installation_id              = "inst-quickstart"
+endpoint_id                  = "ep-linux-1"
+state_root                   = "/home/<guest-user>/taisan/state"
+socket_path                  = "/home/<guest-user>/taisan/state/executor.sock"
+endpoint_credential_file     = "/home/<guest-user>/taisan/creds/endpoint.cred"
+coordinator_credential_file  = "/home/<guest-user>/taisan/creds/coordinator.cred"
+# The endpoint appends `run --request --out` itself: the configured argv
+# carries binary, mode, and wire flag only. `workloop-fixture-worker` is
+# the deterministic Worker — no model, no network, no credential. It runs
+# *contained* under this profile.
+worker_argv                  = ["/home/<guest-user>/taisan/bin/workloop-fixture-worker", "clean-exit", "--wire", "v2"]
+isolation_profile_id         = "taisan-reference-v0.1"
+supported_protocols          = ["taisan.executor/1"]
+max_clock_offset_ms          = 30000
+max_one_way_delay_ms         = 2000
+max_state_bytes              = 268435456
+
+# Real recipe: swap `worker_argv` to the reference Worker adapter.
+# NOTE — on this revision the coordinator never declares
+# `runtime_auth_mount`, so a remote real Worker launches with no model
+# credential (docs/remote-executor-quickstart.md §8).
+# worker_argv                = ["/home/<guest-user>/taisan/bin/taisan-worker-claude"]
+
+# Optional: the supervisor-authorized verification boundary (#383).
+# Required when the coordinator pins `placement.verification = "remote"`;
+# absent, every `verify-task/1` refuses `capability_missing` and the
+# endpoint declares no `artifact_verification` capability. Uncomment for
+# the all-remote profile (docs/examples/v0.4/workloop.config-all-remote.json).
+# [verification]
+# verifier_argv      = ["/home/<guest-user>/taisan/bin/taisan-verifier"]
+# egress_allowlist   = []                         # sorted, lowercase; [] = no egress
+# toolchain          = "/opt/toolchains/verify-1" # pre-provisioned, bound read-only
+# caches             = ["/var/cache/verify"]      # pre-provisioned, bound read-only
