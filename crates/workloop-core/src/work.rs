@@ -2110,6 +2110,29 @@ fn decide_cancel(
                 next_work.version,
             ))
         }
+        // A failure already in flight keeps its cause: the desired=fail
+        // record is never overwritten by a cancel.
+        ExecutionState::Waiting if execution.desired_action == Some(DesiredAction::Fail) => {
+            Ok(accept(vec![], work.version))
+        }
+        // `waiting` settles `cancelled` directly when no writer, launch, or
+        // external effect can still act (lifecycle.md): the records a stop
+        // proof would consult are already durable, so the settle needs no
+        // endpoint — a wedged `waiting`/`reconciliation` lane frees its slot
+        // even with the remote side unreachable (#566). A possibly-live
+        // writer or an unreconciled effect keeps the `stopping` path — never
+        // a silent fence.
+        ExecutionState::Waiting if cancel_settle_ready(tx, &execution)? => Ok(accept(
+            cancel_settle_effects(
+                tx,
+                bump,
+                release_claims,
+                &execution,
+                seq,
+                "cancelled while waiting; writer and effects already settled",
+            )?,
+            next_work.version,
+        )),
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             let mut next = execution.clone();
             next.state = ExecutionState::Stopping;
@@ -2126,11 +2149,27 @@ fn decide_cancel(
             ))
         }
         ExecutionState::Uncertain => {
-            if matches!(
-                execution.desired_action,
-                Some(DesiredAction::Cancel) | Some(DesiredAction::Fail)
-            ) {
-                // Desired fail/cancel already in progress: accepted no-op.
+            if matches!(execution.desired_action, Some(DesiredAction::Fail)) {
+                // A failure stop already in progress keeps its cause: an
+                // accepted no-op.
+                Ok(accept(vec![], work.version))
+            } else if cancel_settle_ready(tx, &execution)? {
+                // The recorded stop intent — or this fresh cancel — is
+                // already satisfied by durable records; settle without
+                // waiting for another fact (#566).
+                Ok(accept(
+                    cancel_settle_effects(
+                        tx,
+                        bump,
+                        release_claims,
+                        &execution,
+                        seq,
+                        "cancelled; writer and effects already settled",
+                    )?,
+                    next_work.version,
+                ))
+            } else if matches!(execution.desired_action, Some(DesiredAction::Cancel)) {
+                // Cancel already in progress and still unproven: accepted no-op.
                 Ok(accept(vec![], work.version))
             } else {
                 let mut next = execution.clone();
@@ -2147,11 +2186,259 @@ fn decide_cancel(
                 ))
             }
         }
+        // A cancel stop already recorded completes here too: an execution
+        // parked in `stopping` whose writers are proven gone settles on the
+        // repeated cancel instead of waiting for a fact that may never
+        // arrive — the same durable test `waiting` applies (#566).
+        ExecutionState::Stopping
+            if execution.desired_action == Some(DesiredAction::Cancel)
+                && cancel_settle_ready(tx, &execution)? =>
+        {
+            Ok(accept(
+                cancel_settle_effects(
+                    tx,
+                    bump,
+                    release_claims,
+                    &execution,
+                    seq,
+                    "cancelled; writer stop already proven",
+                )?,
+                next_work.version,
+            ))
+        }
         ExecutionState::Stopping => Ok(accept(vec![], work.version)),
         ExecutionState::Succeeded | ExecutionState::Failed | ExecutionState::Cancelled => {
             Ok(accept(vec![], work.version))
         }
     }
+}
+
+/// Whether a cancel's settle preconditions are already durable: every
+/// recorded Invocation is a resolved writer — none can still act — no
+/// delivery-bound host effect is outstanding, and every owned child the
+/// lane owes is accounted. All three tests read committed rows only, so
+/// the check needs no endpoint, transport, or process fact: that is what
+/// lets it free a wedged lane while the remote side is unreachable
+/// (#566). A launch can never act either — requests launch only under
+/// `ready`, and none of the states this gate guards admit one.
+fn cancel_settle_ready(tx: &mut dyn TxView, execution: &Execution) -> Result<bool, StoreError> {
+    if !writers_proven_gone(tx, execution)? {
+        return Ok(false);
+    }
+    if in_flight_dispatch(tx, execution)? {
+        return Ok(false);
+    }
+    if !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty() {
+        return Ok(false);
+    }
+    settle_children_accounted(tx, execution)
+}
+
+/// Whether a recorded request can still land a live writer: it has no
+/// Invocation yet but already carries remote dispatch state — a worker
+/// request body, an executor binding, or an issued operation. The
+/// remote consume commit (Invocation + consumed mark) lands only after
+/// the `started` receipt, so this window is durable-visible and a
+/// settle inside it would release the slot under a writer about to
+/// exist (#566, review R3-001). Only unconsumed requests count: a
+/// consumed request is terminally refused or gated — its recorded
+/// markers are history, never a launch still owed (#566, review
+/// R4-002). And a pending request with none of these cannot act:
+/// dispatch commits the first marker atomically with its `ready`
+/// re-check, so whichever commits first decides the race.
+fn in_flight_dispatch(tx: &mut dyn TxView, execution: &Execution) -> Result<bool, StoreError> {
+    for request in tx.pending_requests()? {
+        if request.execution_id != execution.id {
+            continue;
+        }
+        if tx.worker_request_body(&request.request_id)?.is_some()
+            || tx.executor_binding(&request.request_id)?.is_some()
+            || !tx
+                .executor_operations_for_request(&request.request_id)?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the durable record proves no writer can still act: every
+/// recorded Invocation is resolved AND carries stop proof. A resolved
+/// record is not stop proof on its own (the same rule `drive_stops`
+/// applies): an unverified `Exited` report resolves the Invocation while
+/// a local process may still run, so a local writer with recorded
+/// identities needs the durable-intent → signal → inspect loop — not a
+/// direct settle — before the release. A remote-bound writer's proof is
+/// the bound terminal receipt its resolution already required, and a
+/// local writer that never recorded an identity never ran.
+fn writers_proven_gone(tx: &mut dyn TxView, execution: &Execution) -> Result<bool, StoreError> {
+    for invocation in tx.invocations_for_execution(&execution.id)? {
+        if invocation.state.is_unresolved_writer() {
+            return Ok(false);
+        }
+        if tx.executor_binding(&invocation.request_id)?.is_none()
+            && (invocation.process_identity.is_some() || !invocation.descendants.is_empty())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every child the Execution still owes a terminal commit is
+/// accounted: a `Done` writer's declared artifacts each carry a durable
+/// handoff row in a closed state — `invalid`, or `acknowledged` *with*
+/// its declared verification evidence recorded. The `stopping` lane is
+/// what keeps the Execution nonterminal so the handoff drive (export,
+/// declared verification, claim check) can close the row — a `cancel`
+/// that settled directly would orphan that owed work, which only runs
+/// while the Execution stays nonterminal (#566). `acknowledged` alone
+/// is not closed: the row commits in that state *before* the drive's
+/// verification pass records anything (remote collection inserts it
+/// there directly), so the owed checks are tested separately. Only
+/// recorded rows count for a remote-bound writer — an uncollected
+/// remote artifact mints none — while a missing local row is the
+/// pending window between finish and the drive, never absence: a local
+/// writer's owed rows exist whether the dispatch was v1 or v2, and
+/// blocking only falls back to the `stopping` path the lane settles
+/// through anyway, so it can never wedge what a live coordinator can
+/// drive.
+fn settle_children_accounted(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+) -> Result<bool, StoreError> {
+    for invocation in tx.invocations_for_execution(&execution.id)? {
+        if invocation.state != InvocationState::Done || invocation.required_artifacts.is_empty() {
+            continue;
+        }
+        let body = tx.worker_request_body(&invocation.request_id)?;
+        let remote = tx.executor_binding(&invocation.request_id)?.is_some();
+        for required in &invocation.required_artifacts {
+            let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+            match tx.artifact_handoff(&artifact_id)? {
+                Some(row) if row.state == HandoffState::Invalid => {}
+                Some(row) if row.state == HandoffState::Acknowledged => {
+                    if !verification_accounted(tx, execution, &invocation, body.as_ref(), &row)? {
+                        return Ok(false);
+                    }
+                }
+                Some(_) => return Ok(false),
+                None if !remote => return Ok(false),
+                None => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every declared verification command an `acknowledged`
+/// handoff row owes already carries covering terminal evidence — the
+/// same argv/produced match `run_verifications` applies before it
+/// counts a requirement settled. A remote-pending marker and an
+/// `Inconclusive` run are owed work, not evidence: both block, since a
+/// live executor could still land the run the marker names and only a
+/// nonterminal Execution seeds the drive that collects it.
+fn verification_accounted(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    invocation: &Invocation,
+    body: Option<&crate::worker_v2::WorkerRequestBody>,
+    row: &ArtifactHandoff,
+) -> Result<bool, StoreError> {
+    // The declared argv is the immutable v2 request body's when one is
+    // recorded, else the bound spec revision's — the same pair the
+    // handoff drive seeds from. A body that fails its integrity check
+    // or does not parse is corrupt durable state, never an empty
+    // declaration.
+    let declared = match body {
+        Some(body) => {
+            if !body.verifies() {
+                return Ok(false);
+            }
+            let Ok(request) = WorkerRequestV2::parse(&body.canonical_body) else {
+                return Ok(false);
+            };
+            request.verification_argv().to_vec()
+        }
+        None => {
+            let Some(request) = tx.request(&invocation.request_id)? else {
+                return Ok(false);
+            };
+            let Some(spec) = tx.spec(&execution.work_id, Some(request.spec_revision))? else {
+                return Ok(false);
+            };
+            spec.payload.verification_argv.clone()
+        }
+    };
+    let results = tx.verification_results(&row.artifact_id)?;
+    for (i, argv) in declared.iter().enumerate() {
+        if argv.is_empty() {
+            continue;
+        }
+        let requirement = format!("verification_argv[{i}]");
+        let covered = results.iter().any(|r| {
+            r.requirement == requirement
+                && r.argv == *argv
+                && Some(&r.produced) == row.produced.as_ref()
+                && matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+        });
+        if !covered {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The terminal `cancelled` commit for an Execution whose settle
+/// preconditions are already durable — the same shape
+/// `settle_after_writer_gone` emits on a fresh proof (cancelled outcome,
+/// slot released, reservations and issue claims released), plus the
+/// `fail_terminal` invariant that a terminal Execution is never a
+/// deferred one (#566).
+fn cancel_settle_effects(
+    tx: &mut dyn TxView,
+    bump: Effect,
+    release_claims: Effect,
+    execution: &Execution,
+    seq: i64,
+    detail: &str,
+) -> Result<Vec<Effect>, StoreError> {
+    let mut next = execution.clone();
+    next.state = ExecutionState::Cancelled;
+    next.terminal_code = Some("cancelled".into());
+    next.desired_action = None;
+    next.uncertain_since_unix_seconds = None;
+    next.outcome = Some(Outcome {
+        state: ExecutionState::Cancelled,
+        code: Some("cancelled".into()),
+        detail: Some(detail.into()),
+        evidence_refs: vec![],
+        recorded_seq: seq,
+    });
+    Ok(vec![
+        bump,
+        release_claims,
+        Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        },
+        Effect::ReleaseSlot {
+            execution_id: execution.id.clone(),
+        },
+        Effect::DeleteReservations {
+            resource_keys: resources_keys_of(tx, execution)?,
+            holder: ReservationHolder::Execution {
+                execution_id: execution.id.clone(),
+            },
+        },
+        Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        },
+    ])
 }
 
 fn resources_keys_of(tx: &dyn ReadView, execution: &Execution) -> Result<Vec<String>, StoreError> {
@@ -3687,7 +3974,9 @@ fn assess(
             // A terminal settle that deferred on this outstanding effect
             // may complete now — but only when every writer is already
             // resolved, so the stop proof is on record (the same rule
-            // drive_stops applies before reporting the exit).
+            // drive_stops applies before reporting the exit). `continue`
+            // belongs to the set: its settle can defer an
+            // `artifact_unfulfillable` outcome on the same rule.
             let stop_pending = matches!(execution.state, ExecutionState::Stopping)
                 || (execution.state == ExecutionState::Uncertain
                     && matches!(
@@ -3695,6 +3984,7 @@ fn assess(
                         Some(DesiredAction::Cancel)
                             | Some(DesiredAction::Fail)
                             | Some(DesiredAction::Pause)
+                            | Some(DesiredAction::Continue)
                     ));
             if stop_pending {
                 let writers_unresolved = tx
@@ -5108,6 +5398,49 @@ fn settle_after_writer_gone(
             true
         }
         DesiredAction::Continue => {
+            // The finish reports artifact facts before the terminal
+            // process fact, so a writer proven gone in this settle
+            // already carries its artifact verdicts — recorded while
+            // the lane was `uncertain`, where `assess_artifact` cannot
+            // transition on them. `continue` resolves to what the
+            // durable record owes: a structurally refused slot settles
+            // `failed` exactly like the waiting-completion path, and
+            // `missing`/`corrupt` evidence owes bounded artifact
+            // recovery — the same landing `assess_artifact` commits
+            // when the fact arrives outside the uncertainty — never
+            // the `recoverable_stop` pause. Only a lane whose record
+            // names nothing mechanical keeps the operator pause.
+            match settle_artifact_verdict(tx, execution)? {
+                Some(SettleArtifactVerdict::Unfulfillable { reason }) => {
+                    if defer_terminal_while_outstanding(
+                        tx,
+                        &execution.work_id,
+                        &execution.id,
+                        "artifact_unfulfillable",
+                    )? {
+                        return Ok(());
+                    }
+                    return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+                }
+                Some(SettleArtifactVerdict::Recoverable) => {
+                    // `waiting` keeps the slot and the reservation, so
+                    // this settle returns before either release below.
+                    next.state = ExecutionState::Waiting;
+                    next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+                    if next.recovery_deadline_unix_seconds.is_none() {
+                        next.recovery_deadline_unix_seconds = Some(
+                            now_unix_seconds + execution.budget.artifact_recovery_seconds as i64,
+                        );
+                    }
+                    next.desired_action = None;
+                    next.uncertain_since_unix_seconds = None;
+                    return tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: execution.state.clone(),
+                    });
+                }
+                None => {}
+            }
             next.state = ExecutionState::Paused;
             next.pause_reason = Some("recoverable_stop".into());
             next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
@@ -5151,6 +5484,52 @@ fn settle_after_writer_gone(
     }
     let _ = config;
     Ok(())
+}
+
+/// The artifact verdict the producing writer's durable record already
+/// carries, for `settle_after_writer_gone`'s `continue` arm. The
+/// finish reports artifact facts before the terminal process fact, so
+/// a writer proven gone in this settle already carries its artifact
+/// evidence. The producing-Invocation binding is the same
+/// `assess_completion` applies: a fact under a superseded writer is
+/// stale evidence that never owes this lane a settlement (#566).
+enum SettleArtifactVerdict {
+    /// A required slot can never hold the producing Invocation's bound
+    /// evidence — the same structural refusal `assess_completion`
+    /// settles as `artifact_unfulfillable`.
+    Unfulfillable { reason: String },
+    /// A required artifact's latest fact is `missing`/`corrupt` —
+    /// recoverable within the bounded policy, not a reason to
+    /// escalate the stopped lane to an operator decision.
+    Recoverable,
+}
+
+fn settle_artifact_verdict(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+) -> Result<Option<SettleArtifactVerdict>, StoreError> {
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    let Some(producing) = invocations.iter().rposition(|i| {
+        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+            && i.state == InvocationState::Done
+    }) else {
+        return Ok(None);
+    };
+    let writer = &invocations[producing];
+    if let Some(reason) = unfulfillable_artifact(tx, &execution.id, writer)? {
+        return Ok(Some(SettleArtifactVerdict::Unfulfillable { reason }));
+    }
+    let observations = tx.observations_for_execution(&execution.id)?;
+    Ok(writer
+        .required_artifacts
+        .iter()
+        .any(|required| {
+            matches!(
+                latest_artifact_fact(&observations, writer, &required.kind),
+                Some(ArtifactFact::Missing | ArtifactFact::Corrupt { .. })
+            )
+        })
+        .then_some(SettleArtifactVerdict::Recoverable))
 }
 
 fn assess_artifact(

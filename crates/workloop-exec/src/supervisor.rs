@@ -3034,9 +3034,31 @@ impl<P: ProcessControlPort> Supervisor<P> {
                             return Err(ExecError::Fault(detail));
                         }
                     };
-                    store.transact(|tx| {
-                        tx.apply(&Effect::InsertWorkerRequestBody { body: body.clone() })
+                    let committed = store.transact(|tx| {
+                        // The gate above is a single read: the first
+                        // durable dispatch marker must commit atomically
+                        // with a state re-check, or a cancel landing
+                        // between them settles the lane while this
+                        // dispatch still proceeds — a live remote
+                        // writer under a released slot (#566). The
+                        // earlier commit wins the race honestly: the
+                        // marker blocks the settle, or the settle
+                        // aborts the launch here.
+                        if tx
+                            .execution(&request.execution_id)?
+                            .is_none_or(|e| e.state != ExecutionState::Ready)
+                        {
+                            tx.apply(&Effect::MarkRequestConsumed {
+                                request_id: request.request_id.clone(),
+                            })?;
+                            return Ok(false);
+                        }
+                        tx.apply(&Effect::InsertWorkerRequestBody { body: body.clone() })?;
+                        Ok(true)
                     })?;
+                    if !committed {
+                        return Ok(());
+                    }
                     (invocation_id, body)
                 }
             };

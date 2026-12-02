@@ -190,7 +190,7 @@ Before mutation the caller retains `(origin, actor, idempotency_key)`, the exact
 | `intake-runs`, `intake-detail` | query | none — durable intake records |
 | `evidence export`, `evidence artifact` | query | none — read-only `rui-evidence/1` producer over recorded history ([rui evidence protocol v1](rui-evidence-v1.md)) |
 
-`cancel` acceptance records a stop intent; it is never stop proof — the Execution settles through the uncertain-stop path until writer safety is established. `acknowledge` applies to the current Attention version only and releases nothing.
+`cancel` acceptance records a stop intent and it is never stop proof — the Execution settles through the uncertain-stop path until writer safety is established, unless the durable record already establishes it (a `waiting` lane with no writer, launch, or external effect that can still act; a `stopping`/`uncertain` lane whose intent is already satisfied), in which case `cancel` settles `cancelled` directly. `acknowledge` applies to the current Attention version only and releases nothing.
 
 ## Failure-scenario matrix
 

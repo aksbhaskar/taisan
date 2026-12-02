@@ -3400,25 +3400,41 @@ fn a_failed_liveness_read_spawns_no_replacement_until_verified() {
     }
 
     // Reconciliation: the recorded identity verifies stopped — only now
-    // does the Execution settle (the recorded continue pauses it) and
-    // the slot release; reservations stay held for the preserved WIP.
+    // does the Execution settle. The finish's required artifact is
+    // missing, so the recorded continue lands the lane on bounded
+    // artifact recovery, not an operator pause: the slot and the
+    // reservations stay held for the recovered WIP, and still no
+    // replacement writer is spawned.
     sup.port.fail.set(false);
     sup.poll_invocations(&store, NOW).unwrap();
     let e = execution(&store, &eid);
     assert_eq!(
         e.state,
-        ExecutionState::Paused,
-        "the verified stop settles the recorded continue"
+        ExecutionState::Waiting,
+        "the verified stop continues the lane onto bounded recovery"
+    );
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the finish reported the required artifact missing: {e:?}"
     );
     assert_eq!(
         held_claims(&store),
-        (0, 2),
-        "the slot releases only after verification; reservations keep the WIP"
+        (1, 2),
+        "recovery holds the slot and reservations — still no replacement"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .len(),
+        1,
+        "no second writer is spawned by the verified stop either"
     );
     let record = store
         .transact(|tx| projection::supervision(tx, &eid))
         .unwrap()
         .unwrap();
     assert_eq!(record.writer_state, Some(WriterState::Stopped));
-    assert!(record.capacity_slot.is_none());
+    assert!(record.capacity_slot.is_some());
 }

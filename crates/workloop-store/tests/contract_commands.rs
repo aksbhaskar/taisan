@@ -4,6 +4,10 @@ use std::collections::BTreeSet;
 
 use workloop_core::command::*;
 use workloop_core::domain::*;
+use workloop_core::executor::{
+    EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCommandV1,
+    ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind,
+};
 use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
@@ -2802,6 +2806,14 @@ fn cancel_noop_reports_the_stored_version() {
             Ok(())
         })
         .unwrap();
+    // A `prepared` writer keeps the lane unproven — the repeated cancel
+    // below cannot settle it from durable records alone (#566).
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-unproven"),
+        }],
+    );
     // ready → stopping bumps the version once.
     let d = handle_command(
         &store,
@@ -2819,8 +2831,9 @@ fn cancel_noop_reports_the_stored_version() {
     .unwrap();
     accepted(&d);
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
-    // A repeated cancel while already stopping is an accepted no-op: it
-    // reports the stored version, never one the commit did not produce.
+    // A repeated cancel while already stopping — and still unproven — is
+    // an accepted no-op: it reports the stored version, never one the
+    // commit did not produce.
     let d = handle_command(
         &store,
         &config(),
@@ -2904,6 +2917,930 @@ fn cancel_queued_releases_the_resumed_executions_reservations() {
         "cancelled execution released its capacity slot"
     );
 }
+// ---- Cancel settles on durable records (#566): a wedged lane frees
+// its slot without endpoint liveness ----
+
+/// The G6 wedge: a `waiting`/`reconciliation` Execution whose writer is
+/// already proven gone held the single capacity slot with no recovery —
+/// `retry` refuses (not `failed`) and `cancel` used to route through
+/// `stopping`, which needs a live endpoint to produce a stop proof. With
+/// every writer resolved and no outstanding effect, `cancel` itself is
+/// the freeing command: it settles `cancelled` from durable records alone.
+#[test]
+fn cancel_waiting_with_settled_writer_frees_the_slot() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // The remote-lane shape G6 records: the bound terminal receipt
+    // already resolved the Invocation — the `started`-receipt consume
+    // commit landed long before — and the Execution parked in
+    // `waiting`/`reconciliation` behind an unreachable endpoint.
+    let mut inv = recorded_invocation(&e1, "inv-wedged");
+    inv.state = InvocationState::Done;
+    let mut effects = vec![
+        Effect::InsertInvocation {
+            invocation: inv.clone(),
+        },
+        Effect::InsertExecutorBinding {
+            binding: remote_binding(&inv.request_id, &inv.id.0),
+        },
+        Effect::MarkRequestConsumed {
+            request_id: inv.request_id.clone(),
+        },
+    ];
+    effects.extend(remote_terminal_effects(&inv.request_id, &inv.id.0));
+    apply_effects(&store, &effects);
+    let mut e = read_execution(&store, &e1);
+    e.state = ExecutionState::Waiting;
+    e.waiting_reason = Some(WaitingReason::Reconciliation);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Ready,
+        }],
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg2",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Cancelled);
+    assert_eq!(e.terminal_code.as_deref(), Some("cancelled"));
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the wedged lane released the capacity slot"
+    );
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "the cancelled execution released its write resources"
+    );
+    // The queue is unblocked: a later submit admits onto the freed slot.
+    let (_w2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg3"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e2, NOW)?.is_some(),
+                "a queued execution admits once the wedged slot is freed"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A `waiting` Execution whose writer is NOT proven resolved keeps the
+/// `stopping` path: a possibly-live writer is never fenced silently.
+#[test]
+fn cancel_waiting_with_unresolved_writer_still_stops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg4"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // A `prepared` writer may still act — the Execution goes `stopping`,
+    // which drives the recorded stop intent to a bound proof.
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-live"),
+        }],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg5",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Cancel));
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the slot stays held until the stop is proven"
+    );
+}
+
+/// A resolved local record with a recorded process identity is not stop
+/// proof — an unverified claim may have resolved the writer while the
+/// process still runs. `cancel` keeps the `stopping` path so the
+/// durable-intent → signal → inspect loop re-verifies every identity
+/// before the release; only a remote-bound record (its bound terminal
+/// receipt) or a never-identified writer settles from records alone.
+#[test]
+fn cancel_waiting_with_identified_local_writer_still_stops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg5b"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let mut inv = recorded_invocation(&e1, "inv-claimed");
+    inv.state = InvocationState::Done;
+    inv.process_identity = Some(ProcessIdentity {
+        pid: 4242,
+        started_at: "t0".into(),
+        pgid: Some(4242),
+    });
+    apply_effects(&store, &[Effect::InsertInvocation { invocation: inv }]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg5c",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Cancel));
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the slot stays held until the recorded identity inspects stopped"
+    );
+}
+
+/// An outstanding delivery-bound effect blocks the direct settle exactly
+/// the way it blocks `settle_after_writer_gone`: an `unknown` write may
+/// already have landed, so the lane keeps `stopping` until the outbox
+/// reconciles.
+#[test]
+fn cancel_waiting_with_outstanding_effect_still_stops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg6"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let mut inv = recorded_invocation(&e1, "inv-done");
+    inv.state = InvocationState::Done;
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: inv },
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-unresolved".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{work_id}", work_id = work_id.0),
+                        produced: rev("artifact-digest"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Unknown {
+                        reason: "receipt lost".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg7",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+}
+
+/// An `acknowledged` handoff row is not closed while its declared
+/// verification still owes evidence: the row commits in that state
+/// *before* the drive's verification pass records anything (and remote
+/// collection inserts it there directly), so a `cancel` settling here
+/// would orphan declared evidence that only lands while the Execution
+/// stays nonterminal. The lane keeps `stopping` until the recorded
+/// terminal result covers the requirement — then the same `cancel`
+/// settles.
+#[test]
+fn cancel_waiting_with_pending_verification_still_stops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "wg7v",
+                CommandBody::Submit {
+                    intent: "do the thing".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![vec!["verify".into()]],
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // A proven local writer — resolved, never identified — whose
+    // acknowledged artifact still owes its declared verification: the
+    // durable shape a crash (or remote collection) leaves between the
+    // acknowledge commit and the verification pass.
+    let mut inv = recorded_invocation(&e1, "inv-verified");
+    inv.state = InvocationState::Done;
+    inv.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: None,
+    }];
+    let artifact_id = format!("{}/artifact.json", inv.id.0);
+    let seq = store.transact(|tx| tx.alloc_seq()).unwrap();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: inv.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: artifact_id.clone(),
+                    invocation_id: inv.id.clone(),
+                    request_id: inv.request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: Some("produced-commit".into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 1,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg7w",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Stopping,
+        "an acknowledged row with pending verification is not accounted"
+    );
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the slot stays held until the declared evidence lands"
+    );
+
+    // The drive records the owed result over the same row; the repeated
+    // cancel then settles on durable proof.
+    record_verification_result(
+        &store,
+        &e1,
+        &artifact_id,
+        "verification_argv[0]",
+        VerificationOutcome::Pass,
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg7x",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+}
+
+/// A missing local handoff row is the pending window between the
+/// writer's finish and the drive's mint — for a v1 dispatch (no request
+/// body) exactly as for v2, since local writers owe rows either way. A
+/// `cancel` that settled in the gap would orphan the export and its
+/// declared verification; the lane keeps `stopping`, where the drive
+/// still owns the child (#566, review R2-001).
+#[test]
+fn cancel_waiting_with_unminted_artifact_row_still_stops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg7m"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // v1 shape: no worker request body — the durable marker that used to
+    // make the missing row read as "nothing owed".
+    let mut inv = recorded_invocation(&e1, "inv-prehandoff");
+    inv.state = InvocationState::Done;
+    inv.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: None,
+    }];
+    apply_effects(&store, &[Effect::InsertInvocation { invocation: inv }]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg7n",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Stopping,
+        "an unminted local handoff row is owed work, not absence"
+    );
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the slot stays held while the owed row is pending"
+    );
+}
+
+/// An in-flight remote dispatch is a writer the Invocation table cannot
+/// see yet: the binding/body/operation commit before the `started`
+/// receipt lands the Invocation. A `cancel` that settled in that window
+/// would release the slot under a writer about to exist — the recorded
+/// dispatch state keeps the lane `stopping` (#566, review R3-001).
+#[test]
+fn cancel_stopping_with_in_flight_remote_dispatch_still_stops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg9"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // The remote dispatch recorded its binding (and would record the
+    // request body) before the consume commit mints the Invocation.
+    apply_effects(
+        &store,
+        &[Effect::InsertExecutorBinding {
+            binding: remote_binding(&format!("{}:inv:0", e1.0), "inv-remote-pending"),
+        }],
+    );
+    // The first cancel routes through stopping — the ready arm.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg9b",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+
+    // The second cancel must not settle: a `started` receipt can still
+    // land a live writer under the released slot.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg9c",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Stopping,
+        "recorded remote dispatch state is a possibly-live writer"
+    );
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the slot stays held until the in-flight dispatch resolves"
+    );
+}
+
+/// A consumed request's recorded dispatch markers are history, not an
+/// owed launch: a refused remote dispatch leaves its binding/body rows
+/// durable, but consumption terminated the request — it can never land
+/// a writer. The settle reads only pending requests, so those markers
+/// never wedge the cancel (#566, review R4-002).
+#[test]
+fn cancel_waiting_with_consumed_dispatch_markers_still_settles() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg9d"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // The refused-dispatch remainder: the binding stayed durable when
+    // the request was consumed without an Invocation.
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertExecutorBinding {
+                binding: remote_binding(&format!("{}:inv:0", e1.0), "inv-refused"),
+            },
+            Effect::MarkRequestConsumed {
+                request_id: format!("{}:inv:0", e1.0),
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg9e",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "consumed dispatch history does not hold the slot"
+    );
+}
+
+/// A `stopping` Execution whose cancel intent is already provable settles
+/// on the repeated cancel — it does not wait for a fact that cannot
+/// arrive (a request that never launched, or a dead endpoint).
+#[test]
+fn cancel_settles_a_proven_stopping_lane() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg8"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // ready → stopping: the minted request never dispatched, so no
+    // Invocation exists and no process fact can ever arrive.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "wg9",
+                CommandBody::Cancel {
+                    work_id: work_id.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg10",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the proven stopping lane released the capacity slot"
+    );
+}
+
+/// `uncertain` carries genuine liveness doubt only while a writer is
+/// unresolved; once every Invocation is resolved the recorded cancel
+/// intent is durable truth and the repeated cancel completes it.
+#[test]
+fn cancel_uncertain_settles_when_the_writer_is_proven() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg11"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // The resolved writer the settle proof covers: `Done` with no
+    // recorded identity — resolved, and never launched.
+    let mut inv = recorded_invocation(&e1, "inv-proven");
+    inv.state = InvocationState::Done;
+    let mut e = read_execution(&store, &e1);
+    e.state = ExecutionState::Uncertain;
+    e.desired_action = Some(DesiredAction::Cancel);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: inv },
+            Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Ready,
+            },
+        ],
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg12",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+}
+
+/// A failure stop in progress keeps its cause: cancel against
+/// `uncertain`/`stopping` with desired `fail` stays the documented
+/// accepted no-op.
+#[test]
+fn cancel_during_a_failure_stop_is_still_a_noop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg13"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let mut e = read_execution(&store, &e1);
+    e.state = ExecutionState::Uncertain;
+    e.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Ready,
+        }],
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wg14",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Uncertain);
+    assert_eq!(e.desired_action, Some(DesiredAction::Fail));
+}
+
+/// A transient `unknown` liveness report parks the Execution
+/// `uncertain(continue)`; when a later pass proves the writer gone,
+/// the finish's own `missing` artifact fact — recorded while the lane
+/// was uncertain, where `assess_artifact` cannot transition on it —
+/// still owes bounded artifact recovery, never the `recoverable_stop`
+/// pause: the settle resolves `uncertain` under the recorded desired
+/// action, and `continue` means the lane's own bounded machinery, not
+/// an operator decision (#568 CI).
+#[test]
+fn an_uncertain_settle_with_a_missing_artifact_returns_to_bounded_recovery() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg15"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // The writer whose exit the finish proves below: declared
+    // artifacts and a recorded identity, so its `Exited` fact resolves
+    // the Invocation `Done`.
+    let mut inv = recorded_invocation(&e1, "inv-unc-missing");
+    inv.process_identity = Some(ProcessIdentity {
+        pid: 4242,
+        started_at: "t0".into(),
+        pgid: Some(4242),
+    });
+    inv.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: None,
+    }];
+    let mut e = read_execution(&store, &e1);
+    e.state = ExecutionState::Uncertain;
+    e.desired_action = Some(DesiredAction::Continue);
+    e.uncertain_since_unix_seconds = Some(NOW);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: inv },
+            Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Ready,
+            },
+        ],
+    );
+    // The finish's own ordering: artifact facts land while the
+    // Execution is still `uncertain`, then the terminal process fact
+    // proves the writer gone and settles the lane.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-unc-missing".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Missing,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc-missing".into()),
+                process_identity: "4242@t0".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "missing evidence after the proven exit enters bounded recovery, not an operator pause: {e:?}"
+    );
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the recovery pass keys on the recorded reason: {e:?}"
+    );
+    assert_eq!(
+        e.desired_action, None,
+        "the settle consumed the recorded desired action: {e:?}"
+    );
+    assert_eq!(e.uncertain_since_unix_seconds, None, "{e:?}");
+    assert!(
+        e.recovery_deadline_unix_seconds.is_some(),
+        "the bounded deadline anchors at the transition into recovery: {e:?}"
+    );
+}
+
+/// The structural-refusal twin: a finish that recorded
+/// `unfulfillable` while the lane was `uncertain(continue)` settles
+/// `failed` with `artifact_unfulfillable` on the proven exit — the
+/// same terminal `assess_completion` applies, never the
+/// `recoverable_stop` pause and never a recovery attempt against a
+/// slot that can never hold the bound evidence.
+#[test]
+fn an_uncertain_settle_with_an_unfulfillable_artifact_fails_like_a_clean_finish() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("wg16"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let mut inv = recorded_invocation(&e1, "inv-unc-refused");
+    inv.process_identity = Some(ProcessIdentity {
+        pid: 4243,
+        started_at: "t0".into(),
+        pgid: Some(4243),
+    });
+    inv.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: None,
+    }];
+    let mut e = read_execution(&store, &e1);
+    e.state = ExecutionState::Uncertain;
+    e.desired_action = Some(DesiredAction::Continue);
+    e.uncertain_since_unix_seconds = Some(NOW);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: inv },
+            Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Ready,
+            },
+        ],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-unc-refused".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Unfulfillable {
+                    reason: "workspace-root artifact.json is tracked repository content".into(),
+                },
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc-refused".into()),
+                process_identity: "4243@t0".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "the structural refusal settles terminal, not an operator pause: {e:?}"
+    );
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("artifact_unfulfillable"),
+        "the recorded collision reason survives the uncertain settle: {e:?}"
+    );
+    assert_ne!(
+        e.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the refused slot never burns the recovery budget: {e:?}"
+    );
+    assert_eq!(e.recovery_attempts_used, 0, "{e:?}");
+}
+
 #[test]
 fn judgments_bind_to_the_recorded_head() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -3085,6 +4022,89 @@ fn invocation_budget_exhaustion_is_a_committed_failure() {
     );
 }
 // ---- Observations: launch refusal (docs/lifecycle.md: `ready` → paused) ----
+
+/// The durable proof a remote terminal adoption leaves (`adopt_terminal`
+/// resolves the writer only on a bound-incarnation `stopped` receipt):
+/// the recorded `observe` operation plus its receipt — the exact rows
+/// reconcile commits before the Invocation can read `Done` remotely.
+/// The settle's remote-bound trust rests on this premise, so the
+/// wedge fixture carries the real rows, not just their outcome
+/// (#566, review R5-002).
+fn remote_terminal_effects(request_id: &str, invocation_id: &str) -> Vec<Effect> {
+    let identity = ExecutorIdentity {
+        installation_id: "install-a".into(),
+        endpoint_id: "executor-a".into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: "inc-1".into(),
+        request_id: request_id.into(),
+        invocation_id: invocation_id.into(),
+        request_digest: "f".repeat(64),
+    };
+    let operation_id = format!("{request_id}:observe:1");
+    let command = ExecutorCommandV1::new(
+        identity.clone(),
+        operation_id.clone(),
+        OperationKind::Observe,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let operation = ExecutorOperation::new(&command).unwrap();
+    let receipt = ExecutorReceiptV1::new(
+        identity,
+        "inc-1",
+        operation_id.clone(),
+        OperationKind::Observe,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        serde_json::json!({
+            "status": "stopped",
+            "sequence": 1,
+            "proof": {
+                "incarnation_id": "inc-1",
+                "manner": "signal",
+                "proof_digest": "p".repeat(64),
+                "snapshot_digest": "s".repeat(64),
+                "proven_at_unix_seconds": NOW,
+            }
+        }),
+    )
+    .unwrap();
+    vec![
+        Effect::RecordExecutorCommand { operation },
+        Effect::RecordExecutorReceipt {
+            request_id: request_id.into(),
+            operation_id,
+            receipt_body: receipt.to_canonical_bytes().unwrap(),
+        },
+    ]
+}
+
+/// A remote executor binding row for the invocation's request — the
+/// durable marker that makes a resolved writer's record its own stop
+/// proof (the bound terminal receipt), which is what lets `cancel`
+/// settle a wedged remote lane without the endpoint (#566).
+fn remote_binding(request_id: &str, invocation_id: &str) -> ExecutorBinding {
+    ExecutorBinding::new(ExecutorBindingFields {
+        installation_id: "install-a".into(),
+        endpoint_id: "executor-a".into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: "inc-1".into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: request_id.into(),
+        invocation_id: invocation_id.into(),
+        request_digest: "f".repeat(64),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: ExecutorLimits {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_item_count: 32,
+            operation_timeout_ms: 3_600_000,
+        },
+    })
+    .unwrap()
+}
 
 fn recorded_invocation(eid: &ExecutionId, id: &str) -> Invocation {
     Invocation {
