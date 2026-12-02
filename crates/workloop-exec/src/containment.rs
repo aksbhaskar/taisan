@@ -884,8 +884,12 @@ pub fn bwrap_args(
     // loopback, its own process table (escaped descendants die with
     // the namespace init), and its own SysV/POSIX IPC objects.
     // `--die-with-parent` ties the sandbox leader's life to the
-    // supervisor's spawn; `--new-session` detaches it into its own
-    // session like every other launch.
+    // supervising *process*: the parent-death signal is thread-scoped,
+    // so the flag only means that because every supervised `spawn`
+    // forks on the process-lifetime launcher thread
+    // (`crate::launcher`), never on an op thread (#569).
+    // `--new-session` detaches it into its own session like every
+    // other launch.
     args.extend(
         [
             "--unshare-user",

@@ -786,9 +786,10 @@ fn directory_occupants(
     Ok(out)
 }
 
-impl ProcessControlPort for PosixProcessControl {
-    fn spawn(
-        &self,
+impl PosixProcessControl {
+    /// The actual fork+identity-capture, run on whichever thread calls
+    /// it. `spawn` never calls this on the caller's thread: see below.
+    fn spawn_on_current_thread(
         argv: &[String],
         cwd: &Path,
         env: &WorkerEnv,
@@ -834,6 +835,38 @@ impl ProcessControlPort for PosixProcessControl {
             started_at,
             pgid: if pgid > 0 { Some(pgid) } else { None },
         })
+    }
+}
+
+impl ProcessControlPort for PosixProcessControl {
+    fn spawn(
+        &self,
+        argv: &[String],
+        cwd: &Path,
+        env: &WorkerEnv,
+    ) -> Result<ProcessIdentity, SpawnError> {
+        // A contained launch's `--die-with-parent` binds the sandbox to
+        // the *thread* that forked it — the parent-death signal is
+        // thread-scoped. `spawn` is called from threads that end right
+        // after dispatch (an executor session handler, a dispatch
+        // pass), so a fork here would SIGKILL every contained worker
+        // that outlives its op (#569). The fork therefore runs on the
+        // process-lifetime launcher thread: the child dies with the
+        // supervising process, never with an op thread.
+        let argv = argv.to_vec();
+        let cwd = cwd.to_path_buf();
+        let env = env.clone();
+        crate::launcher::run(move || Self::spawn_on_current_thread(&argv, &cwd, &env)).map_err(
+            |e| match e {
+                // The job never ran — definitely no process exists.
+                crate::launcher::RunError::NotRun(reason) => SpawnError::Refused { reason },
+                // The job ran and panicked partway — a process may exist.
+                crate::launcher::RunError::Panicked => SpawnError::Unknown {
+                    reason: "the launch job panicked on the spawn thread".into(),
+                    pgid: None,
+                },
+            },
+        )?
     }
 
     fn snapshot_descendants(&self, leader_pid: i32) -> Result<Vec<ProcessIdentity>, String> {
@@ -7343,6 +7376,49 @@ mod tests {
             "a same-group straggler must be killed with the probe leader"
         );
         let _ = std::fs::remove_file(&marker);
+    }
+
+    /// `spawn` forks on the process-lifetime launcher thread, never on
+    /// the caller's: a launch dispatched from a thread that then exits
+    /// — an executor session handler, a dispatch pass — stays alive
+    /// and remains inspectable, signallable, and reapable. Under
+    /// `--die-with-parent` a fork on the dead caller thread would
+    /// already have been signalled (#569).
+    #[test]
+    fn a_spawned_child_outlives_the_calling_thread() {
+        let identity = std::thread::spawn(|| {
+            PosixProcessControl
+                .spawn(
+                    &["/bin/sleep".into(), "30".into()],
+                    Path::new("/tmp"),
+                    &WorkerEnv::default(),
+                )
+                .expect("spawn reports the leader identity")
+        })
+        .join()
+        .expect("the calling thread finished the spawn");
+        assert_eq!(
+            PosixProcessControl.inspect(&identity),
+            ProcessEvidence::Alive {
+                identity: identity.clone()
+            }
+        );
+        assert_eq!(
+            PosixProcessControl.signal_verified(&identity, libc::SIGKILL),
+            SignalOutcome::Sent
+        );
+        // Settle past the signal, then reap — the port's own
+        // inspect/signal/reap all still work from a thread other than
+        // the one that forked the child.
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = PosixProcessControl.reap(identity.pid);
+        assert_eq!(
+            PosixProcessControl.inspect(&identity),
+            ProcessEvidence::Stopped {
+                identity,
+                exit_code: None
+            }
+        );
     }
 
     /// An empty mount plan for `contained_exec` boundary tests — the
