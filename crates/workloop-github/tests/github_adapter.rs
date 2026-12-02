@@ -1097,6 +1097,66 @@ fn unknown_result_stays_outstanding_until_reconciled_by_action_id() {
     );
 }
 
+/// The lease is the whole write policy (#570): the transport double
+/// records no `produced → prior` edge for a guarded write, so a re-based
+/// republish reconciles the displaced head as not-applied — the
+/// adapter's ancestry read sees only declared parentage.
+#[test]
+fn a_rebased_republish_reconciles_the_displaced_push_not_applied() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "rebased-republish");
+
+    // The original push landed head-old; its receipt was lost.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().lose_response("write_ref");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Unknown { .. }
+    ));
+
+    // The re-based republish moves the ref under the lease: head-new
+    // is not a descendant of head-old — no ancestry was declared.
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW + 5).unwrap();
+    assert_eq!(
+        adapter.client().branch_head(&repo(), "work/w").as_deref(),
+        Some("head-new"),
+        "the lease carried the re-based head"
+    );
+
+    // The displaced push does not reconcile: head-new does not
+    // contain head-old — the write invented no ancestry for it.
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 10)
+        .unwrap();
+    assert_eq!(resolved, vec![push_id.clone()]);
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "reconciled: the branch does not contain the produced revision".into()
+        }
+    );
+}
+
 /// #514: an `unknown` open reconciles on the intent's own payload, not
 /// the recorded revision — a create that landed and then watched the
 /// pull's head follow the source branch past the recorded push is

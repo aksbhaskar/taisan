@@ -63,7 +63,8 @@ pub struct InMemoryGitHub {
     /// `(repository, branch)` → head object id.
     branches: BTreeMap<(String, String), String>,
     /// `(repository, child)` → parent object id — ancestry for the
-    /// read-back relation of a push.
+    /// read-back relation of a push. Test-declared fact — racer-move
+    /// controls record edges; a guarded ref write never implies one.
     parents: BTreeMap<(String, String), String>,
     /// `(repository, change id)` → stored pull request.
     pulls: BTreeMap<(String, String), PullRecord>,
@@ -556,12 +557,11 @@ impl GitHubApi for InMemoryGitHub {
                 reason: "stale_head".into(),
             });
         }
-        if let Some(prior) = actual.as_ref() {
-            self.parents.insert(
-                (repository.to_string(), new_head.to_string()),
-                prior.clone(),
-            );
-        }
+        // The write moves the ref only — it never records a
+        // `new_head → prior` ancestry edge: under the lease-only
+        // policy the produced head need not descend, so the remote's
+        // commit ancestry stays test-declared fact, never implied by
+        // the push.
         self.note_object(repository, new_head);
         self.branches.insert(
             (repository.to_string(), branch.to_string()),

@@ -249,7 +249,7 @@ impl GitlabFixture {
                 produced,
                 expected_prior,
             } => {
-                // The same fast-forward guard the GitHub fixture
+                // The same guarded move the GitHub fixture
                 // models: a moved remote ref refuses the write.
                 let actual = self
                     .projects

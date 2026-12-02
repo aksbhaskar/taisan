@@ -740,8 +740,8 @@ struct MergeRequest {
 /// numbering, a change-request head derived from its source branch —
 /// plus the denial and lost-response injection the named runs drive.
 /// The guarded push enforces the absent/exact prior-ref condition at
-/// the write boundary; ancestry (fast-forward) checking is a live-check
-/// item the fixture cannot model on opaque object ids.
+/// the write boundary — the lease is the whole policy and the produced
+/// head need not descend from the prior (#570).
 #[derive(Debug, Default)]
 pub struct GitlabSpikeRemote {
     /// `(host, repository)` identity → project state. Keying on the

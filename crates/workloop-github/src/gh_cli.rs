@@ -22,15 +22,17 @@
 //! installation-owned handoff repository — see
 //! [`GhCliApi::with_git_transport`]) the write is a real `git push`:
 //! the produced objects upload in the same server-side ref update and
-//! `--force-with-lease` makes the prior-position guard atomic. Without
-//! one it falls back to the refs API — which cannot stage objects, so
-//! a head the host has never seen fails the write honestly, and which
-//! retains a known limitation recorded for the runbook: the API has
-//! no compare-and-swap on the prior value, so the guard is
-//! read-then-write plus the server-side fast-forward check
-//! (`force: false`); a ref moved by a third party in the narrow window
-//! between the read and the PATCH can still be overwritten when the
-//! new head remains a descendant.
+//! `--force-with-lease` makes the prior-position guard atomic — the
+//! ref may move to the bound head only while the remote still holds
+//! `expected_prior`, descendant or not (a judged fix may rebase its
+//! produced head; #570). Without one it falls back to the refs API —
+//! which cannot stage objects, so a head the host has never seen fails
+//! the write honestly, and which holds a conservative subset of the
+//! same policy: the API has no compare-and-swap on the prior value, so
+//! the guard is read-then-write plus the server-side fast-forward
+//! check (`force: false`); a ref moved by a third party in the narrow
+//! window between the read and the PATCH can still be overwritten when
+//! the new head remains a descendant.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -151,11 +153,6 @@ fn spawn_with_retry(
 /// DNS, reset, TLS) where no HTTP answer exists.
 struct GhOutput {
     success: bool,
-    /// The child's exit code — `None` when the process died to a
-    /// signal. `merge-base --is-ancestor` distinguishes a verdict
-    /// (`1`) from an undeterminable answer (`128`), which `success`
-    /// alone cannot.
-    code: Option<i32>,
     http_status: Option<u16>,
     stdout: String,
     stderr: String,
@@ -503,7 +500,6 @@ impl GhCliApi {
         let stderr = buffer_string(&stderr_buf);
         Ok(GhOutput {
             success: status.success(),
-            code: status.code(),
             http_status: http_status(stderr.trim()),
             stdout: stdout.trim().to_string(),
             stderr: stderr.trim().to_string(),
@@ -658,9 +654,9 @@ impl GhCliApi {
     }
 
     /// The scrubbed environment every `git` child runs under — the
-    /// object transport's push and the local `merge-base` ancestry
-    /// check alike: no ambient config, prompts dead, replacement
-    /// objects denied (a `replace` ref could fake ancestry), HTTPS
+    /// object transport's push: no ambient config, prompts dead,
+    /// replacement objects denied (a `replace` ref could substitute
+    /// pushed objects), HTTPS
     /// only. `config` appends env-scoped `GIT_CONFIG_KEY_N`/
     /// `GIT_CONFIG_VALUE_N` pairs — the emptied credential helper
     /// and, for the push, the Authorization extraHeader whose value
@@ -709,14 +705,15 @@ impl GhCliApi {
     /// updates the remote ref in one server-side operation —
     /// `--force-with-lease` makes the prior-position guard atomic on
     /// the host, closing the refs-API read-then-write window the
-    /// module header records. Two guards, not one: the lease covers
-    /// only the ref's *position*, so a `merge-base --is-ancestor`
-    /// check first re-states the descendant requirement the refs
-    /// API's `force: false` enforced server-side — the push alone
-    /// would happily rewrite the branch to a non-descendant history.
-    /// An absent `expected_prior` is a new ref: there is no ancestry
-    /// to check, only the empty lease's must-not-exist guard. The
-    /// child runs under a scrubbed environment: no ambient config,
+    /// module header records. The lease is the whole write policy:
+    /// the ref may move to `new_head` while — and only while — the
+    /// remote still holds `expected_prior`. Whether `new_head`
+    /// descends from the prior is deliberately not checked: the head
+    /// being published is the durable produced artifact, and a judged
+    /// fix may legitimately rebase it onto the request base (#570).
+    /// An absent `expected_prior` is a new ref: the empty lease's
+    /// must-not-exist guard. The child runs under a scrubbed
+    /// environment: no ambient config,
     /// no credential helper, prompts dead, HTTPS only — the bound
     /// credential (or the ambient gh token for the `default` slot)
     /// reaches it only as an Authorization header value carried in
@@ -746,47 +743,6 @@ impl GhCliApi {
         // git spawn so a credential that cannot form it refuses fast
         // with an explicit reason, never a retry-burning remote 401.
         let authorization = push_authorization(&token)?;
-        // The descendant guard the refs API's `force: false` enforced
-        // server-side, re-stated locally before any write is issued:
-        // `--force-with-lease` guards only the ref's position and
-        // would happily rewrite history to a non-descendant head.
-        // `merge-base --is-ancestor` distinguishes its verdict (exit
-        // 1) from an answer it cannot give (128 — a missing object),
-        // which refuses rather than pushing blind. The check runs
-        // after credential resolution: a transport that cannot
-        // authenticate never spawns git at all.
-        if let Some(prior) = expected_prior {
-            let output = self.run_plain(
-                &self.git.clone(),
-                &[
-                    "-C".to_string(),
-                    object_source.to_string_lossy().into_owned(),
-                    "merge-base".to_string(),
-                    "--is-ancestor".to_string(),
-                    prior.to_string(),
-                    new_head.to_string(),
-                ],
-                Some(&self.scrubbed_git_env(&[])),
-            )?;
-            match output.code {
-                Some(0) => {}
-                Some(1) => {
-                    return Err(ApiError::Refused {
-                        reason: "non_fast_forward".into(),
-                    });
-                }
-                _ => {
-                    let detail = if output.stderr.is_empty() {
-                        output.stdout
-                    } else {
-                        output.stderr
-                    };
-                    return Err(ApiError::Refused {
-                        reason: format!("git merge-base --is-ancestor: {detail}"),
-                    });
-                }
-            }
-        }
         // The prior-position guard rides in the push itself: the
         // server refuses the update unless the remote ref still
         // holds `expected_prior` — and an empty expectation means

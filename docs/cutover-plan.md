@@ -48,7 +48,7 @@ proposed.
 | --- | --- | --- |
 | Work identity, deduplication, finding/decision binding, artifact integrity | U1 (#66) | "same-head growth, missing/wrong effect facts, invalid/corrupt artifacts ... identity collisions/rename"; #24 finding coverage |
 | Authentication, permissions, configuration, retention | U2 (#67) | "denied/missing/expired credentials visible; no secrets in argv/log/export; worker cannot use inherited GitHub writes"; retention pins for active/paused/recovering/unknown-effect bodies |
-| Remote effects, repository/PR/head binding | U3 (#68, reusing #17) | "separate guarded fast-forward push, PR create/update, comments, reviews, replies/thread actions and ready effects"; lost response, duplicate events, stale head; "unknown never authorizes blind replay" |
+| Remote effects, repository/PR/head binding | U3 (#68, reusing #17) | "separate prior-position-guarded push, PR create/update, comments, reviews, replies/thread actions and ready effects"; lost response, duplicate events, stale head; "unknown never authorizes blind replay" |
 | Worker start evidence, artifact handoff | U4 (#69) | "duplicate/lost start, unknown liveness, stop proof, missing/invalid artifacts, stale revision and denied writes"; "no running-Invocation migration" |
 | Retry/resume, capacity, terminal reconciliation, Attention | U5 (#70) | "durable bounded automatic recovery across Executions, stop/reconcile/requeue, persisted backoff and terminal retry-intent retirement"; restart at ready/spawn/stop/effect boundaries |
 | Admission | U6 (#71) | "same snapshot/policy yields same identity; duplicates and stale sources handled; unauthorized sources refused" |

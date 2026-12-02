@@ -620,7 +620,7 @@ Planned proof for AC1: Observe the same conflict twice and create one current ho
 
 ## R293
 
-Non-fast-forward publication refusal. A rejected guarded push retains the old artifact and definite refusal reason, then requires current host evidence and fresh guards. Do not import automatic patch replay onto a moved head or reuse old verification for the rebased change; permission denial follows environment repair.
+Publication refusal on a moved ref. A rejected guarded push retains the old artifact and definite refusal reason, then requires current host evidence and fresh guards; a re-based produced head the lease still covers publishes normally (#570). Do not import automatic patch replay onto a moved head or reuse old verification for the rebased change; permission denial follows environment repair.
 
 Planned proof for AC1: Move the branch before a guarded push and refuse the update without dispatching an unapproved replay; inject permission denial and retain its distinct repair prerequisite. See the [governing contract](evidence-gates.md#stage-effects-and-reconciliation).
 

@@ -206,7 +206,9 @@ pub struct FixtureGithub {
     objects: std::collections::BTreeSet<String>,
     /// `object` → parent object: the remote's commit ancestry, used to
     /// classify the observed ref against the produced revision on a
-    /// read-back (`Equal`/`Ancestor`/`Diverged`).
+    /// read-back (`Equal`/`Ancestor`/`Diverged`). Test-declared fact —
+    /// `set_parent` and racer-move controls record edges; a guarded
+    /// ref write never implies one.
     parents: BTreeMap<String, String>,
     /// `change_request_id` → the remote's stored title/body: what a
     /// metadata update wrote and a fresh read returns.
@@ -803,7 +805,9 @@ impl FixtureGithub {
     }
 
     /// Test control: record `child`'s parent in the remote's commit
-    /// ancestry — the fact a fast-forward push implies.
+    /// ancestry — declared fact; a push never implies it, so a
+    /// produced head descends from the prior only when the test says
+    /// so (the model of a fast-forward write).
     pub fn set_parent(&mut self, child: &str, parent: &str) {
         self.note_object(child);
         self.parents.insert(child.to_string(), parent.to_string());
@@ -2947,11 +2951,13 @@ impl FixtureGithub {
                 produced,
                 expected_prior,
             } => {
-                // The guarded fast-forward: the remote ref must still
-                // hold the position recorded at intent time (`None` =
-                // absent). A moved ref refuses the write — no ref
-                // update occurs, and the fresh position surfaces so
-                // the caller can re-issue against it.
+                // The guarded move: the remote ref must still hold the
+                // position recorded at intent time (`None` = absent) —
+                // the lease is the whole policy, and the produced head
+                // need not descend from the prior (#570). A moved ref
+                // refuses the write — no ref update occurs, and the
+                // fresh position surfaces so the caller can re-issue
+                // against it.
                 let key = (intent.repository.to_string(), branch.clone());
                 let actual = self.branches.get(&key).cloned();
                 let expected = expected_prior.as_ref().map(|p| p.object.clone());
@@ -2992,9 +2998,11 @@ impl FixtureGithub {
                     return Ok(AttemptOutcome::Attempted);
                 }
                 self.branches.insert(key.clone(), produced.object.clone());
-                if let Some(prior) = &actual {
-                    self.parents.insert(produced.object.clone(), prior.clone());
-                }
+                // The write moves the ref only — it never records
+                // `produced → prior` ancestry: the lease is the whole
+                // policy and the produced head need not descend, so
+                // the remote's commit ancestry stays test-declared
+                // fact (`set_parent`), never implied by the push.
                 self.note_object(&produced.object);
                 self.branch_actors.insert(key, authenticated.clone());
                 self.bump(&ReadSubject::Head {
