@@ -16,6 +16,7 @@ use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_github::fixture::{CredentialBook, FixtureGithub};
+use workloop_github::sparse_fixture::SparseHost;
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -1130,6 +1131,176 @@ fn ancestor_push_reconciles_from_the_bound_actor_not_the_last_ref_mover() {
         }
         other => panic!("push receipt missing RefPublished: {other:?}"),
     }
+}
+
+/// The lease is the whole write policy (#570): a guarded push may move
+/// the ref to a produced head that does not descend from the recorded
+/// prior. The remote's commit ancestry is declared fact — the write
+/// must not invent a `produced → prior` link — so a re-based republish
+/// reconciles the displaced head `Absent`, never `Ancestor`.
+#[test]
+fn a_rebased_republish_fabricates_no_ancestry_for_the_displaced_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-rebased-republish");
+    let mut gh = FixtureGithub::new();
+
+    // The original push landed head-old; its receipt was lost.
+    gh.set_branch(&repo(), "work/w", "head-old", &publisher());
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+
+    // The re-based republish moves the ref under the lease: head-new
+    // is not a descendant of head-old — no ancestry was declared.
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        gh.remote_head(&repo(), "work/w"),
+        Some("head-new".to_string()),
+        "the lease carried the re-based head"
+    );
+
+    // The displaced push does not reconcile: head-new does not
+    // contain head-old — the write invented no ancestry for it.
+    let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(report.applied, 0, "no ancestor relation was fabricated");
+    assert_eq!(
+        intent(&store, &push_id).status,
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        },
+    );
+}
+
+/// The mirror of the rebased case: when the produced head genuinely
+/// descends from the recorded prior, the test declares that ancestry —
+/// the write carries it, and the displaced push still reconciles
+/// `Ancestor`.
+#[test]
+fn declared_ancestry_still_reconciles_a_superseded_push_as_ancestor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-declared-ancestor");
+    let mut gh = FixtureGithub::new();
+
+    gh.set_branch(&repo(), "work/w", "head-old", &publisher());
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+
+    // A fast-forward republish: the test declares head-new's real
+    // parentage — the push itself records none.
+    gh.set_parent("head-new", "head-old");
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+
+    let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        report.applied, 1,
+        "declared ancestry proves the push landed"
+    );
+    let settled = intent(&store, &push_id);
+    assert_eq!(settled.status, HostActionStatus::Applied);
+    match &settled.effects[..] {
+        [
+            NormalizedEffectFact::RefPublished {
+                produced,
+                observed,
+                relation,
+                ..
+            },
+        ] => {
+            assert_eq!(*produced, rev("head-old"));
+            assert_eq!(*observed, rev("head-new"));
+            assert_eq!(*relation, RefRelation::Ancestor);
+        }
+        other => panic!("push receipt missing RefPublished: {other:?}"),
+    }
+}
+
+/// The same non-edge guarantee on the second independent remote model:
+/// `SparseHost`'s guarded write moves the ref only, so a re-based
+/// republish reconciles the displaced head `Absent`, never `Ancestor`.
+#[test]
+fn a_sparse_host_rebased_republish_fabricates_no_ancestry() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-sparse-rebased-republish");
+    let mut gh = SparseHost::new();
+
+    gh.set_branch(&repo(), "work/w", "head-old", &publisher());
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        gh.remote_head(&repo(), "work/w"),
+        Some("head-new".to_string()),
+        "the lease carried the re-based head"
+    );
+
+    let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(report.applied, 0, "no ancestor relation was fabricated");
+    assert_eq!(
+        intent(&store, &push_id).status,
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        },
+    );
 }
 
 /// The create reconciles from the opener record, not the mutable

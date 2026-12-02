@@ -58,7 +58,9 @@ pub struct SparseHost {
     next_number: BTreeMap<String, u64>,
     /// `object` → parent object: the remote's recorded commit ancestry,
     /// used to classify an observed ref against the produced revision
-    /// on a read-back (`Equal`/`Ancestor`/`Diverged`).
+    /// on a read-back (`Equal`/`Ancestor`/`Diverged`). Test-declared
+    /// fact — racer-move controls record edges; a guarded ref write
+    /// never implies one.
     parents: BTreeMap<String, String>,
     /// Remote mutations a racing actor lands after each successful
     /// adapter write, before the read-back — the write/read gap a real
@@ -936,7 +938,7 @@ impl SparseHost {
                 produced,
                 expected_prior,
             } => {
-                // The same fast-forward guard the main fixture models:
+                // The same guarded move the main fixture models:
                 // a moved remote ref refuses the write.
                 let key = (intent.repository.to_string(), branch.clone());
                 let actual = self.branches.get(&key).cloned();
@@ -984,9 +986,11 @@ impl SparseHost {
                     (intent.repository.to_string(), branch.clone()),
                     authenticated.clone(),
                 );
-                if let Some(prior) = &actual {
-                    self.parents.insert(produced.object.clone(), prior.clone());
-                }
+                // The write moves the ref only — it never records
+                // `produced → prior` ancestry: under the lease-only
+                // policy the produced head need not descend, so
+                // recorded ancestry stays test-declared fact, never
+                // implied by the push.
                 self.bump(&ReadSubject::Head {
                     repository: intent.repository.clone(),
                     branch: branch.clone(),

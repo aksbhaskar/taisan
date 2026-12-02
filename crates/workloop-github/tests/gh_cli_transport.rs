@@ -1021,8 +1021,8 @@ fn write_ref_pushes_objects_through_git_transport() {
         "the push runs from the object source: {argv}"
     );
     assert!(
-        argv.contains("merge-base --is-ancestor expected111 new000"),
-        "a guarded write proves the produced head descends from the prior: {argv}"
+        !argv.contains("merge-base"),
+        "the lease is the whole write policy — no local ancestry check precedes the push: {argv}"
     );
     assert!(
         argv.contains("--force-with-lease=refs/heads/b:expected111"),
@@ -1086,67 +1086,37 @@ fn write_ref_creates_via_git_transport_with_an_empty_lease() {
 }
 
 #[test]
-fn git_transport_refuses_a_non_descendant_head() {
-    // `--force-with-lease` guards only the ref's position: without
-    // the local ancestry check the push would happily rewrite the
-    // branch to a non-descendant history, where the refs-API
-    // `force: false` refused it server-side.
+fn git_transport_moves_a_rebased_head_under_the_lease() {
+    // Issue #570: a judged fix may produce a head that does not
+    // descend from the published head. `--force-with-lease` is the
+    // whole write policy — the ref moves to the bound produced head
+    // while the remote still holds `expected_prior`, descendant or
+    // not, so republish of a re-based fix reaches an applied outcome
+    // instead of a local `non_fast_forward` refusal.
     let dir = tempdir("git-push-nonff");
     let gh = stub_gh_for_push(&dir);
-    let git = stub_git(
-        &dir,
-        "if [ \"$3\" = \"merge-base\" ]; then exit 1; fi\nexit 0\n",
-    );
+    let git = stub_git(&dir, "exit 0\n");
     let store = dir.join("handoff-repo.git");
     fs::create_dir_all(&store).unwrap();
     let mut api = GhCliApi::with_gh(gh)
         .with_git(git)
         .with_git_transport(&store);
-    let err = api
-        .write_ref(&repository(), "b", "new000", Some("expected111"))
-        .unwrap_err();
-    assert_eq!(
-        err,
-        ApiError::Refused {
-            reason: "non_fast_forward".into()
-        },
-        "a non-descendant produced head is a definite refusal"
+    let head = api
+        .write_ref(&repository(), "b", "rebased000", Some("expected111"))
+        .unwrap();
+    assert_eq!(head, "rebased000");
+    let argv = git_calls(&dir);
+    assert!(
+        argv.contains("--force-with-lease=refs/heads/b:expected111"),
+        "the lease carries the guarded prior head: {argv}"
     );
     assert!(
-        !git_calls(&dir).lines().any(|l| l.contains(" push ")),
-        "the push is never issued: {}",
-        git_calls(&dir)
-    );
-}
-
-#[test]
-fn git_transport_refuses_when_ancestry_cannot_be_determined() {
-    // A `merge-base` that cannot answer (missing object, corrupt
-    // store) is not a verdict — the write refuses rather than
-    // pushing blind. Definite refusal, not Unknown: nothing reached
-    // the remote.
-    let dir = tempdir("git-push-nobase");
-    let gh = stub_gh_for_push(&dir);
-    let git = stub_git(
-        &dir,
-        "if [ \"$3\" = \"merge-base\" ]; then echo 'fatal: Not a valid object name expected111' >&2; exit 128; fi\nexit 0\n",
-    );
-    let store = dir.join("handoff-repo.git");
-    fs::create_dir_all(&store).unwrap();
-    let mut api = GhCliApi::with_gh(gh)
-        .with_git(git)
-        .with_git_transport(&store);
-    let err = api
-        .write_ref(&repository(), "b", "new000", Some("expected111"))
-        .unwrap_err();
-    assert!(
-        matches!(err, ApiError::Refused { .. }),
-        "an undeterminable ancestry refuses, never pushes blind: {err:?}"
+        argv.contains("rebased000:refs/heads/b"),
+        "the refspec moves the ref to the bound produced head: {argv}"
     );
     assert!(
-        !git_calls(&dir).lines().any(|l| l.contains(" push ")),
-        "the push is never issued: {}",
-        git_calls(&dir)
+        !argv.contains("merge-base"),
+        "no ancestry check runs — descent is not part of the publish contract: {argv}"
     );
 }
 
@@ -1199,7 +1169,7 @@ fn git_transport_lease_failure_reports_stale_head() {
     let gh = stub_gh_for_push(&dir);
     let git = stub_git(
         &dir,
-        "if [ \"$3\" = \"merge-base\" ]; then exit 0; fi\necho '! refs/heads/b:refs/heads/b [rejected] (stale info)'\nexit 1\n",
+        "echo '! refs/heads/b:refs/heads/b [rejected] (stale info)'\nexit 1\n",
     );
     let store = dir.join("handoff-repo.git");
     fs::create_dir_all(&store).unwrap();
@@ -1224,7 +1194,7 @@ fn git_transport_rejection_is_a_definite_refusal() {
     let gh = stub_gh_for_push(&dir);
     let git = stub_git(
         &dir,
-        "if [ \"$3\" = \"merge-base\" ]; then exit 0; fi\necho '! refs/heads/b:refs/heads/b [rejected] (non-fast-forward)'\nexit 1\n",
+        "echo '! refs/heads/b:refs/heads/b [rejected] (non-fast-forward)'\nexit 1\n",
     );
     let store = dir.join("handoff-repo.git");
     fs::create_dir_all(&store).unwrap();
@@ -1253,7 +1223,7 @@ fn git_transport_lost_connection_is_unknown() {
     let gh = stub_gh_for_push(&dir);
     let git = stub_git(
         &dir,
-        "if [ \"$3\" = \"merge-base\" ]; then exit 0; fi\necho 'fatal: unable to access https://github.com/owner/repo.git/: Could not resolve host' >&2\nexit 128\n",
+        "echo 'fatal: unable to access https://github.com/owner/repo.git/: Could not resolve host' >&2\nexit 128\n",
     );
     let store = dir.join("handoff-repo.git");
     fs::create_dir_all(&store).unwrap();
@@ -1446,11 +1416,11 @@ esac
 }
 
 /// `run_plain`: the same held-write-fd repro on the direct-program
-/// spawn site — the object transport's `git merge-base --is-ancestor`
-/// is the first `git` spawn the guarded write makes. While the fd is
-/// held the call spends the retry budget and refuses; the synchronous
-/// `drop` frees the inode, and the next call runs the whole guarded
-/// sequence — the same scheduling-independent shape as `run_as`.
+/// spawn site — the object transport's `git push` is the only `git`
+/// spawn the guarded write makes. While the fd is held the call
+/// spends the retry budget and refuses; the synchronous `drop` frees
+/// the inode, and the next call runs the whole guarded sequence —
+/// the same scheduling-independent shape as `run_as`.
 #[test]
 fn run_plain_retries_etxtbsy_then_succeeds_once_the_file_is_free() {
     let dir = tempdir("etxtbsy-run-plain");
@@ -1489,8 +1459,8 @@ fn run_plain_retries_etxtbsy_then_succeeds_once_the_file_is_free() {
     assert_eq!(head, "new000");
     let argv = git_calls(&dir);
     assert!(
-        argv.contains("merge-base --is-ancestor") && argv.contains(" push "),
-        "both git spawns landed once the file was free: {argv}"
+        argv.contains(" push "),
+        "the push landed once the file was free: {argv}"
     );
 }
 
