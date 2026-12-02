@@ -50,6 +50,14 @@ pub struct EndpointConfig {
     /// inputs plus produced output may not exceed it (bounded storage).
     #[serde(default = "default_max_state_bytes")]
     pub max_state_bytes: u64,
+    /// The endpoint-side worker model-API egress allowlist (contract
+    /// §7): a launch's declared `model_api_hosts` must be a subset —
+    /// an unlisted host refuses the request at prepare, the same gate
+    /// shape as verification egress. Empty denies all Worker egress:
+    /// the `worker_model_egress` capability is never declared and no
+    /// CONNECT proxy starts.
+    #[serde(default)]
+    pub worker_model_api_hosts: Vec<String>,
     /// The endpoint's verification capability (`docs/remote-executor-
     /// endpoint.md`, #383): absent, `verify-task/1` requests refuse
     /// `capability_missing` and the capability is never declared.
@@ -161,6 +169,27 @@ impl EndpointConfig {
                 self.isolation_profile_id
             )));
         }
+        {
+            let mut prev: Option<&String> = None;
+            for host in &self.worker_model_api_hosts {
+                if host != &host.to_lowercase() || !workloop_core::executor::is_bare_host_name(host)
+                {
+                    return Err(malformed(format!(
+                        "worker model-API host {host:?} is not a bare lowercase host name — \
+                         labels of letters, digits, and hyphens separated by dots; never a \
+                         wildcard, port, or path"
+                    )));
+                }
+                if let Some(p) = prev
+                    && p.as_str() >= host.as_str()
+                {
+                    return Err(malformed(
+                        "worker model-API host allowlist is not sorted and deduplicated".into(),
+                    ));
+                }
+                prev = Some(host);
+            }
+        }
         if let Some(verification) = &self.verification {
             if verification.verifier_argv.is_empty() {
                 return Err(malformed("verification.verifier_argv is empty".into()));
@@ -172,12 +201,12 @@ impl EndpointConfig {
             }
             let mut prev: Option<&String> = None;
             for host in &verification.egress_allowlist {
-                if host.is_empty()
-                    || host.len() > workloop_core::executor::MAX_VERIFY_HOST_LEN
-                    || host != &host.to_lowercase()
+                if host != &host.to_lowercase() || !workloop_core::executor::is_bare_host_name(host)
                 {
                     return Err(malformed(format!(
-                        "verification egress host {host:?} is empty, overlong, or not lowercase"
+                        "verification egress host {host:?} is not a bare lowercase host name — \
+                         labels of letters, digits, and hyphens separated by dots; never a \
+                         wildcard, port, or path"
                     )));
                 }
                 if let Some(p) = prev

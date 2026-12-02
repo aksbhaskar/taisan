@@ -14,6 +14,11 @@
 //!   forced command: the SSH session authenticates the operator
 //!   principal, the session-auth handshake inside the channel
 //!   authenticates the coordinator, and no shell is ever reachable.
+//! - `__sandbox-relay <proxy-sock> <listen> -- <command>` — the
+//!   in-sandbox egress relay (contract §7): the executor binary doubles
+//!   as the sandbox init that serves `HTTPS_PROXY` on loopback and
+//!   splices each connection to the bind-mounted proxy socket, for
+//!   worker launches granted model-API egress.
 //!
 //! Neither subcommand exposes an RPC beyond the fixed envelope set.
 
@@ -34,7 +39,27 @@ fn main() {
 }
 
 fn run() -> i32 {
-    let mut args = std::env::args().skip(1);
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    // The in-sandbox relay path needs no config — it runs inside the
+    // launch's sandbox where the endpoint config is never mounted.
+    if all.first().map(String::as_str) == Some("__sandbox-relay") {
+        let relay_args = &all[1..];
+        let Some(pos) = relay_args.iter().position(|a| a == "--") else {
+            eprintln!("usage: taisan-executor __sandbox-relay <proxy-sock> <listen> -- <command>");
+            return 2;
+        };
+        let (relay, command) = (&relay_args[..pos], &relay_args[pos + 1..]);
+        if relay.len() != 2 || command.is_empty() {
+            eprintln!("usage: taisan-executor __sandbox-relay <proxy-sock> <listen> -- <command>");
+            return 2;
+        }
+        return workloop_exec::egress::relay_main(
+            std::path::Path::new(&relay[0]),
+            &relay[1],
+            command,
+        );
+    }
+    let mut args = all.into_iter();
     let subcommand = args.next().unwrap_or_default();
     let mut config_path = None;
     while let Some(arg) = args.next() {

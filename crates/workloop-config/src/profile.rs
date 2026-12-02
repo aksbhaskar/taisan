@@ -869,7 +869,7 @@ impl Profile {
                      not a URL"
                 ));
             }
-            if !is_bare_host_name(entry) {
+            if !workloop_core::executor::is_bare_host_name(entry) {
                 return Err(format!(
                     "verification.egress.allowlist[{index}]: <redacted> must be a bare host name — \
                      labels of letters, digits, and hyphens separated by dots; never a wildcard, \
@@ -1139,26 +1139,6 @@ impl Profile {
         }
         Ok(repositories.into_iter().collect())
     }
-}
-
-/// A bare host name for the egress allowlist: ASCII labels of
-/// letters, digits, and hyphens joined by dots, each label at most 63
-/// bytes and never hyphen-edged, the whole entry at most 253 bytes.
-/// A URL, port, path, wildcard, or any other punctuation never
-/// matches — the proxy resolves these entries as exact host names on
-/// the fixed CONNECT port, so a wildcard-like entry must be refused
-/// at the load boundary, never deferred to the proxy.
-pub(crate) fn is_bare_host_name(entry: &str) -> bool {
-    if entry.is_empty() || entry.len() > 253 {
-        return false;
-    }
-    entry.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    })
 }
 
 /// Resolve `[intake.selector]` into the binding every intake request

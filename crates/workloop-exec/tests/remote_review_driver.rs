@@ -37,12 +37,13 @@ use workloop_core::work::{
 };
 use workloop_core::worker_v2::{WorkerRequestV2, report_canonical_body, report_v2_digest};
 use workloop_exec::bodies::BodyStore;
+use workloop_exec::boundary::{BoundaryConfig, RuntimeBoundary};
 use workloop_exec::handoff::HandoffLayout;
 use workloop_exec::remote_dispatch::RemoteDispatchError;
 use workloop_exec::remote_driver::{
     ProtocolDriver, RemoteSessionFactory, RemoteSweepEnv, drive_remote,
 };
-use workloop_exec::remote_reconcile::{RemoteTransport, TransportError};
+use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
 use workloop_exec::request_v2::{InvariantSetConfig, V2BudgetBounds, V2Dispatch};
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_exec::workspace::RepositorySource;
@@ -308,8 +309,23 @@ fn remote_supervisor_bounded(
 struct Shared {
     script: VecDeque<Value>,
     sent: Vec<ExecutorCommandV1>,
+    /// Credential deliveries the driver attempted — the reference and
+    /// secret *length*, never the bytes, plus the operations already
+    /// on the wire when delivery ran (the before-`start` proof).
+    credentials: Vec<CredentialDelivery>,
+    /// Script a delivery refusal: `Some(reason)` makes the next
+    /// `deliver_credential` answer refused instead of staged.
+    credential_refusal: Option<String>,
     /// `open` fails — the endpoint is unreachable (the outage case).
     down: bool,
+}
+
+/// One recorded `credential/1` delivery attempt.
+struct CredentialDelivery {
+    request_id: String,
+    launch_config_digest: String,
+    secret_len: usize,
+    ops_before: Vec<OperationKind>,
 }
 
 #[derive(Clone)]
@@ -325,6 +341,8 @@ impl ScriptedFactory {
             shared: Arc::new(Mutex::new(Shared {
                 script: script.into(),
                 sent: Vec::new(),
+                credentials: Vec::new(),
+                credential_refusal: None,
                 down: false,
             })),
         };
@@ -338,6 +356,8 @@ impl ScriptedFactory {
             shared: Arc::new(Mutex::new(Shared {
                 script: VecDeque::new(),
                 sent: Vec::new(),
+                credentials: Vec::new(),
+                credential_refusal: None,
                 down: true,
             })),
         };
@@ -361,6 +381,22 @@ impl ScriptedFactory {
     /// operation-sequence assertions read it.
     fn sent(&self) -> Vec<ExecutorCommandV1> {
         self.shared.lock().unwrap().sent.clone()
+    }
+
+    /// Every credential delivery the wire saw, in order.
+    fn credentials(&self) -> Vec<CredentialDelivery> {
+        self.shared
+            .lock()
+            .unwrap()
+            .credentials
+            .iter()
+            .map(|c| CredentialDelivery {
+                request_id: c.request_id.clone(),
+                launch_config_digest: c.launch_config_digest.clone(),
+                secret_len: c.secret_len,
+                ops_before: c.ops_before.clone(),
+            })
+            .collect()
     }
 }
 
@@ -439,6 +475,27 @@ impl RemoteTransport for ScriptedTransport {
                 detail: "scripted transport fault".into(),
             }),
         }
+    }
+
+    fn deliver_credential(
+        &mut self,
+        request_id: &str,
+        _invocation_id: &str,
+        launch_config_digest: &str,
+        secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        let mut shared = self.shared.lock().unwrap();
+        let ops_before = shared.sent.iter().map(|c| c.operation_kind).collect();
+        shared.credentials.push(CredentialDelivery {
+            request_id: request_id.into(),
+            launch_config_digest: launch_config_digest.into(),
+            secret_len: secret.len(),
+            ops_before,
+        });
+        if let Some(reason) = shared.credential_refusal.take() {
+            return Ok(CredentialDeliveryOutcome::Refused { reason });
+        }
+        Ok(CredentialDeliveryOutcome::Staged)
     }
 }
 
@@ -3285,4 +3342,444 @@ fn an_acknowledged_row_without_a_report_repairs_without_double_ack() {
         1,
         "no second acknowledge op was minted"
     );
+}
+
+// =====================================================================
+// §7 worker boundary: credential delivery + the declared launch surface
+// =====================================================================
+
+/// A §7 boundary configured for the installation — a `file:` secret
+/// and a provider contract document under the fixture root.
+fn boundary_config(dir: &Path) -> BoundaryConfig {
+    let secret = dir.join("worker-token");
+    std::fs::write(&secret, "dummy-worker-secret-9").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bindings = dir.join("worker-bindings.json");
+    std::fs::write(
+        &bindings,
+        "{\"format_version\":\"taisan.worker.bindings/1\",\"model\":\"model-a\"}\n",
+    )
+    .unwrap();
+    BoundaryConfig {
+        credential_ref: Some(format!("file:{}", secret.display())),
+        provider_config: Some(bindings),
+        model_api_hosts: vec!["api.model.example".into()],
+        runtime_dir: dir.join("runtime"),
+        egress_dir: dir.join("egress"),
+        relay_exe: PathBuf::from("/bin/sh"),
+    }
+}
+
+/// A configured §7 boundary rides the remote dispatch: the launch
+/// config declares the runtime-auth mount and the model-API host set
+/// verbatim, the provider contract crosses as one digested
+/// `provider`-destined item, and the resolved credential crosses as a
+/// `credential/1` delivery after `prepare` and before `start` — the
+/// secret *value* never appearing in a recorded command.
+#[test]
+fn a_remote_dispatch_delivers_the_declared_boundary() {
+    let rig = rig("boundary");
+    let seeded = seed_remote_review(&rig, "remote-review-boundary");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone())
+        .with_runtime_boundary(RuntimeBoundary::new(boundary_config(&rig.root)));
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    // The declared surface on the recorded prepare op.
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 2, "dispatch sent prepare+start");
+    let config = &sent[0].payload["launch_config"];
+    assert_eq!(config["runtime_auth_mount"], json!(true));
+    assert_eq!(config["model_api_hosts"], json!(["api.model.example"]));
+    let required: Vec<&str> = config["required_capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for cap in [
+        "workspace_read_only",
+        "runtime_auth_delivery",
+        "worker_model_egress",
+    ] {
+        assert!(required.contains(&cap), "missing {cap} in {required:?}");
+    }
+    // The provider contract crosses as one digested item at the fixed
+    // `provider` destination — the declared path is never the mount.
+    let provider: Vec<_> = sent[0].payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["dest"] == "provider")
+        .collect();
+    assert_eq!(provider.len(), 1);
+    assert_eq!(provider[0]["path"], "provider-config");
+
+    // The boundary *declaration* is pinned into the launch identity:
+    // the credential reference by its own tagged digest (never the
+    // value), the provider document by the same content digest the
+    // staged item carries — a config change between prepare and a
+    // later replay mints a different identity and refuses rather than
+    // launching a mixed boundary.
+    let credential_ref = format!("file:{}", rig.root.join("worker-token").display());
+    assert_eq!(
+        config["credential_ref_digest"],
+        json!(sha256_hex("credential-ref", credential_ref.as_bytes()))
+    );
+    assert_eq!(
+        config["provider_config_digest"],
+        json!(provider[0]["digest"]),
+        "the pinned digest is the staged item's content digest"
+    );
+
+    // The credential crosses after `prepare` and before `start` —
+    // never inside a recorded command.
+    let credentials = factory.credentials();
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(credentials[0].request_id, seeded.request_id);
+    assert_eq!(credentials[0].secret_len, "dummy-worker-secret-9".len());
+    assert_eq!(
+        credentials[0].ops_before,
+        vec![OperationKind::Prepare],
+        "delivery lands between prepare and start"
+    );
+    assert_eq!(
+        sent.iter().map(|c| c.operation_kind).collect::<Vec<_>>(),
+        vec![OperationKind::Prepare, OperationKind::Start]
+    );
+    let wire_bytes: Vec<u8> = sent
+        .iter()
+        .flat_map(|c| c.to_canonical_bytes().unwrap())
+        .collect();
+    assert!(
+        !wire_bytes
+            .windows("dummy-worker-secret-9".len())
+            .any(|w| w == b"dummy-worker-secret-9"),
+        "the secret value never reaches a recorded command"
+    );
+}
+
+/// A boundary declaring only model-API hosts — no `credential_ref`,
+/// no provider document — grants egress without a runtime-auth mount:
+/// the launch config carries `model_api_hosts` and the
+/// `worker_model_egress` capability but `runtime_auth_mount` stays
+/// false, no `credential_ref_digest` or provider item is emitted, and
+/// no `credential/1` delivery happens.
+#[test]
+fn a_dispatch_with_hosts_only_declares_egress_without_runtime_auth() {
+    let rig = rig("hosts-only-boundary");
+    let _seeded = seed_remote_review(&rig, "remote-review-hosts-only");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone()).with_runtime_boundary(RuntimeBoundary::new(
+        BoundaryConfig {
+            credential_ref: None,
+            provider_config: None,
+            model_api_hosts: vec!["api.model.example".into()],
+            runtime_dir: rig.root.join("runtime"),
+            egress_dir: rig.root.join("egress"),
+            relay_exe: PathBuf::from("/bin/sh"),
+        },
+    ));
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    let sent = factory.sent();
+    let config = &sent[0].payload["launch_config"];
+    assert_eq!(config["runtime_auth_mount"], json!(false));
+    assert_eq!(config["model_api_hosts"], json!(["api.model.example"]));
+    assert!(config.get("credential_ref_digest").is_none());
+    assert!(config.get("provider_config_digest").is_none());
+    let required: Vec<&str> = config["required_capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(required.contains(&"worker_model_egress"));
+    assert!(
+        !required.contains(&"runtime_auth_delivery"),
+        "no runtime-auth capability without a credential ref"
+    );
+    assert!(
+        sent[0].payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["dest"] != "provider"),
+        "no provider item without a provider document"
+    );
+    assert!(
+        factory.credentials().is_empty(),
+        "no credential delivery without a credential ref"
+    );
+    assert_eq!(
+        sent.iter().map(|c| c.operation_kind).collect::<Vec<_>>(),
+        vec![OperationKind::Prepare, OperationKind::Start]
+    );
+}
+
+/// A refused `credential/1` ack is a terminal placement refusal: the
+/// `request.placement_unavailable` verdict lands durably, the start
+/// op is never minted, and nothing claims the Invocation started.
+#[test]
+fn a_refused_credential_delivery_never_starts() {
+    let rig = rig("refused-delivery");
+    let seeded = seed_remote_review(&rig, "remote-review-refused-delivery");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    factory.shared.lock().unwrap().credential_refusal = Some("not_prepared".into());
+    let sup = remote_supervisor(&rig, driver.clone())
+        .with_runtime_boundary(RuntimeBoundary::new(boundary_config(&rig.root)));
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    assert_eq!(
+        dispatch_refusals(&rig.store, &seeded.work_id),
+        vec!["request.placement_unavailable".to_string()]
+    );
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .all(|c| c.operation_kind == OperationKind::Prepare),
+        "no start op reached the wire"
+    );
+    assert!(
+        ops(&rig.store, &seeded.request_id)
+            .iter()
+            .all(|o| o.operation_kind == OperationKind::Prepare),
+        "no start op was recorded"
+    );
+    assert!(invocation_for(&rig.store, &seeded.request_id).is_none());
+}
+
+/// An unconfigured boundary reproduces the pre-#562 wire shape:
+/// `runtime_auth_mount: false`, an empty host set, no provider item,
+/// no credential delivery.
+#[test]
+fn a_dispatch_without_boundary_sends_no_credential() {
+    let rig = rig("no-boundary");
+    let _seeded = seed_remote_review(&rig, "remote-review-plain");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    let sent = factory.sent();
+    let config = &sent[0].payload["launch_config"];
+    assert_eq!(config["runtime_auth_mount"], json!(false));
+    // An unconfigured boundary emits no §7 members at all — the
+    // canonical bytes match the pre-#562 shape so an upgrade can
+    // resume an in-flight binding under the recorded digest.
+    for member in [
+        "model_api_hosts",
+        "credential_ref_digest",
+        "provider_config_digest",
+    ] {
+        assert!(
+            config.get(member).is_none(),
+            "{member} must be absent without a boundary"
+        );
+    }
+    assert!(
+        sent[0].payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["dest"] != "provider"),
+        "no provider item crosses without a boundary"
+    );
+    assert!(
+        factory.credentials().is_empty(),
+        "no credential delivery without a boundary"
+    );
+}
+
+/// The production shape of "no boundary": the composition root
+/// installs a `RuntimeBoundary` on every supervisor (its gate
+/// identity feeds the local containment path), so an installation
+/// that declares no §7 member arrives here as an installed but
+/// all-empty `BoundaryConfig`. That must produce the same wire
+/// surface as `None` — the canonical launch_config bytes stay
+/// byte-identical to the pre-#562 shape an in-flight binding was
+/// recorded under.
+#[test]
+fn an_installed_empty_boundary_declares_no_egress() {
+    let rig = rig("empty-boundary");
+    let _seeded = seed_remote_review(&rig, "remote-review-empty-boundary");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone()).with_runtime_boundary(RuntimeBoundary::new(
+        BoundaryConfig {
+            credential_ref: None,
+            provider_config: None,
+            model_api_hosts: vec![],
+            runtime_dir: rig.root.join("runtime"),
+            egress_dir: rig.root.join("egress"),
+            relay_exe: PathBuf::from("/bin/sh"),
+        },
+    ));
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    let sent = factory.sent();
+    let config = &sent[0].payload["launch_config"];
+    assert_eq!(config["runtime_auth_mount"], json!(false));
+    // The member set is exactly the pre-#562 shape — canonical bytes
+    // under an undeclared boundary are byte-identical to what a
+    // boundary-less dispatch emits, so an upgrade can resume an
+    // in-flight binding under the recorded launch_config digest.
+    let mut members: Vec<String> = config.as_object().unwrap().keys().cloned().collect();
+    members.sort();
+    assert_eq!(
+        members,
+        [
+            "deadline_unix_seconds",
+            "limits",
+            "profile_id",
+            "required_capabilities",
+            "runtime_auth_mount",
+            "stop_grace_ms",
+            "work_id",
+            "worker_binding",
+            "workspace_git",
+            "workspace_grant",
+        ],
+        "the launch_config member set is exactly the pre-#562 shape"
+    );
+    assert!(
+        sent[0].payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["dest"] != "provider"),
+        "no provider item crosses under an undeclared boundary"
+    );
+    assert!(
+        factory.credentials().is_empty(),
+        "no credential delivery under an undeclared boundary"
+    );
+}
+
+/// A recorded `start` replays from durable state alone: the resume
+/// pass never re-reads the credential provider or the provider
+/// document — the recorded binding already seals the launch identity —
+/// so a provider outage or a rotated file between passes can never
+/// gate the replay of a start the endpoint may already be executing.
+#[test]
+fn a_recorded_start_replays_without_the_local_boundary_inputs() {
+    let rig = rig("replay-outage");
+    let seeded = seed_remote_review(&rig, "remote-review-replay-outage");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    let sup = remote_supervisor(&rig, driver.clone())
+        .with_runtime_boundary(RuntimeBoundary::new(boundary_config(&rig.root)));
+
+    // First pass: prepare commits, the credential crosses, the start
+    // issue faults — the recorded sequence holds a pending start.
+    sup.consume_requests(&rig.store, NOW).unwrap_err();
+    let recorded = ops(&rig.store, &seeded.request_id);
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[1].receipt_body.is_none(), "start never answered");
+    assert_eq!(
+        factory.credentials().len(),
+        1,
+        "the credential crossed once, between prepare and start"
+    );
+
+    // The local boundary inputs go away between passes — the same
+    // shape a provider restart or a rotated file produces.
+    std::fs::remove_file(rig.root.join("worker-token")).unwrap();
+    std::fs::remove_file(rig.root.join("worker-bindings.json")).unwrap();
+
+    // Second pass, still declaring the boundary: the recorded start
+    // replays verbatim — no resolution, no provider read, no second
+    // delivery.
+    let still_declared = BoundaryConfig {
+        credential_ref: Some(format!("file:{}", rig.root.join("worker-token").display())),
+        provider_config: Some(rig.root.join("worker-bindings.json")),
+        model_api_hosts: vec!["api.model.example".into()],
+        runtime_dir: rig.root.join("runtime"),
+        egress_dir: rig.root.join("egress"),
+        relay_exe: PathBuf::from("/bin/sh"),
+    };
+    let sup = remote_supervisor(&rig, driver.clone())
+        .with_runtime_boundary(RuntimeBoundary::new(still_declared));
+    factory.feed(vec![started()]);
+    sup.consume_requests(&rig.store, NOW + 300).unwrap();
+
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 3, "prepare, faulted start, replayed start");
+    assert_eq!(
+        sent[2].command_digest, recorded[1].command_digest,
+        "the recorded start replayed verbatim, not re-minted"
+    );
+    assert_eq!(
+        factory.credentials().len(),
+        1,
+        "a resume never re-delivers the credential"
+    );
+    assert!(
+        dispatch_refusals(&rig.store, &seeded.work_id).is_empty(),
+        "the outage never produced a placement refusal"
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+}
+
+/// A changed §7 boundary between prepare and a later pass is a
+/// refusal, never a mixed launch: the re-derived binding names a
+/// different launch identity than the recorded one, so the dispatch
+/// refuses placement instead of starting a worker under a boundary
+/// the endpoint prepared for a different declaration.
+#[test]
+fn a_changed_runtime_boundary_refuses_the_resumed_dispatch() {
+    let rig = rig("changed-boundary");
+    let seeded = seed_remote_review(&rig, "remote-review-changed-boundary");
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let sup = remote_supervisor(&rig, driver.clone())
+        .with_runtime_boundary(RuntimeBoundary::new(boundary_config(&rig.root)));
+
+    // First pass faults at the prepare issue: the binding and the
+    // unreceipted prepare are recorded, no start exists yet.
+    sup.consume_requests(&rig.store, NOW).unwrap_err();
+    let recorded = ops(&rig.store, &seeded.request_id);
+    assert_eq!(recorded.len(), 1, "only the prepare op is recorded");
+    assert!(recorded[0].receipt_body.is_none());
+
+    // The boundary changes between passes — a different credential
+    // reference pins a different launch identity.
+    let other_secret = rig.root.join("worker-token-rotated");
+    std::fs::write(&other_secret, "dummy-worker-secret-10").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other_secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let changed = BoundaryConfig {
+        credential_ref: Some(format!("file:{}", other_secret.display())),
+        provider_config: Some(rig.root.join("worker-bindings.json")),
+        model_api_hosts: vec!["api.model.example".into()],
+        runtime_dir: rig.root.join("runtime"),
+        egress_dir: rig.root.join("egress"),
+        relay_exe: PathBuf::from("/bin/sh"),
+    };
+    let sup = remote_supervisor(&rig, driver.clone())
+        .with_runtime_boundary(RuntimeBoundary::new(changed));
+    factory.feed(vec![prepared(), started()]);
+    sup.consume_requests(&rig.store, NOW + 300).unwrap();
+
+    assert_eq!(
+        dispatch_refusals(&rig.store, &seeded.work_id),
+        vec!["request.placement_unavailable".to_string()],
+        "a changed boundary is a terminal placement refusal"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        1,
+        "the resumed dispatch sent nothing — the recorded prepare was never replayed"
+    );
+    assert!(
+        factory.credentials().is_empty(),
+        "no credential crosses under a mismatched launch identity"
+    );
+    assert!(invocation_for(&rig.store, &seeded.request_id).is_none());
 }

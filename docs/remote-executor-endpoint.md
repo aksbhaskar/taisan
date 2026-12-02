@@ -202,6 +202,34 @@ claimed. A required capability outside the declared set is refused at
 prepare with `capability_missing`; an unsupported required enforcement
 never silently runs.
 
+The §7 worker boundary (#562): a worker launch may declare
+`runtime_auth_mount` and a `model_api_hosts` egress set. Both are
+containment mechanisms: on a profile without a sandbox primitive the
+`runtime_auth_delivery` and `worker_model_egress` capabilities are
+never declared, and a launch carrying either declaration refuses at
+prepare with `capability_missing` — never at start after the inputs
+are staged. Between `prepare` and `start` the coordinator delivers the
+resolved runtime credential as a `credential/1` session message; the
+endpoint stages it mode-0600 bound to `launch_config_digest` while the
+record is `prepared` and mounts it read-only — never argv, receipts,
+or logs. The staged file's retention ends with the terminal answer: a
+refused or proven-not-started start drops it, an expired `prepared`
+record drops it at the deadline sweep, and a re-prepare drops the
+credential bound to the superseded prepared set. A declared host
+outside `worker_model_api_hosts` — itself validated as sorted,
+lowercase bare host names at boot — refuses the request at prepare
+with `capability_missing`, and a non-string `model_api_hosts` element
+refuses `input_invalid`. A granted launch starts a per-Invocation
+CONNECT proxy (allowlist enforced, evidence journaled under
+`state_root/egress`), mounts its socket read-only, wraps the Worker
+argv in the executor binary's own `__sandbox-relay`, and exports the
+loopback proxy URL. A `provider`-destined prepare item stages at the
+fixed `provider-config` name and is re-validated at launch against the
+staged credential. The proxy dies with the request: it releases at
+stop proof and on every launch failure path, and a proxy setup failure
+answers `known_not_started` — pre-spawn machinery whose failure can
+prove no Worker exists.
+
 The verification task branch (#383) discriminates at `prepare` on the
 staged request item's `format_version`: a
 `taisan.executor.verify-task/1` body parses and validates against the
@@ -248,6 +276,14 @@ supported_protocols  = ["taisan.executor/1"]
 max_clock_offset_ms  = 30000
 max_one_way_delay_ms = 2000
 max_state_bytes      = 268435456
+
+# Optional: the worker model-API egress allowlist (contract §7, #562).
+# A launch's declared `model_api_hosts` must be a subset — an unlisted
+# host refuses the request at prepare. Sorted, lowercase, deduplicated;
+# absent or empty denies all Worker egress and never declares the
+# `worker_model_egress` capability. Granted egress requires a contained
+# launch and runs through the per-Invocation CONNECT proxy.
+# worker_model_api_hosts = ["api.anthropic.com"]
 
 # Optional: the supervisor-authorized verification boundary (#383).
 # Absent: `verify-task/1` requests refuse `capability_missing` and the

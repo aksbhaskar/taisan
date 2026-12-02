@@ -32,11 +32,19 @@ max_clock_offset_ms          = 30000
 max_one_way_delay_ms         = 2000
 max_state_bytes              = 268435456
 
-# Real recipe: swap `worker_argv` to the reference Worker adapter.
-# NOTE — on this revision the coordinator never declares
-# `runtime_auth_mount`, so a remote real Worker launches with no model
-# credential (docs/remote-executor-quickstart.md §8).
+# Real recipe: swap `worker_argv` to the reference Worker adapter AND
+# set the worker model-API egress allowlist below — a real-model Worker
+# needs both (docs/remote-executor-quickstart.md §8).
 # worker_argv                = ["/home/<guest-user>/taisan/bin/taisan-worker-claude"]
+
+# Worker model-API egress allowlist (contract §7, #562): a remote
+# launch's declared `model_api_hosts` must be a subset of this set —
+# an unlisted host refuses the request at prepare. Sorted, lowercase,
+# deduplicated; [] (default) declares no `worker_model_egress`
+# capability and denies every Worker egress declaration. A granted
+# launch gets a per-Invocation CONNECT proxy and the in-sandbox relay —
+# egress is granted only on a contained launch.
+# worker_model_api_hosts     = ["api.anthropic.com"]
 
 # Optional: the supervisor-authorized verification boundary (#383).
 # Required when the coordinator pins `placement.verification = "remote"`;

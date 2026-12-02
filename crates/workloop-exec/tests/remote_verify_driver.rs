@@ -37,7 +37,7 @@ use workloop_core::worker_v2::{
 use workloop_exec::handoff::{self, HandoffLayout, HandoffSeed, artifact_ref};
 use workloop_exec::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use workloop_exec::remote_driver::{ProtocolDriver, RemoteSessionFactory};
-use workloop_exec::remote_reconcile::{RemoteTransport, TransportError};
+use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
 use workloop_exec::remote_verify::{self, RemoteVerifyDrive};
 use workloop_store::sqlite::SqliteStore;
 
@@ -511,6 +511,16 @@ impl RemoteTransport for ScriptedTransport {
                 detail: "scripted transport fault".into(),
             }),
         }
+    }
+
+    fn deliver_credential(
+        &mut self,
+        _request_id: &str,
+        _invocation_id: &str,
+        _launch_config_digest: &str,
+        _secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        Ok(CredentialDeliveryOutcome::Staged)
     }
 }
 

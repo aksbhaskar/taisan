@@ -25,7 +25,8 @@ use workloop_core::observation::{
 use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_exec::remote_reconcile::{
-    RemoteTransport, StartOutcome, TransportError, ensure_started, reconcile_once,
+    CredentialDeliveryOutcome, RemoteTransport, StartOutcome, TransportError, ensure_started,
+    reconcile_once,
 };
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_store::sqlite::SqliteStore;
@@ -402,6 +403,16 @@ impl RemoteTransport for FakeTransport {
                 detail: "scripted transport fault".into(),
             }),
         }
+    }
+
+    fn deliver_credential(
+        &mut self,
+        _request_id: &str,
+        _invocation_id: &str,
+        _launch_config_digest: &str,
+        _secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        Ok(CredentialDeliveryOutcome::Staged)
     }
 }
 

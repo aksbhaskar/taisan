@@ -34,6 +34,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use workloop_core::domain::sha256_hex;
 use workloop_core::domain::{
     Invocation, InvocationId, InvocationRequest, InvocationRole, InvocationState, WorkId,
 };
@@ -56,9 +57,10 @@ use crate::remote_dispatch::{
     remote_read,
 };
 use crate::remote_reconcile::{
-    Answer, ReconcileReport, RemoteTransport, TransportError, count_fault, count_kind,
-    deadline_payload, emit_fence, issue_or_replay, mint_command, receipt_reason, reconcile_request,
-    record_and_issue, remote_identity, report_fact, terminal_receipt, unreceipted_op,
+    Answer, CredentialDeliveryOutcome, ReconcileReport, RemoteTransport, TransportError,
+    count_fault, count_kind, deadline_payload, emit_fence, issue_or_replay, mint_command,
+    receipt_reason, reconcile_request, record_and_issue, remote_identity, report_fact,
+    terminal_receipt, unreceipted_op,
 };
 use crate::supervisor::ExecError;
 
@@ -71,6 +73,10 @@ const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
 /// The stop grace the minted launch config grants — the bounded
 /// escalation window a `request_stop` runs before SIGKILL.
 const STOP_GRACE_MS: u64 = 5_000;
+/// The staged-runtime-secret bound the endpoint enforces (contract §7)
+/// — pre-checked coordinator-side so a hopeless dispatch refuses
+/// before any operation is recorded.
+const MAX_RUNTIME_SECRET_BYTES: u64 = 4096;
 /// The deterministic transfer id for a request's input closure.
 fn input_transfer_id(request_id: &str) -> String {
     format!("tr-in-{request_id}")
@@ -134,6 +140,7 @@ fn launch_config_for(
     wire: &WorkerRequestV2,
     launch: &RemoteLaunch<'_>,
     invocation_id: &InvocationId,
+    provider_config_digest: Option<&str>,
 ) -> Value {
     let producing = matches!(request.role, InvocationRole::Coding | InvocationRole::Fix);
     let mut worker_binding = serde_json::Map::new();
@@ -144,7 +151,30 @@ fn launch_config_for(
         worker_binding.insert("capability_digest".into(), json!(b.capability_digest));
     }
     let _ = invocation_id;
-    json!({
+    // The §7 boundary declaration, verbatim from the installation's
+    // worker egress configuration: a configured credential reference
+    // declares the runtime-auth mount, the declared host set crosses,
+    // and each declaration names the endpoint capability that must
+    // honor it — an endpoint that cannot refuses at prepare rather
+    // than launching without the boundary.
+    let (runtime_auth_mount, model_api_hosts): (bool, Vec<String>) = match launch.worker_egress {
+        Some(egress) => (
+            egress.credential_ref.is_some(),
+            egress.model_api_hosts.clone(),
+        ),
+        None => (false, vec![]),
+    };
+    let mut required_capabilities: Vec<String> = Vec::new();
+    if !producing {
+        required_capabilities.push("workspace_read_only".to_string());
+    }
+    if runtime_auth_mount {
+        required_capabilities.push("runtime_auth_delivery".to_string());
+    }
+    if !model_api_hosts.is_empty() {
+        required_capabilities.push("worker_model_egress".to_string());
+    }
+    let mut config = json!({
         "profile_id": launch.profile_id,
         "workspace_grant": if producing { "writable" } else { "read_only" },
         "workspace_git": true,
@@ -157,10 +187,29 @@ fn launch_config_for(
             "max_item_count": launch.limits.max_item_count,
             "operation_timeout_ms": launch.limits.operation_timeout_ms,
         },
-        "required_capabilities": if producing { json!([]) } else { json!(["workspace_read_only"]) },
-        "runtime_auth_mount": false,
+        "required_capabilities": required_capabilities,
+        "runtime_auth_mount": runtime_auth_mount,
         "worker_binding": worker_binding,
-    })
+    });
+    // §7 members exist only under a configured boundary: an
+    // unconfigured installation must produce the pre-#562 canonical
+    // bytes byte-for-byte so an upgrade can resume an in-flight
+    // binding. Under a boundary the credential *reference* identity
+    // and the provider document *content* are pinned through the
+    // digest — a config change between prepare and a later replay
+    // names a different launch identity and refuses, never launches a
+    // mixed boundary.
+    if let Some(egress) = launch.worker_egress {
+        config["model_api_hosts"] = json!(model_api_hosts);
+        if let Some(reference) = &egress.credential_ref {
+            config["credential_ref_digest"] =
+                json!(sha256_hex("credential-ref", reference.as_bytes()));
+        }
+        if let Some(digest) = provider_config_digest {
+            config["provider_config_digest"] = json!(digest);
+        }
+    }
+    config
 }
 
 /// The endpoint `prepare` op's single payload: the launch
@@ -236,175 +285,334 @@ impl RemoteDispatch for ProtocolDriver {
             .sessions
             .open(endpoint, launch.now_unix_seconds * 1000)?;
 
-        // --- durable executor binding: before any operation is sent --
-        let launch_config = launch_config_for(request, &wire, launch, invocation_id);
-        let canonical_config = executor_canonical_json(&launch_config)
-            .map_err(|e| fault(format!("launch config cannot canonicalize: {e}")))?;
-        let lc_digest = launch_config_digest(&canonical_config);
-        let fields = ExecutorBindingFields {
-            installation_id: endpoint.installation_id.clone(),
-            endpoint_id: endpoint.endpoint_id.clone(),
-            endpoint_identity_digest: endpoint.expected_identity_digest.clone(),
-            bound_incarnation_id: transport.session_incarnation().to_string(),
-            protocol_version: transport.protocol_version().to_string(),
-            capabilities_digest: ExecutorHelloReplyV1::capabilities_digest_of(
-                transport.capabilities(),
-            )
-            .map_err(|e| fault(format!("capabilities digest: {e}")))?,
-            launch_config_digest: lc_digest.clone(),
-            request_id: request.request_id.clone(),
-            invocation_id: invocation_id.0.clone(),
-            request_digest: wire.request_digest.clone(),
-            deadline_unix_ms: launch.deadline_unix_ms,
-            limits: launch.limits.clone(),
-        };
-        let binding = ExecutorBinding::new(fields.clone())
-            .map_err(|e| fault(format!("executor binding refused: {e}")))?;
-        let fields = match remote_read(store, |tx| tx.executor_binding(&request.request_id))
-            .map_err(|e| fault(e.to_string()))?
-        {
-            Some(existing) if existing.binding_body == binding.binding_body => binding
-                .fields()
-                .map_err(|e| fault(format!("recorded binding is corrupt: {e}")))?,
-            Some(_) => {
-                return Err(unavailable(format!(
-                    "durable executor binding for {} names a different launch identity",
-                    request.request_id
-                )));
-            }
-            None => {
-                rs_write(store, |tx| {
-                    tx.apply(&Effect::InsertExecutorBinding {
-                        binding: binding.clone(),
-                    })
-                })
-                .map_err(|e| match e {
-                    StoreError::ConstraintConflict { detail } => unavailable(detail),
-                    e => fault(e.to_string()),
-                })?;
-                fields
-            }
-        };
-        // A different responder under a recorded binding is the
-        // incarnation fence reconcile owns — dispatch never sends a
-        // command under it.
-        if transport.session_incarnation() != fields.bound_incarnation_id {
-            return Err(fault(format!(
-                "responder incarnation {} differs from recorded binding incarnation {}",
-                transport.session_incarnation(),
-                fields.bound_incarnation_id
-            )));
-        }
-
-        // --- input export: deterministic for one request ------------
-        let repository = workloop_core::identity::RepositoryRef {
-            host: workloop_core::identity::HostInstanceId::trusted(wire.repository.host.clone()),
-            repository: workloop_core::identity::RepositoryId::trusted(
-                wire.repository.repository.clone(),
-            ),
-        };
-        let source = launch.dispatch.source_for(&repository).ok_or_else(|| {
-            unavailable(format!(
-                "no source configured for repository {}/{}",
-                wire.repository.host, wire.repository.repository
-            ))
-        })?;
-        let scratch = launch.scratch_root.join(format!(
-            "remote-{}",
-            crate::isolation::sanitize_key(&request.request_id)
-        ));
-        let exported = crate::remote_export::export_items(
-            body,
-            store.body_catalog(),
-            &launch.dispatch.bodies,
-            source,
-            launch.handoff_repo,
-            &scratch,
-            &input_transfer_id(&request.request_id),
-            &request.request_id,
-            PREPARE_CHUNK_BYTES,
-        )
-        .map_err(|e| match e {
-            crate::remote_export::ExportError::Refusal(refusal) => unavailable(refusal.to_string()),
-            crate::remote_export::ExportError::Fault(detail) => fault(detail),
-        })?;
-        if exported.manifest.total_bytes > launch.limits.max_input_bytes
-            || exported.manifest.item_count > launch.limits.max_item_count
-        {
-            return Err(unavailable(format!(
-                "exported input {}B/{} items exceeds bound limits",
-                exported.manifest.total_bytes, exported.manifest.item_count
-            )));
-        }
-
-        // --- the single inline prepare op ---------------------------
-        let payload = prepare_payload(
-            &fields,
-            &launch_config,
-            &lc_digest,
-            &exported,
-            launch.now_unix_seconds,
-        )
-        .map_err(|e| fault(e.to_string()))?;
-        let command = mint_command(&fields, OperationKind::Prepare, 0, payload)
-            .map_err(|e| fault(e.to_string()))?;
-        // The inline wire shape bounds the whole command — an export
-        // that cannot fit one `prepare` can never reach this endpoint,
-        // a terminal verdict for the request, never a retry.
-        if command
-            .to_canonical_bytes()
-            .map_err(|e| fault(format!("prepare command: {e}")))?
-            .len() as u64
-            > workloop_core::executor::MAX_COMMAND_BYTES
-        {
-            return Err(unavailable(format!(
-                "exported input exceeds the {}-byte inline prepare bound",
-                workloop_core::executor::MAX_COMMAND_BYTES
-            )));
-        }
-        let op = ExecutorOperation::new(&command)
-            .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
-        let ops = remote_read(store, |tx| {
+        // --- recorded start: replay proceeds from durable state ------
+        // A recorded start implies the credential already crossed on
+        // an earlier session (delivery precedes the recorded start in
+        // program order) and the recorded binding already seals the
+        // launch identity — replay needs neither credential providers
+        // nor the provider document locally, so a provider outage or a
+        // moved file can never gate the replay of a start the endpoint
+        // may already be executing.
+        let recorded_start = remote_read(store, |tx| {
             tx.executor_operations_for_request(&request.request_id)
         })
-        .map_err(|e| fault(e.to_string()))?;
-        let receipt = match ops.iter().find(|o| o.operation_id == op.operation_id) {
-            Some(recorded) => match issue_or_replay(store, &mut *transport, recorded)
+        .map_err(|e| fault(e.to_string()))?
+        .iter()
+        .any(|o| o.operation_kind == OperationKind::Start);
+
+        // --- §7 worker boundary: resolve before any ops --------------
+        // The declared credential reference resolves once per dispatch
+        // attempt, before anything is sent: a provider that cannot
+        // produce is a terminal placement refusal, never a fallback to
+        // an unmounted launch. The endpoint still enforces its staged
+        // bound at delivery — the same bound is checked here so a
+        // hopeless dispatch fails before an op is recorded.
+        let worker_secret = if recorded_start {
+            None
+        } else {
+            match launch
+                .worker_egress
+                .and_then(|e| e.credential_ref.as_deref())
+            {
+                None => None,
+                Some(reference) => {
+                    let resolved = crate::credentials::resolve(reference)
+                        .map_err(|e| unavailable(format!("worker credential: {e}")))?;
+                    if resolved.bytes().is_empty()
+                        || resolved.bytes().len() > MAX_RUNTIME_SECRET_BYTES as usize
+                    {
+                        return Err(unavailable(
+                            "worker credential: credential.unresolvable outside the staged-secret bound"
+                                .into(),
+                        ));
+                    }
+                    Some(resolved)
+                }
+            }
+        };
+        // The provider contract crosses as a digested staged item —
+        // one bounded descriptor-level read yields both the validated
+        // document and the exact bytes exported: the file can never be
+        // swapped between check and send, and the content digest pins
+        // it into the launch identity.
+        let provider_item: Option<Vec<u8>> = if recorded_start {
+            None
+        } else {
+            match launch
+                .worker_egress
+                .and_then(|e| e.provider_config.as_deref())
+            {
+                None => None,
+                Some(path) => Some(
+                    crate::bindings::load(path, worker_secret.as_ref().map(|r| r.bytes()))
+                        .map_err(|e| unavailable(format!("worker provider config: {e}")))?,
+                ),
+            }
+        };
+
+        // --- durable executor binding + prepare + delivery -----------
+        // With no recorded start the dispatch still owes the endpoint
+        // a launch: derive the boundary identity, seal the binding,
+        // stage the inputs, deliver the credential, and only then mint
+        // the start. With a recorded start none of that can change —
+        // the recorded binding already seals the launch identity.
+        let (fields, prepared_id) = if recorded_start {
+            // The recorded ops imply the recorded binding — replay
+            // under it verbatim rather than re-deriving an identity
+            // that would need the local boundary inputs again.
+            let fields = match remote_read(store, |tx| tx.executor_binding(&request.request_id))
                 .map_err(|e| fault(e.to_string()))?
             {
-                Answer::Receipt(r) => Some(*r),
-                Answer::Fault => None,
-            },
-            None => {
-                record_and_issue(store, &mut *transport, op).map_err(|e| fault(e.to_string()))?
-            }
-        };
-        let Some(receipt) = receipt else {
-            return Err(fault("prepare answer could not be delivered".into()));
-        };
-        let status = receipt
-            .result
-            .get("status")
-            .and_then(|s| s.as_str())
-            .unwrap_or("unknown");
-        let prepared_id = match status {
-            "prepared" => receipt
-                .result
-                .get("prepared_id")
-                .and_then(|p| p.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
-            "refused" => {
-                return Err(unavailable(format!(
-                    "remote prepare refused: {}",
-                    receipt_reason(Some(&receipt))
-                )));
-            }
-            other => {
+                Some(existing) => existing
+                    .fields()
+                    .map_err(|e| fault(format!("recorded binding is corrupt: {e}")))?,
+                None => {
+                    return Err(fault(
+                        "a recorded start implies a recorded executor binding".into(),
+                    ));
+                }
+            };
+            // A different responder under a recorded binding is the
+            // incarnation fence reconcile owns — dispatch never sends
+            // a command under it.
+            if transport.session_incarnation() != fields.bound_incarnation_id {
                 return Err(fault(format!(
-                    "prepare answered {other} — outcome unproven"
+                    "responder incarnation {} differs from recorded binding incarnation {}",
+                    transport.session_incarnation(),
+                    fields.bound_incarnation_id
                 )));
             }
+            (fields, None)
+        } else {
+            let launch_config = launch_config_for(
+                request,
+                &wire,
+                launch,
+                invocation_id,
+                provider_item.as_deref().map(item_content_digest).as_deref(),
+            );
+            let canonical_config = executor_canonical_json(&launch_config)
+                .map_err(|e| fault(format!("launch config cannot canonicalize: {e}")))?;
+            let lc_digest = launch_config_digest(&canonical_config);
+            let fields = ExecutorBindingFields {
+                installation_id: endpoint.installation_id.clone(),
+                endpoint_id: endpoint.endpoint_id.clone(),
+                endpoint_identity_digest: endpoint.expected_identity_digest.clone(),
+                bound_incarnation_id: transport.session_incarnation().to_string(),
+                protocol_version: transport.protocol_version().to_string(),
+                capabilities_digest: ExecutorHelloReplyV1::capabilities_digest_of(
+                    transport.capabilities(),
+                )
+                .map_err(|e| fault(format!("capabilities digest: {e}")))?,
+                launch_config_digest: lc_digest.clone(),
+                request_id: request.request_id.clone(),
+                invocation_id: invocation_id.0.clone(),
+                request_digest: wire.request_digest.clone(),
+                deadline_unix_ms: launch.deadline_unix_ms,
+                limits: launch.limits.clone(),
+            };
+            let binding = ExecutorBinding::new(fields.clone())
+                .map_err(|e| fault(format!("executor binding refused: {e}")))?;
+            let fields = match remote_read(store, |tx| tx.executor_binding(&request.request_id))
+                .map_err(|e| fault(e.to_string()))?
+            {
+                Some(existing) if existing.binding_body == binding.binding_body => binding
+                    .fields()
+                    .map_err(|e| fault(format!("recorded binding is corrupt: {e}")))?,
+                Some(_) => {
+                    return Err(unavailable(format!(
+                        "durable executor binding for {} names a different launch identity",
+                        request.request_id
+                    )));
+                }
+                None => {
+                    rs_write(store, |tx| {
+                        tx.apply(&Effect::InsertExecutorBinding {
+                            binding: binding.clone(),
+                        })
+                    })
+                    .map_err(|e| match e {
+                        StoreError::ConstraintConflict { detail } => unavailable(detail),
+                        e => fault(e.to_string()),
+                    })?;
+                    fields
+                }
+            };
+            // A different responder under a recorded binding is the
+            // incarnation fence reconcile owns — dispatch never sends
+            // a command under it.
+            if transport.session_incarnation() != fields.bound_incarnation_id {
+                return Err(fault(format!(
+                    "responder incarnation {} differs from recorded binding incarnation {}",
+                    transport.session_incarnation(),
+                    fields.bound_incarnation_id
+                )));
+            }
+
+            // --- input export: deterministic for one request ---------
+            let repository = workloop_core::identity::RepositoryRef {
+                host: workloop_core::identity::HostInstanceId::trusted(
+                    wire.repository.host.clone(),
+                ),
+                repository: workloop_core::identity::RepositoryId::trusted(
+                    wire.repository.repository.clone(),
+                ),
+            };
+            let source = launch.dispatch.source_for(&repository).ok_or_else(|| {
+                unavailable(format!(
+                    "no source configured for repository {}/{}",
+                    wire.repository.host, wire.repository.repository
+                ))
+            })?;
+            let scratch = launch.scratch_root.join(format!(
+                "remote-{}",
+                crate::isolation::sanitize_key(&request.request_id)
+            ));
+            let exported = crate::remote_export::export_items(
+                body,
+                store.body_catalog(),
+                &launch.dispatch.bodies,
+                source,
+                launch.handoff_repo,
+                &scratch,
+                &input_transfer_id(&request.request_id),
+                &request.request_id,
+                PREPARE_CHUNK_BYTES,
+            )
+            .map_err(|e| match e {
+                crate::remote_export::ExportError::Refusal(refusal) => {
+                    unavailable(refusal.to_string())
+                }
+                crate::remote_export::ExportError::Fault(detail) => fault(detail),
+            })?;
+            let provider_bytes = provider_item.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+            let provider_count = u64::from(provider_item.is_some());
+            if exported.manifest.total_bytes + provider_bytes > launch.limits.max_input_bytes
+                || exported.manifest.item_count + provider_count > launch.limits.max_item_count
+            {
+                return Err(unavailable(format!(
+                    "exported input {}B/{} items exceeds bound limits",
+                    exported.manifest.total_bytes + provider_bytes,
+                    exported.manifest.item_count + provider_count
+                )));
+            }
+
+            // --- the single inline prepare op ------------------------
+            let mut payload = prepare_payload(
+                &fields,
+                &launch_config,
+                &lc_digest,
+                &exported,
+                launch.now_unix_seconds,
+            )
+            .map_err(|e| fault(e.to_string()))?;
+            // The validated provider contract travels as one digested
+            // item at the `provider` destination — fixed name, at most
+            // one; its digest binds the content the endpoint mounts
+            // read-only.
+            if let Some(bytes) = &provider_item {
+                payload["items"]
+                    .as_array_mut()
+                    .expect("prepare payload items is an array")
+                    .push(json!({
+                        "item_id": "provider-config",
+                        "dest": "provider",
+                        "path": "provider-config",
+                        "digest": item_content_digest(bytes),
+                        "bytes": bytes.len(),
+                        "data_b64": base64_encode(bytes),
+                    }));
+            }
+            let command = mint_command(&fields, OperationKind::Prepare, 0, payload)
+                .map_err(|e| fault(e.to_string()))?;
+            // The inline wire shape bounds the whole command — an
+            // export that cannot fit one `prepare` can never reach this
+            // endpoint, a terminal verdict for the request, never a
+            // retry.
+            if command
+                .to_canonical_bytes()
+                .map_err(|e| fault(format!("prepare command: {e}")))?
+                .len() as u64
+                > workloop_core::executor::MAX_COMMAND_BYTES
+            {
+                return Err(unavailable(format!(
+                    "exported input exceeds the {}-byte inline prepare bound",
+                    workloop_core::executor::MAX_COMMAND_BYTES
+                )));
+            }
+            let op = ExecutorOperation::new(&command)
+                .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
+            let ops = remote_read(store, |tx| {
+                tx.executor_operations_for_request(&request.request_id)
+            })
+            .map_err(|e| fault(e.to_string()))?;
+            let receipt = match ops.iter().find(|o| o.operation_id == op.operation_id) {
+                Some(recorded) => match issue_or_replay(store, &mut *transport, recorded)
+                    .map_err(|e| fault(e.to_string()))?
+                {
+                    Answer::Receipt(r) => Some(*r),
+                    Answer::Fault => None,
+                },
+                None => record_and_issue(store, &mut *transport, op)
+                    .map_err(|e| fault(e.to_string()))?,
+            };
+            let Some(receipt) = receipt else {
+                return Err(fault("prepare answer could not be delivered".into()));
+            };
+            let status = receipt
+                .result
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown");
+            let prepared_id = match status {
+                "prepared" => receipt
+                    .result
+                    .get("prepared_id")
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
+                "refused" => {
+                    return Err(unavailable(format!(
+                        "remote prepare refused: {}",
+                        receipt_reason(Some(&receipt))
+                    )));
+                }
+                other => {
+                    return Err(fault(format!(
+                        "prepare answered {other} — outcome unproven"
+                    )));
+                }
+            };
+
+            // --- runtime credential delivery (contract §7) -----------
+            // The secret crosses as a session message while the request
+            // is `prepared` — this arm runs only while no start is yet
+            // recorded: a recorded start implies the credential already
+            // crossed on an earlier session (delivery precedes
+            // recording the start in program order). The endpoint
+            // re-stages idempotently while `prepared`; a refused ack is
+            // a terminal placement refusal, and a transport fault is
+            // the bounded-retry class the rest of the sequence uses.
+            if let Some(resolved) = &worker_secret {
+                match transport
+                    .deliver_credential(
+                        &request.request_id,
+                        &invocation_id.0,
+                        &fields.launch_config_digest,
+                        resolved.bytes(),
+                    )
+                    .map_err(|e| fault(format!("credential delivery: {}", e.detail)))?
+                {
+                    CredentialDeliveryOutcome::Staged => {}
+                    CredentialDeliveryOutcome::Refused { reason } => {
+                        return Err(unavailable(format!(
+                            "remote credential delivery refused: {reason}"
+                        )));
+                    }
+                }
+            }
+
+            (fields, Some(prepared_id))
         };
 
         // --- the single start slot -----------------------------------
@@ -420,6 +628,7 @@ impl RemoteDispatch for ProtocolDriver {
         let start_op = ops
             .iter()
             .find(|o| o.operation_kind == OperationKind::Start);
+
         let receipt = match start_op {
             Some(op) => match issue_or_replay(store, &mut *transport, op)
                 .map_err(|e| fault(e.to_string()))?
@@ -431,7 +640,9 @@ impl RemoteDispatch for ProtocolDriver {
             },
             None => {
                 let mut payload = deadline_payload(&fields, launch.now_unix_seconds);
-                payload["prepared_id"] = json!(prepared_id);
+                payload["prepared_id"] = json!(
+                    prepared_id.expect("a fresh start follows a prepared receipt in this arm")
+                );
                 payload["launch_config_digest"] = json!(fields.launch_config_digest);
                 let command = mint_command(&fields, OperationKind::Start, 0, payload)
                     .map_err(|e| fault(e.to_string()))?;
@@ -522,6 +733,17 @@ impl RemoteTransport for NullTransport {
         &mut self,
         _command: &ExecutorCommandV1,
     ) -> Result<ExecutorReceiptV1, TransportError> {
+        Err(TransportError {
+            detail: self.detail.clone(),
+        })
+    }
+    fn deliver_credential(
+        &mut self,
+        _request_id: &str,
+        _invocation_id: &str,
+        _launch_config_digest: &str,
+        _secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
         Err(TransportError {
             detail: self.detail.clone(),
         })

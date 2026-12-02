@@ -58,7 +58,7 @@ use workloop_exec::remote_dispatch::RemoteDispatchError;
 use workloop_exec::remote_driver::{
     ProtocolDriver, RemoteSessionFactory, RemoteSweepEnv, drive_remote,
 };
-use workloop_exec::remote_reconcile::{RemoteTransport, TransportError};
+use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
 use workloop_exec::remote_verify::RemoteVerifyDrive;
 use workloop_exec::request_v2::{InvariantSetConfig, V2BudgetBounds, V2Dispatch};
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
@@ -343,6 +343,7 @@ struct Endpoint {
     worker_argv: Vec<String>,
     profile_id: String,
     verification: Option<VerificationConfig>,
+    worker_model_api_hosts: Vec<String>,
     stop: Arc<AtomicBool>,
     service: Arc<ExecutorService>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -364,6 +365,7 @@ impl Endpoint {
             max_one_way_delay_ms: 0,
             max_state_bytes: 256 * 1024 * 1024,
             verification: self.verification.clone(),
+            worker_model_api_hosts: self.worker_model_api_hosts.clone(),
         }
     }
 
@@ -516,6 +518,7 @@ fn endpoint_full(
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
         verification: verification.clone(),
+        worker_model_api_hosts: Vec::new(),
     };
     let mut ep = Endpoint {
         state_root: dir.join("state"),
@@ -525,6 +528,7 @@ fn endpoint_full(
         worker_argv,
         profile_id: profile_id.into(),
         verification,
+        worker_model_api_hosts: Vec::new(),
         stop: Arc::new(AtomicBool::new(false)),
         service: Arc::new(ExecutorService::boot(config).expect("endpoint boots")),
         thread: None,
@@ -700,6 +704,36 @@ impl RemoteTransport for UnixTransport {
             });
         }
         Ok(receipt)
+    }
+
+    fn deliver_credential(
+        &mut self,
+        request_id: &str,
+        invocation_id: &str,
+        launch_config_digest: &str,
+        secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        {
+            let shared = self.shared.lock().unwrap();
+            if shared.faults.severed {
+                return Err(TransportError {
+                    detail: "partition: transport severed".into(),
+                });
+            }
+        }
+        let ack = self
+            .inner
+            .deliver_credential(request_id, invocation_id, launch_config_digest, secret)
+            .map_err(|e| TransportError {
+                detail: e.to_string(),
+            })?;
+        Ok(if ack.status == "staged" {
+            CredentialDeliveryOutcome::Staged
+        } else {
+            CredentialDeliveryOutcome::Refused {
+                reason: ack.reason.unwrap_or_else(|| "refused".into()),
+            }
+        })
     }
 }
 

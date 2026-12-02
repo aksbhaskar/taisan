@@ -65,6 +65,21 @@ pub struct BoundaryConfig {
     pub relay_exe: PathBuf,
 }
 
+impl BoundaryConfig {
+    /// Whether the declaration carries any §7 boundary member — a
+    /// credential reference, a provider contract, or a declared host
+    /// set. The supervisor plumbing (`runtime_dir`/`egress_dir`/
+    /// `relay_exe`) is always populated in production, so installed
+    /// is not the same as declared: an all-empty declaration is no
+    /// boundary at all, and the remote launch identity it would feed
+    /// keeps the pre-boundary shape.
+    pub fn declares_boundary(&self) -> bool {
+        self.credential_ref.is_some()
+            || self.provider_config.is_some()
+            || !self.model_api_hosts.is_empty()
+    }
+}
+
 /// What one contained launch gets from the boundary. Pure data — the
 /// proxy itself stays owned by the boundary until the supervisor
 /// drops; the grant carries only the paths and the relay URL.
@@ -166,6 +181,15 @@ impl RuntimeBoundary {
     /// The executable the in-sandbox relay wraps launches with.
     pub fn relay_exe(&self) -> &Path {
         &self.config.relay_exe
+    }
+
+    /// The boundary's declared (non-secret) configuration — the remote
+    /// dispatch path reads `credential_ref`, `provider_config`, and
+    /// `model_api_hosts` to declare the same boundary to the endpoint
+    /// (contract §7); it never invokes `ensure`, which would stage
+    /// local files and start a local proxy.
+    pub fn config(&self) -> &BoundaryConfig {
+        &self.config
     }
 
     /// The content identity the containment gate records: the

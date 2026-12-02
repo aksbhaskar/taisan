@@ -1369,6 +1369,27 @@ pub const MAX_VERIFY_ARGV_STRING: usize = 4096;
 /// One egress host entry's byte bound.
 pub const MAX_VERIFY_HOST_LEN: usize = 253;
 
+/// A bare host name for an egress allowlist or a declared host set:
+/// ASCII labels of letters, digits, and hyphens joined by dots, each
+/// label at most 63 bytes and never hyphen-edged, the whole entry at
+/// most 253 bytes. A URL, port, path, wildcard, or any other
+/// punctuation never matches — the CONNECT proxy resolves these
+/// entries as exact host names on the fixed port, so a wildcard-like
+/// entry must be refused at the load boundary, never deferred to the
+/// proxy as an entry that can only match nothing.
+pub fn is_bare_host_name(entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > MAX_VERIFY_HOST_LEN {
+        return false;
+    }
+    entry.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 pub const VERIFY_TASK_DIGEST_TAG: &[u8] = b"taisan.executor.verify-task.v1\0";
 pub const VERIFY_COMMAND_SET_DIGEST_TAG: &[u8] = b"taisan.executor.verify-command-set.v1\0";
 pub const VERIFY_ARGV_DIGEST_TAG: &[u8] = b"taisan.executor.verify-argv.v1\0";
