@@ -531,3 +531,73 @@ fn a_stranded_pending_intent_never_fires_under_a_dead_execution() {
     );
     assert_eq!(gh.remote_head(&repo(), "work/w"), None);
 }
+
+/// Regression (#576): the same dead-letter tombstone holds on the
+/// alternate fixture drains — `SparseHost` and `GitlabFixture` run the
+/// shared admission gate before their remote mutations, so a `pending`
+/// intent under a terminal Execution is retired there too, never fired.
+#[test]
+fn a_stranded_pending_intent_never_fires_on_alternate_hosts() {
+    use workloop_github::gitlab_fixture::GitlabFixture;
+    use workloop_github::sparse_fixture::SparseHost;
+
+    let dead_letter_setup = || {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, eid) = submit(&store, "u33-stranded-alt");
+        admit(&store, &eid);
+        let action_id = insert_intent(
+            &store,
+            &work_id,
+            HostAction::PushRef {
+                branch: "work/w".into(),
+                produced: rev("head-new"),
+                expected_prior: None,
+            },
+        );
+        store
+            .transact(|tx| {
+                let mut e = tx.execution(&eid)?.expect("execution exists");
+                let expected_state = e.state.clone();
+                e.state = ExecutionState::Cancelled;
+                e.terminal_code = Some("cancelled".into());
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state,
+                })
+            })
+            .unwrap();
+        (store, action_id)
+    };
+
+    let (store, action_id) = dead_letter_setup();
+    let mut gh = SparseHost::new();
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        intent(&store, &action_id).status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the sparse drain tombstones the dead Execution's write"
+    );
+    assert!(
+        gh.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the dead intent never reached the sparse remote: {:?}",
+        gh.applied()
+    );
+
+    let (store, action_id) = dead_letter_setup();
+    let mut gl = GitlabFixture::for_host(host());
+    gl.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        intent(&store, &action_id).status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the gitlab drain tombstones the dead Execution's write"
+    );
+    assert!(
+        gl.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the dead intent never reached the gitlab remote: {:?}",
+        gl.applied()
+    );
+}

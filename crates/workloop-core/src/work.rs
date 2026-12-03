@@ -1984,8 +1984,12 @@ fn close_pause_effects(
 /// intents: an Execution that can no longer attempt a write owns no
 /// live effect — leaving the intent `pending` lets a later outbox pass
 /// fire a dead Execution's write under whatever identity it finds
-/// (#576). `unknown` intents are never retired: an effect that may
-/// have landed at the host stays reconcilable (lifecycle.md rule 6).
+/// (#576). `pending` is only ever the never-attempted state here —
+/// the write drain marks `unknown{attempt_started}` durably before the
+/// remote mutation runs ([`gate_intent_write`]), so a crash mid-attempt
+/// cannot leave an already-written effect reachable by this sweep.
+/// `unknown` intents are never retired: an effect that may have landed
+/// at the host stays reconcilable (lifecycle.md rule 6).
 fn retire_pending_intent_effects(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -2012,6 +2016,100 @@ fn retire_pending_intents(tx: &mut dyn TxView, work_id: &WorkId) -> Result<(), S
         tx.apply(&effect)?;
     }
     Ok(())
+}
+
+/// The verdict the write drain's admission gate hands back for one
+/// intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentWriteGate {
+    /// The intent's durable state admits a write attempt under a live
+    /// owning Execution — proceed to the guarded write. With
+    /// `mark_attempt_started` the status is now
+    /// `unknown{attempt_started}`; otherwise it stays `pending` (or
+    /// `unknown`, for a reconciled re-attempt).
+    Proceed,
+    /// No remote write may run: the intent is settled, tombstoned, or
+    /// owned by a terminal Execution — the drain is done with it.
+    Resolve,
+}
+
+/// Admission gate for a write drain's remote mutation, evaluated
+/// inside a single transaction so the status re-check and the status
+/// write are atomic — a receipt landing between the drain's snapshot
+/// read and this gate is never clobbered by the tombstone or the
+/// attempt mark (#576).
+///
+/// Two call points frame every guarded write:
+///
+/// - at attempt entry (`mark_attempt_started = false`): a `pending`
+///   intent whose latest Execution is terminal is tombstoned `retired`
+///   in place — the durable belt for rows stranded before the
+///   decision-side retire existed;
+/// - immediately before the remote mutation (`true`): the intent is
+///   first recorded `unknown{attempt_started}` — the durable mark that
+///   makes `pending` mean *never attempted*. A crash between mark and
+///   mutation leaves a reconcilable `unknown`, never a `pending`
+///   intent a terminal decision could retire while its write may have
+///   landed (lifecycle.md rule 6).
+///
+/// `unknown` intents are never tombstoned here — an effect that may
+/// have landed stays reconcilable; a terminal Execution merely refuses
+/// the re-attempt.
+///
+/// The gate resolves silently in two shapes production drains never
+/// reach: an intent row absent from the store (drains only ever pass
+/// intents they just read from `action_intents`), and any settled
+/// status (`applied`/`failed`/`unsupported`/`retired`, or `unknown`
+/// under a terminal Execution) — the row's owner already resolved it.
+pub fn gate_intent_write(
+    store: &impl Store,
+    work_id: &WorkId,
+    action_id: &str,
+    mark_attempt_started: bool,
+) -> Result<IntentWriteGate, StoreError> {
+    store.transact(|tx| {
+        let Some(intent) = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| i.action_id == action_id && i.work_id == *work_id)
+        else {
+            return Ok(IntentWriteGate::Resolve);
+        };
+        let terminal = tx
+            .executions_for_work(work_id)?
+            .into_iter()
+            .max_by_key(|execution| execution.ordinal)
+            .is_some_and(|execution| execution.state.is_terminal());
+        match intent.status {
+            HostActionStatus::Pending => {
+                if terminal {
+                    tx.apply(&Effect::UpdateHostActionIntent {
+                        action_id: action_id.to_string(),
+                        status: HostActionStatus::Retired {
+                            reason: "execution_terminal".into(),
+                        },
+                        authenticated_actor: None,
+                        effects: vec![],
+                    })?;
+                    Ok(IntentWriteGate::Resolve)
+                } else {
+                    if mark_attempt_started {
+                        tx.apply(&Effect::UpdateHostActionIntent {
+                            action_id: action_id.to_string(),
+                            status: HostActionStatus::Unknown {
+                                reason: "attempt_started".into(),
+                            },
+                            authenticated_actor: None,
+                            effects: vec![],
+                        })?;
+                    }
+                    Ok(IntentWriteGate::Proceed)
+                }
+            }
+            HostActionStatus::Unknown { .. } if !terminal => Ok(IntentWriteGate::Proceed),
+            _ => Ok(IntentWriteGate::Resolve),
+        }
+    })
 }
 
 fn decide_cancel(
@@ -5681,10 +5779,15 @@ fn maybe_publish(
         matches!(i.action, HostAction::OpenChangeRequest { .. })
             && !matches!(
                 i.status,
-                HostActionStatus::Failed { .. } | HostActionStatus::Unsupported { .. }
+                HostActionStatus::Failed { .. }
+                    | HostActionStatus::Unsupported { .. }
+                    | HostActionStatus::Retired { .. }
             )
     }) {
-        // A pending/unknown open intent is outstanding; wait for its receipt.
+        // A pending/unknown open intent is outstanding; wait for its
+        // receipt. `retired` is a lifecycle tombstone, never an
+        // outstanding attempt — a dead lineage's retired open cannot
+        // wedge the lane (#576).
         return Ok(());
     }
     if work_intents.iter().any(|i| {

@@ -27,7 +27,9 @@ use workloop_core::observation::{
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
 use crate::credential::{
@@ -2801,21 +2803,13 @@ impl FixtureGithub {
         // A `pending` intent whose owning Execution is already terminal
         // is a dead letter: the drain's grant keys the Work's latest
         // Execution, so firing it would land a dead Execution's write
-        // under whatever identity that row carries (#576). Tombstone
-        // the intent instead of skipping it — a stranded durable row
-        // stays dead forever, and the write is recorded, not silently
-        // dropped.
-        if execution.state.is_terminal() {
-            store.transact(|tx| {
-                tx.apply(&Effect::UpdateHostActionIntent {
-                    action_id: intent.action_id.clone(),
-                    status: HostActionStatus::Retired {
-                        reason: "execution_terminal".into(),
-                    },
-                    authenticated_actor: None,
-                    effects: vec![],
-                })
-            })?;
+        // under whatever identity that row carries (#576). The gate
+        // tombstones it inside a status-re-checked transaction instead
+        // of skipping it — a stranded durable row stays dead forever,
+        // the write is recorded, and a receipt that landed since the
+        // snapshot read is never clobbered.
+        if gate_intent_write(store, &work_id, &intent.action_id, false)? == IntentWriteGate::Resolve
+        {
             return Ok(AttemptOutcome::Attempted);
         }
         if !execution.allowed_effects.host_write {
@@ -2962,6 +2956,15 @@ impl FixtureGithub {
                 )),
                 now,
             )?;
+            return Ok(AttemptOutcome::Attempted);
+        }
+
+        // The attempt mark commits before the remote mutation: a crash
+        // past this point leaves `unknown`, never a `pending` intent a
+        // terminal decision could retire while its write may have
+        // landed (#576).
+        if gate_intent_write(store, &work_id, &intent.action_id, true)? == IntentWriteGate::Resolve
+        {
             return Ok(AttemptOutcome::Attempted);
         }
 

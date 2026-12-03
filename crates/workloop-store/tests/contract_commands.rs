@@ -8,8 +8,8 @@ use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{
-    HostTemplate, IngestReceipt, WorkloopConfig, dispatch_once, handle_command, handle_observation,
-    sweep,
+    HostTemplate, IngestReceipt, IntentWriteGate, WorkloopConfig, dispatch_once, gate_intent_write,
+    handle_command, handle_observation, sweep,
 };
 use workloop_store::sqlite::SqliteStore;
 
@@ -7004,9 +7004,390 @@ fn an_applied_push_receipt_records_the_next_stage_intent() {
         .unwrap();
 }
 
-/// The push intent names the produced commit the acknowledged handoff
-/// recorded — never the artifact fact's payload digest, which
-/// identifies bytes, not a git object a remote ref can target.
+/// Regression (#576): a `retired` `open_change_request` intent left by
+/// a dead lineage is a tombstone, never an outstanding attempt — the
+/// stage gate counts only `pending`/`unknown` as outstanding, so the
+/// publish lane mints a fresh open instead of waiting forever for a
+/// receipt that can never arrive.
+#[test]
+fn a_retired_open_intent_does_not_wedge_the_publish_lane() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pr1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "pr1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "pr1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "pr1-check"),
+            },
+            // The dead lineage's stranded open intent — retired when
+            // its owning Execution ended, unreconcilable ever after.
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-dead-open".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", w.0),
+                        target_branch: "main".into(),
+                        title: "change".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Retired {
+                        reason: "execution_terminal".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![
+            CapabilityEntry {
+                capability: HostCapability::PushRef,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+            CapabilityEntry {
+                capability: HostCapability::ChangeRequestCreate,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+        ],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let push_id = store
+        .transact(|tx| {
+            let intents = tx.action_intents()?;
+            intents
+                .iter()
+                .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+                .map(|i| i.action_id.clone())
+                .ok_or_else(|| StoreError::Internal {
+                    detail: "stage-1 push intent recorded".into(),
+                })
+        })
+        .unwrap();
+    // The applied receipt advances the chain past the tombstone: a
+    // fresh `pending` open intent mints beside it.
+    emit(ObservationFact::HostActionResult {
+        action_id: push_id,
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Applied,
+        effects: vec![NormalizedEffectFact::RefPublished {
+            repository: repo(),
+            branch: format!("work/{}", w.0),
+            produced: rev("artifact-digest"),
+            observed: rev("artifact-digest"),
+            relation: RefRelation::Equal,
+        }],
+    });
+    store
+        .transact(|tx| {
+            let intents = tx.action_intents()?;
+            let fresh = intents
+                .iter()
+                .find(|i| {
+                    matches!(i.action, HostAction::OpenChangeRequest { .. })
+                        && i.action_id != "act-dead-open"
+                })
+                .expect("the lane re-minted the open past the tombstone");
+            assert_eq!(fresh.status, HostActionStatus::Pending);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Regression pin (#576): the same tombstone at stage 1 — a `retired`
+/// `push_ref` intent is not outstanding evidence either. The stage's
+/// per-status match falls `retired` through to the republish arm and
+/// mints a fresh push, symmetric with the open stage's gate.
+#[test]
+fn a_retired_push_intent_does_not_wedge_the_publish_lane() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pr2"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "pr2-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "pr2-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "pr2-check"),
+            },
+            // The dead lineage's stranded push intent — retired when
+            // its owning Execution ended, for the same produced
+            // revision this lane still owes.
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-dead-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("artifact-digest"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Retired {
+                        reason: "execution_terminal".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![
+            CapabilityEntry {
+                capability: HostCapability::PushRef,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+            CapabilityEntry {
+                capability: HostCapability::ChangeRequestCreate,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+        ],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    store
+        .transact(|tx| {
+            let intents = tx.action_intents()?;
+            let fresh = intents
+                .iter()
+                .find(|i| {
+                    matches!(i.action, HostAction::PushRef { .. }) && i.action_id != "act-dead-push"
+                })
+                .expect("the lane re-minted the push past the tombstone");
+            assert_eq!(fresh.status, HostActionStatus::Pending);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The write drain's admission gate re-reads the intent inside its
+/// commit transaction: a receipt settled since the drain's snapshot is
+/// never clobbered by a tombstone or an attempt mark, `pending` under
+/// a terminal Execution tombstones `retired`, and `unknown` is never
+/// tombstoned — only refused the re-attempt (#576).
+#[test]
+fn the_write_gate_never_clobbers_a_settled_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("gt1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let insert = |action_id: &str, status: HostActionStatus| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("artifact-digest"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+    };
+    let status_of = |action_id: &str| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .find(|i| i.action_id == action_id)
+                    .map(|i| i.status))
+            })
+            .unwrap()
+            .expect("intent exists")
+    };
+
+    // Live Execution: an unmarked pending proceeds; marking records
+    // `unknown{attempt_started}`; the marked intent still proceeds on
+    // the re-check but is never re-marked.
+    insert("act-pending", HostActionStatus::Pending);
+    assert_eq!(
+        gate_intent_write(&store, &w, "act-pending", false).unwrap(),
+        IntentWriteGate::Proceed
+    );
+    assert_eq!(status_of("act-pending"), HostActionStatus::Pending);
+    assert_eq!(
+        gate_intent_write(&store, &w, "act-pending", true).unwrap(),
+        IntentWriteGate::Proceed
+    );
+    assert_eq!(
+        status_of("act-pending"),
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        }
+    );
+    assert_eq!(
+        gate_intent_write(&store, &w, "act-pending", true).unwrap(),
+        IntentWriteGate::Proceed
+    );
+    assert_eq!(
+        status_of("act-pending"),
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "the re-check never rewrites a settled-or-marked status"
+    );
+
+    // Settled intents resolve without a write — a receipt that landed
+    // since the drain's snapshot is never clobbered.
+    for (action_id, status) in [
+        ("act-applied", HostActionStatus::Applied),
+        (
+            "act-failed",
+            HostActionStatus::Failed {
+                reason: "denied".into(),
+            },
+        ),
+        (
+            "act-retired",
+            HostActionStatus::Retired {
+                reason: "execution_terminal".into(),
+            },
+        ),
+    ] {
+        insert(action_id, status.clone());
+        for mark in [false, true] {
+            assert_eq!(
+                gate_intent_write(&store, &w, action_id, mark).unwrap(),
+                IntentWriteGate::Resolve,
+                "{action_id} mark={mark}"
+            );
+            assert_eq!(status_of(action_id), status, "{action_id} mark={mark}");
+        }
+    }
+
+    // Under a terminal latest Execution a pending intent tombstones
+    // `retired`; an unknown intent is refused but never tombstoned.
+    insert("act-dead-pending", HostActionStatus::Pending);
+    insert(
+        "act-dead-unknown",
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    force_state(&store, &e1, ExecutionState::Failed);
+    assert_eq!(
+        gate_intent_write(&store, &w, "act-dead-pending", false).unwrap(),
+        IntentWriteGate::Resolve
+    );
+    assert_eq!(
+        status_of("act-dead-pending"),
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        }
+    );
+    assert_eq!(
+        gate_intent_write(&store, &w, "act-dead-unknown", false).unwrap(),
+        IntentWriteGate::Resolve
+    );
+    assert_eq!(
+        status_of("act-dead-unknown"),
+        HostActionStatus::Unknown {
+            reason: "response lost".into()
+        },
+        "a possibly-landed effect stays reconcilable — never retired"
+    );
+}
 #[test]
 fn the_push_intent_names_the_acknowledged_produced_commit() {
     let store = SqliteStore::in_memory(1).unwrap();
