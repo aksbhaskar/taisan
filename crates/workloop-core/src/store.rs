@@ -39,7 +39,10 @@ pub enum Effect {
         execution: Execution,
     },
     /// Full-row write guarded by the state `work` read. The store enforces
-    /// the guard, not the transition's legality.
+    /// the guard, not the transition's legality. A committed terminal state
+    /// also frees the execution's held capacity-slot row — a logged,
+    /// clamped release bound to the durable transition, not a silent write
+    /// (#593).
     UpdateExecution {
         execution: Execution,
         expected_state: ExecutionState,
@@ -48,6 +51,11 @@ pub enum Effect {
     ClaimSlot {
         execution_id: ExecutionId,
     },
+    /// Free the capacity-slot row `execution_id` holds. The store records
+    /// the release on `event_log` when it actually frees a held row —
+    /// whether the release ran as this effect or was bound to a terminal
+    /// `UpdateExecution` — and a release that frees nothing mints no
+    /// record (#593).
     ReleaseSlot {
         execution_id: ExecutionId,
     },

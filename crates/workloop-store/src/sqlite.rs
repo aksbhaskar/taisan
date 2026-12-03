@@ -2434,6 +2434,41 @@ fn update_execution(
             current_state: current,
         });
     }
+    // A terminal Execution holds no capacity slot: the release is bound to
+    // the durable terminal transition itself, not to whether the deciding
+    // path remembered to push `Effect::ReleaseSlot` — a path that skipped it
+    // (or a `paused`/`queued` Execution still holding a retained row) would
+    // otherwise leak the slot forever (#593). The release is a logged one:
+    // `release_slot` records it on `event_log` when a held row is freed.
+    if e.state.is_terminal() {
+        release_slot(tx, &e.id)?;
+    }
+    Ok(())
+}
+
+/// Free `execution_id`'s held capacity-slot row, if any. The release —
+/// whether applied as `Effect::ReleaseSlot` or bound to a terminal
+/// `UpdateExecution` — appends a `release_slot` effect record to
+/// `event_log` exactly when a held row is freed, so the log never
+/// diverges from the live table: each release is recorded once,
+/// whoever performed it, and a release that finds nothing held mints
+/// no record (#593).
+fn release_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreError> {
+    let n = tx.exec(
+        "UPDATE capacity_slots SET execution_id=NULL WHERE execution_id=?1",
+        params![execution_id.0],
+    )?;
+    if n > 0 {
+        tx.exec(
+            "INSERT INTO event_log (kind, payload) VALUES (?1, ?2)",
+            params![
+                "effect",
+                json(&Effect::ReleaseSlot {
+                    execution_id: execution_id.clone(),
+                })?,
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -3995,10 +4030,16 @@ impl TxView for Tx<'_> {
 
     fn apply(&mut self, effect: &Effect) -> Result<(), StoreError> {
         // Every applied effect is an event: the log is the audit trail.
-        self.exec(
-            "INSERT INTO event_log (kind, payload) VALUES (?1, ?2)",
-            params!["effect", json(effect)?],
-        )?;
+        // `release_slot` is the exception — `release_slot()` records it
+        // exactly when a held row is freed, so an applied release that
+        // frees nothing (or one the terminal-bound store release already
+        // performed this commit) never mints a second or phantom record.
+        if !matches!(effect, Effect::ReleaseSlot { .. }) {
+            self.exec(
+                "INSERT INTO event_log (kind, payload) VALUES (?1, ?2)",
+                params!["effect", json(effect)?],
+            )?;
+        }
         match effect {
             Effect::InsertWork {
                 work,
@@ -4086,10 +4127,7 @@ impl TxView for Tx<'_> {
                 }
             }
             Effect::ReleaseSlot { execution_id } => {
-                self.exec(
-                    "UPDATE capacity_slots SET execution_id=NULL WHERE execution_id=?1",
-                    params![execution_id.0],
-                )?;
+                release_slot(self, execution_id)?;
             }
             Effect::InsertReservation { reservation } => {
                 self.exec(

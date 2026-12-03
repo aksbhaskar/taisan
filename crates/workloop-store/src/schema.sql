@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS id_counters (
 
 -- Append-only; seq is the global EventSequence (queue order, snapshot
 -- as_of, resume position). alloc_seq inserts a 'tick' row; each applied
--- effect appends a row too, so positions interleave but stay monotonic.
+-- effect appends a row too, so positions interleave but stay monotonic —
+-- except release_slot, which is recorded exactly when a held row is
+-- freed (the log records the mutation, not the attempt).
 CREATE TABLE IF NOT EXISTS event_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,

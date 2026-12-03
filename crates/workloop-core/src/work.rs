@@ -2404,12 +2404,23 @@ fn decide_cancel(
                 evidence_refs: vec![],
                 recorded_seq: seq,
             });
+            // The release is defensive: `paused` holds no slot or deferral
+            // under the lifecycle contract, but a `queued` Execution that
+            // still carried a retained row could inherit it through
+            // `Queued → Paused` (#593) — and a terminal Execution is never
+            // a deferred one either.
             let mut effects = vec![
                 bump,
                 release_claims,
                 Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Paused,
+                },
+                Effect::ReleaseSlot {
+                    execution_id: execution.id.clone(),
+                },
+                Effect::ClearDeferral {
+                    execution_id: execution.id.clone(),
                 },
                 Effect::DeleteReservations {
                     resource_keys: resources_keys_of(tx, &execution)?,
@@ -3388,6 +3399,9 @@ fn pause_for_repair(
                 execution: next,
                 expected_state: ExecutionState::Queued,
             })?;
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.id.clone(),
+            })?;
             tx.apply(&Effect::ClearDeferral {
                 execution_id: execution.id.clone(),
             })?;
@@ -4286,6 +4300,14 @@ fn trigger_conflict_repair(
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: active.state.clone(),
+                })?;
+                // `queued` holds no capacity reservation: a `waiting`
+                // Execution's retained slot must be released here —
+                // admission re-claims one below, and a row carried into
+                // `queued` (and onward into `paused`) would wedge capacity
+                // for every other Work (#593).
+                tx.apply(&Effect::ReleaseSlot {
+                    execution_id: active.id.clone(),
                 })?;
                 // Admission is the single request-creation seam; it also
                 // enforces the Work-wide Fix budget before any emission.

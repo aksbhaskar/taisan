@@ -177,6 +177,18 @@ fn read_execution(store: &SqliteStore, id: &ExecutionId) -> Execution {
         .expect("execution exists")
 }
 
+/// The `release_slot` records `event_log` holds for `id`, in commit order
+/// — each claiming the execution's held row was freed.
+fn release_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
+    store
+        .events("effect")
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str::<Effect>(p).expect("effect record parses"))
+        .filter(|e| matches!(e, Effect::ReleaseSlot { execution_id } if execution_id == id))
+        .collect()
+}
+
 /// Move an Execution to a target state through the store's guarded update.
 fn force_state(store: &SqliteStore, id: &ExecutionId, to: ExecutionState) {
     let from = read_execution(store, id).state;
@@ -2952,6 +2964,399 @@ fn release_judgment_requeues_a_waiting_execution() {
         store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
         "the requeue hands the wait-held slot back for re-admission"
     );
+}
+
+/// #593: a `waiting` Execution requeued by conflict repair must release the
+/// capacity slot it held — a `queued` Execution holds no reservation, and a
+/// `paused` one holds none either. Before the fix the retained row travelled
+/// `waiting → queued → paused` untouched, and `paused → cancelled` — which
+/// assumes there is nothing to release — left a terminal Execution holding
+/// the slot forever.
+#[test]
+fn a_conflict_repair_requeue_releases_the_waiting_slot() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cr1"), NOW).unwrap());
+    // Admit so the Execution holds the only capacity slot, then settle into
+    // the wait shape the reported wedge carried: `waiting` on mergeability.
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    // An unavailable source gates the repair's re-admission into the pause
+    // path — the exact `queued → paused` leg the leaked row travelled.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work_id)?.expect("work");
+            let expected = work.version;
+            work.source_gate = SourceGate::Unavailable;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Mergeability {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("h1"),
+                    base: Some(rev("b1")),
+                    target_revision: Some(rev("b1")),
+                },
+                state: workloop_core::mergeability::MergeabilityState::Conflicting,
+                conflicting_paths: vec!["src/a.rs".into()],
+                reason: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the requeued repair holds for the unavailable source: {e:?}"
+    );
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "a paused Execution holds no capacity slot"
+    );
+
+    // The reported wedge: cancelling the paused Execution must free the
+    // slot — the terminal transition owns the release, not the settle lane.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "cr2",
+                CommandBody::Cancel {
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "a terminal Execution holds no capacity_slots row"
+    );
+}
+
+/// #593 belt: however a `paused` Execution came to hold a slot row, its
+/// terminal transition frees it — the release is bound to the durable
+/// state write, not to the deciding path remembering an effect. A stale
+/// deferral is cleared by the same rule every other terminal path applies.
+#[test]
+fn a_cancelled_paused_execution_releases_its_capacity_slot() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cp1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    apply_effects(
+        &store,
+        &[Effect::RecordDeferral {
+            execution_id: e1.clone(),
+            reason: "capacity_exhausted".into(),
+            diagnostic: "stale".into(),
+        }],
+    );
+    force_state(&store, &e1, ExecutionState::Paused);
+
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "cp2",
+                CommandBody::Cancel {
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the slot row is freed at the terminal transition"
+    );
+    assert!(
+        store.transact(|tx| tx.deferrals()).unwrap().is_empty(),
+        "a terminal Execution is never a deferred one"
+    );
+}
+
+/// #593: the release is bound to the durable terminal transition itself —
+/// a settle path that writes `failed`/`cancelled`/`succeeded` without ever
+/// pushing `Effect::ReleaseSlot` still frees the row in the same commit,
+/// while a live Execution's row is unaffected.
+#[test]
+fn a_terminal_update_releases_the_slot_without_a_release_effect() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let mut ids = Vec::new();
+    for key in ["tu1", "tu2", "tu3", "tu4"] {
+        let (_, eid) =
+            accepted_with_execution(&handle_command(&store, &config(), &submit(key), NOW).unwrap());
+        store
+            .transact(|tx| {
+                assert!(workloop_core::work::admit_queued(tx, &config(), &eid, NOW)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        ids.push(eid);
+    }
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 4);
+
+    // `force_state` applies only `Effect::UpdateExecution` — no ReleaseSlot
+    // — so the row can only be freed by the terminal transition itself.
+    force_state(&store, &ids[0], ExecutionState::Failed);
+    force_state(&store, &ids[1], ExecutionState::Cancelled);
+    force_state(&store, &ids[2], ExecutionState::Succeeded);
+
+    let holders = store.transact(|tx| tx.slot_holders()).unwrap();
+    assert_eq!(
+        holders.len(),
+        1,
+        "every terminal transition freed its row: {holders:?}"
+    );
+    assert_eq!(holders[0].0, ids[3], "the live Execution keeps its slot");
+}
+
+/// #593: the terminal release is a *logged* release — a bare terminal
+/// `UpdateExecution` frees the held row and leaves a `release_slot`
+/// record on `event_log` that replays as `Effect::ReleaseSlot`, so the
+/// audit log cannot diverge from the live table.
+#[test]
+fn a_terminal_update_records_the_release_it_performs() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("tl1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    assert!(release_records(&store, &e1).is_empty());
+
+    force_state(&store, &e1, ExecutionState::Failed);
+
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the row is freed by the terminal transition"
+    );
+    let releases = release_records(&store, &e1);
+    assert_eq!(
+        releases.len(),
+        1,
+        "the bound release leaves exactly one release_slot record: {releases:?}"
+    );
+}
+
+/// #593: a decide path that also pushes `Effect::ReleaseSlot` records the
+/// release exactly once — the release bound to the terminal
+/// `UpdateExecution` and the pushed effect must never mint two records
+/// for the one release the commit performed.
+#[test]
+fn a_decide_emitted_release_is_not_double_recorded() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("dr1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // Carry the held row into `paused` — the #593 shape — so the cancel
+    // has a real release to perform alongside its pushed ReleaseSlot.
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "dr2",
+                CommandBody::Cancel {
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+    let releases = release_records(&store, &e1);
+    assert_eq!(
+        releases.len(),
+        1,
+        "the transition emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
+    );
+}
+
+/// #593: the single-record rule is order-independent — applied
+/// `[ReleaseSlot, terminal UpdateExecution]` records the release once,
+/// just as the decide-order `[UpdateExecution, ReleaseSlot]` does.
+#[test]
+fn a_release_before_a_terminal_update_is_recorded_once() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ro1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    let mut e = read_execution(&store, &e1);
+    let from = e.state.clone();
+    e.state = ExecutionState::Failed;
+    e.terminal_code = Some("setup".into());
+    e.outcome = Some(Outcome {
+        state: ExecutionState::Failed,
+        code: Some("setup".into()),
+        detail: None,
+        evidence_refs: vec![],
+        recorded_seq: 0,
+    });
+    apply_effects(
+        &store,
+        &[
+            Effect::ReleaseSlot {
+                execution_id: e1.clone(),
+            },
+            Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            },
+        ],
+    );
+
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+    let releases = release_records(&store, &e1);
+    assert_eq!(
+        releases.len(),
+        1,
+        "the pushed release freed the row and the bound release found none — still one record: {releases:?}"
+    );
+}
+
+/// #593: no phantom records — a non-terminal update, and a release that
+/// finds no held row, mint no `release_slot` record; the log records the
+/// mutation, not the attempt.
+#[test]
+fn a_release_that_frees_nothing_mints_no_record() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("np1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+
+    // A non-terminal update writes no synthetic release record, even
+    // while a row is held.
+    force_state(&store, &e1, ExecutionState::Running);
+    assert!(release_records(&store, &e1).is_empty());
+
+    // A release against an execution that holds no row frees nothing and
+    // records nothing.
+    let phantom = ExecutionId("e-never-held".into());
+    apply_effects(
+        &store,
+        &[Effect::ReleaseSlot {
+            execution_id: phantom.clone(),
+        }],
+    );
+    assert!(release_records(&store, &phantom).is_empty());
+}
+
+/// #593: when the conflict-repair requeue admits cleanly, the released
+/// `waiting` slot is re-claimed in the same transaction — exactly one
+/// holder, still this Execution, so capacity does not drift.
+#[test]
+fn a_successful_conflict_repair_requeue_keeps_exactly_one_slot_holder() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ck1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Mergeability {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("h1"),
+                    base: Some(rev("b1")),
+                    target_revision: Some(rev("b1")),
+                },
+                state: workloop_core::mergeability::MergeabilityState::Conflicting,
+                conflicting_paths: vec!["src/a.rs".into()],
+                reason: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let holders = store.transact(|tx| tx.slot_holders()).unwrap();
+    assert_eq!(
+        holders.len(),
+        1,
+        "release + re-claim keeps exactly one holder: {holders:?}"
+    );
+    assert_eq!(holders[0].0, e1);
 }
 
 /// A bare `resume` after a `fix` judgment requeues the judged role: the
