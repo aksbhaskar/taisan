@@ -3119,6 +3119,47 @@ fn a_deadline_elapsed_during_preparation_releases_the_writer_workspace() {
     );
 }
 
+/// The preserved-tree archive travels with the managed workspace: a
+/// launch that abandons at the spawn-boundary gate releases `ws-<work>`
+/// and reclaims `.archive/ws-<work>` with it — displaced evidence
+/// accumulates only while the workspace it documents is alive.
+#[test]
+fn an_abandoned_writer_launch_reclaims_the_workspace_archive() {
+    let root = tmp_root("archive-release");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (_w, _e, rid) = admit(&store, "v2-arch-rel", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+
+    // Evidence a previous retry displaced, held under the same
+    // `.archive/ws-<work>` the archive path writes.
+    let archive = sup
+        .workspace_of(&_w)
+        .parent()
+        .expect("the workspace has a control-area parent")
+        .join(".archive")
+        .join(format!("ws-{}", _w.0));
+    std::fs::create_dir_all(archive.join("preserved-00000000000000000001-000000-abcdef0123456789"))
+        .unwrap();
+
+    let mut clock = || i64::MAX;
+    sup.consume_requests_scoped(&store, NOW, None, &mut clock, None)
+        .unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    assert!(
+        !sup.workspace_of(&_w).exists(),
+        "the prepared writer workspace is released"
+    );
+    assert!(
+        !archive.exists(),
+        "the archive goes with the managed workspace it documents"
+    );
+}
+
 /// A v2 supervisor over a caller-chosen worker argv — the
 /// declaration-drift and transport-failure cases need argv shapes
 /// `supervisor_v2`'s fixed `--wire v2` tail does not produce.

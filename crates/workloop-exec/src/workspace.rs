@@ -230,6 +230,7 @@ fn receipt_path(control: &Path, work_id: &str) -> PathBuf {
     control.join(format!("{}.receipt.json", isolation::sanitize_key(work_id)))
 }
 
+#[derive(Clone)]
 struct Receipt {
     request_digest: String,
     work_id: String,
@@ -445,6 +446,110 @@ fn fsync_dir(path: &Path) -> Result<(), PreparationError> {
     std::fs::File::open(path)
         .and_then(|f| f.sync_all())
         .map_err(PreparationError::Io)
+}
+
+/// Preserved-workspace bound: each Work keeps at most this many
+/// archived trees — enough history to inspect the last few failures,
+/// bounded so repeated dirty retries cannot grow `.archive` without
+/// limit. The newest entries always win; eviction removes the oldest.
+const MAX_PRESERVED_WORKSPACES: usize = 4;
+
+/// The bounded preserved-tree archive for one managed workspace:
+/// `<workspace_root>/.archive/ws-<work_id>`. The single derivation
+/// the writer (`archive_preserved_tree`), the handoff export reader,
+/// and `release_archive` share — a naming change must not strand one
+/// side of the contract.
+pub fn work_archive_dir(workspace_root: &Path, work_id: &str) -> PathBuf {
+    workspace_root
+        .join(".archive")
+        .join(format!("ws-{work_id}"))
+}
+
+/// Move the preserved tree at `<workspace_root>/<workspace_id>` aside
+/// as evidence under `.archive/<workspace_id>/`, retaining at most the
+/// newest `MAX_PRESERVED_WORKSPACES` entries per Work. A successor
+/// request calls this when the live tree no longer matches its pins —
+/// the expected state `artifact_recovery` leaves behind — so the retry
+/// lane rebuilds at a clean pin instead of refusing. The rename is
+/// atomic and same-filesystem (the archive lives under the same
+/// workspace root); `rename_noreplace` never clobbers an earlier
+/// archive, so a name collision retries a fresh name rather than
+/// overwriting evidence. Eviction runs before the rename so the new
+/// entry always fits the bound; an eviction failure is a typed fault,
+/// never a silent cap violation.
+fn archive_preserved_tree(
+    workspace_root: &Path,
+    work_id: &str,
+    request_digest: &str,
+) -> Result<(), PreparationError> {
+    let archive_root = workspace_root.join(".archive");
+    match std::fs::symlink_metadata(&archive_root) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(PreparationError::WorkspaceConflict {
+                    detail: "archive area is not a plain directory".into(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(PreparationError::Io(e)),
+    }
+    let work_archive = work_archive_dir(workspace_root, work_id);
+    match std::fs::symlink_metadata(&work_archive) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(PreparationError::WorkspaceConflict {
+                    detail: "work archive area is not a plain directory".into(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&work_archive).map_err(PreparationError::Io)?;
+        }
+        Err(e) => return Err(PreparationError::Io(e)),
+    }
+    // The bound governs our own preserved trees only: a foreign
+    // occupier — an unknown writer's file or a planted symlink — is
+    // evidence, never something eviction may remove or trip on.
+    let mut entries: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&work_archive).map_err(PreparationError::Io)? {
+        let entry = entry.map_err(PreparationError::Io)?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("preserved-") && file_type.is_dir() {
+            entries.push(name);
+        }
+    }
+    // `preserved-<nanos>-*` names sort chronologically, so eviction
+    // always removes the oldest retained evidence first.
+    entries.sort();
+    while entries.len() >= MAX_PRESERVED_WORKSPACES {
+        let oldest = entries.remove(0);
+        std::fs::remove_dir_all(work_archive.join(&oldest)).map_err(PreparationError::Io)?;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let short_digest: String = request_digest.chars().take(16).collect();
+    let final_path = workspace_root.join(format!("ws-{work_id}"));
+    for _ in 0..MAX_PRESERVED_WORKSPACES {
+        let name = format!(
+            "preserved-{nanos:020}-{:06}-{short_digest}",
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        match rename_noreplace(&final_path, &work_archive.join(&name)) {
+            Ok(()) => return fsync_dir(&work_archive),
+            Err(PreparationError::WorkspaceConflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(PreparationError::WorkspaceConflict {
+        detail: "archive name collision".into(),
+    })
 }
 
 /// The generated-residue set preparation owns in `.git/info/exclude`:
@@ -1467,15 +1572,17 @@ fn prepare_locked(
                     detail: "workspace path is a symlink".into(),
                 });
             }
-            let receipt = receipt.ok_or_else(|| PreparationError::WorkspaceConflict {
-                detail: "workspace exists without a receipt".into(),
-            })?;
-            if !same_pin(&receipt) {
+            let receipt = receipt
+                .as_ref()
+                .ok_or_else(|| PreparationError::WorkspaceConflict {
+                    detail: "workspace exists without a receipt".into(),
+                })?;
+            if !same_pin(receipt) {
                 return Err(PreparationError::WorkspaceConflict {
                     detail: "workspace exists under a different pin".into(),
                 });
             }
-            if receipt.request_digest == gate.request.request_digest {
+            let reused = if receipt.request_digest == gate.request.request_digest {
                 if receipt.head != gate.head {
                     return Err(PreparationError::WorkspaceConflict {
                         detail: "receipt head disagrees with the request pin".into(),
@@ -1514,64 +1621,96 @@ fn prepare_locked(
                         )
                     },
                 )?;
+                true
             } else {
-                // A different durable request of the same Work may take
-                // over the managed workspace — a retried Execution's
-                // fresh Coding request or a Fix continuing from an
-                // acknowledged predecessor — only after the live tree
-                // proves it still matches this request's pins; the
-                // receipt is then re-bound to the new digest. A dirty
-                // or advanced tree still refuses and preserves WIP —
-                // except untracked files at this request's declared
-                // artifact paths, which are the previous round's
-                // expected output, not dirt.
-                verify_existing(
+                match verify_existing(
                     &final_path,
                     &gate.branch,
                     &gate.base,
                     &gate.head,
                     &gate.declared_artifacts,
-                )?;
-                let control = control.clone();
-                let work_id = gate.work.id.0.clone();
-                let request_digest = gate.request.request_digest.clone();
-                let head = gate.head.clone();
-                revalidate(
-                    store,
-                    request_id,
-                    source,
-                    handoff,
-                    now_unix_seconds,
-                    &gate,
-                    move || {
-                        write_receipt(
-                            &control,
-                            &work_id,
-                            &Receipt {
-                                request_digest,
-                                head,
-                                ..receipt
+                ) {
+                    Ok(()) => {
+                        // A different durable request of the same Work may
+                        // take over the managed workspace — a retried
+                        // Execution's fresh Coding request or a Fix
+                        // continuing from an acknowledged predecessor —
+                        // only after the live tree proves it still matches
+                        // this request's pins; the receipt is then
+                        // re-bound to the new digest. A tree whose only
+                        // delta is untracked files at this request's
+                        // declared artifact paths verifies too: that is
+                        // the previous round's expected output, not dirt.
+                        let control = control.clone();
+                        let work_id = gate.work.id.0.clone();
+                        let request_digest = gate.request.request_digest.clone();
+                        let head = gate.head.clone();
+                        revalidate(
+                            store,
+                            request_id,
+                            source,
+                            handoff,
+                            now_unix_seconds,
+                            &gate,
+                            move || {
+                                write_receipt(
+                                    &control,
+                                    &work_id,
+                                    &Receipt {
+                                        request_digest,
+                                        head,
+                                        ..receipt.clone()
+                                    },
+                                    Some(receipt_stamp),
+                                )
                             },
-                            Some(receipt_stamp),
-                        )
-                    },
-                )?;
+                        )?;
+                        true
+                    }
+                    // A tree that does not verify under this request's
+                    // pins — dirty, advanced, or otherwise off-pin — is
+                    // the preserved evidence a failed run left behind
+                    // (the expected post-`artifact_recovery` state), not
+                    // a refusal. Move it aside under the bounded archive
+                    // and fall through to the fresh-build path below:
+                    // the retried lane gets a clean tree at its own
+                    // pins and the WIP is kept as evidence instead of
+                    // blocking the retry on operator cleanup. Only a
+                    // conflict verdict archives: an I/O failure still
+                    // refuses so a transient error never moves the
+                    // preserved tree.
+                    Err(PreparationError::WorkspaceConflict { .. }) => {
+                        archive_preserved_tree(
+                            &workspace_root,
+                            &gate.work.id.0,
+                            &receipt.request_digest,
+                        )?;
+                        false
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if reused {
+                if let Some(target) = &gate.conflict_target {
+                    // The reused tree pins the produced head but was built
+                    // before this request bound the conflict target — the
+                    // object the remote-less worker must merge. Import it
+                    // from the configured source exactly as a fresh build
+                    // does; the pin checks above already proved the tree.
+                    import_conflict_target(&final_path, source, target)?;
+                }
+                return Ok(PreparedWorkspace {
+                    path: final_path,
+                    branch: gate.branch,
+                    base: gate.base,
+                    head: gate.head,
+                    request_digest: gate.request.request_digest,
+                });
             }
-            if let Some(target) = &gate.conflict_target {
-                // The reused tree pins the produced head but was built
-                // before this request bound the conflict target — the
-                // object the remote-less worker must merge. Import it
-                // from the configured source exactly as a fresh build
-                // does; the pin checks above already proved the tree.
-                import_conflict_target(&final_path, source, target)?;
-            }
-            return Ok(PreparedWorkspace {
-                path: final_path,
-                branch: gate.branch,
-                base: gate.base,
-                head: gate.head,
-                request_digest: gate.request.request_digest,
-            });
+            // Otherwise the preserved tree was just archived and
+            // `final_path` is free; the shared build below lands a
+            // clean tree at this request's pins and re-binds the
+            // receipt.
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(PreparationError::Io(e)),
@@ -1588,8 +1727,9 @@ fn prepare_locked(
             });
         }
         // A different digest under the same pin rebuilds at this
-        // request's pins: the tree is gone, so there is nothing to
-        // preserve and `build_staging` lands exactly on the gate.
+        // request's pins: the tree is gone — missing, or moved aside
+        // under the bounded archive above as preserved evidence — so
+        // `build_staging` lands exactly on the gate.
     }
     let staging = unique_staging(&control, &gate.work.id.0);
     std::fs::create_dir(&staging).map_err(PreparationError::Io)?;
@@ -1658,6 +1798,73 @@ pub fn release_receipt(workspace_root: &Path, work_id: &str) {
         &control.join(SELF_EFFECT_DIR),
         &format!("workspace:ws-{work_id}/receipt"),
     );
+}
+
+/// The request digest the live `ws-<work>` receipt binds — the
+/// durable proof of which request owns the managed tree. The handoff
+/// export reader uses it to tell "the tree still belongs to the
+/// producing request" (the live tree is the export source) from "a
+/// successor re-bound the tree" (the row's source must be its
+/// archived copy). A missing, unreadable, or corrupt receipt proves
+/// no ownership — the caller treats that as absent evidence, never
+/// as "the live tree is safe to read".
+pub fn live_request_digest(workspace_root: &Path, work_id: &str) -> Option<String> {
+    let control = control_area(workspace_root);
+    read_receipt(&control, work_id)
+        .ok()
+        .flatten()
+        .map(|r| r.request_digest)
+}
+
+/// Reclaim archived preserved trees no incomplete handoff row still
+/// names — `keep` holds the 16-char request-digest suffixes of
+/// entries `drive_handoffs` may still read as export sources, so a
+/// refused launch's release never destroys a producing tree whose
+/// row has not exported. Entries no row names travel with `ws-<work>`
+/// instead of accumulating for the installation's lifetime, and the
+/// directory itself is removed only once nothing it held survives.
+/// `release_receipt`'s discipline: a missing archive is a no-op, a
+/// symlinked entry is unlinked, never followed, and a foreign
+/// non-directory occupier stays as evidence of an unknown writer.
+pub fn release_archive(
+    workspace_root: &Path,
+    work_id: &str,
+    keep: &std::collections::BTreeSet<String>,
+) {
+    let dir = work_archive_dir(workspace_root, work_id);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let _ = std::fs::remove_file(&dir);
+        }
+        Ok(m) if m.is_dir() => {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if !file_type.is_dir() || !name.starts_with("preserved-") {
+                        continue;
+                    }
+                    let suffix = name.rsplit('-').next().unwrap_or_default();
+                    if !suffix.is_empty() && keep.contains(suffix) {
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            let empty = std::fs::read_dir(&dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn prepare(

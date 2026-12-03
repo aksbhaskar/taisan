@@ -289,6 +289,7 @@ fn fixture(tag: &str, argv_set: Vec<Vec<String>>, egress: Vec<String>) -> Fixtur
         branch_start: String::new(),
         branch,
         work_id,
+        request_digest: String::new(),
         verification_argv: argv_set,
         verification_egress_hosts: egress,
     };

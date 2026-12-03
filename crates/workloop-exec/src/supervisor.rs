@@ -2132,42 +2132,49 @@ impl<P: ProcessControlPort> Supervisor<P> {
             // recorded spec argv it always had. An unverifiable body
             // is corrupt durable state — a fault, never a silently
             // empty grant or an unpinned base.
-            let (verification_argv, verification_egress_hosts, pinned_base, branch_start) =
-                match tx.worker_request_body(&invocation.request_id)? {
-                    Some(body) => {
-                        if !body.verifies() {
-                            return Err(StoreError::Internal {
-                                detail: "worker request body fails integrity verification".into(),
-                            });
-                        }
-                        let req = serde_json::from_slice::<WorkerRequestV2>(&body.canonical_body)
-                            .map_err(|e| StoreError::Internal {
+            let (
+                verification_argv,
+                verification_egress_hosts,
+                pinned_base,
+                branch_start,
+                request_digest,
+            ) = match tx.worker_request_body(&invocation.request_id)? {
+                Some(body) => {
+                    if !body.verifies() {
+                        return Err(StoreError::Internal {
+                            detail: "worker request body fails integrity verification".into(),
+                        });
+                    }
+                    let req = serde_json::from_slice::<WorkerRequestV2>(&body.canonical_body)
+                        .map_err(|e| StoreError::Internal {
                             detail: format!("worker request body unreadable: {e}"),
                         })?;
-                        // The branch start a no-op check measures
-                        // against: a Fix workspace branches at its
-                        // predecessor's produced commit, every other
-                        // role at the request's pinned base.
-                        let start = match &req.task {
-                            workloop_core::worker_v2::TaskBody::Fix { predecessor, .. } => {
-                                predecessor.produced.clone()
-                            }
-                            _ => req.base.object.clone(),
-                        };
-                        (
-                            req.verification_argv().to_vec(),
-                            req.required_capabilities.verification_egress_hosts,
-                            req.base.object,
-                            start,
-                        )
-                    }
-                    None => (
-                        spec.payload.verification_argv.clone(),
-                        Vec::new(),
-                        String::new(),
-                        String::new(),
-                    ),
-                };
+                    // The branch start a no-op check measures
+                    // against: a Fix workspace branches at its
+                    // predecessor's produced commit, every other
+                    // role at the request's pinned base.
+                    let start = match &req.task {
+                        workloop_core::worker_v2::TaskBody::Fix { predecessor, .. } => {
+                            predecessor.produced.clone()
+                        }
+                        _ => req.base.object.clone(),
+                    };
+                    (
+                        req.verification_argv().to_vec(),
+                        req.required_capabilities.verification_egress_hosts,
+                        req.base.object,
+                        start,
+                        req.request_digest,
+                    )
+                }
+                None => (
+                    spec.payload.verification_argv.clone(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
             Ok(Some((
                 invocation.clone(),
                 work.id.clone(),
@@ -2175,6 +2182,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 verification_egress_hosts,
                 pinned_base,
                 branch_start,
+                request_digest,
                 execution.budget.artifact_recovery_attempts,
             )))
         })?;
@@ -2185,6 +2193,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             verification_egress_hosts,
             pinned_base,
             branch_start,
+            request_digest,
             bound,
         )) = found
         else {
@@ -2209,6 +2218,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 branch_start,
                 branch,
                 work_id,
+                request_digest,
                 verification_argv,
                 verification_egress_hosts,
             },
@@ -3516,7 +3526,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 // Unreachable in practice — a refused gate already
                 // carried its reason through `repair_reason` — but the
                 // launch never proceeds on an unproven boundary.
-                self.release_launch_workspace(request, &workspace);
+                self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(
                     store,
                     request,
@@ -3551,7 +3561,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         ) {
             Ok(env) => env,
             Err(why) => {
-                self.release_launch_workspace(request, &workspace);
+                self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(
                     store,
                     request,
@@ -3593,7 +3603,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
-                        self.release_launch_workspace(request, &workspace);
+                        self.release_launch_workspace(store, request, &workspace);
                         self.refuse_launch(
                             store,
                             request,
@@ -3639,7 +3649,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             } else {
                 "request deadline elapsed during launch preparation"
             };
-            self.release_launch_workspace(request, &workspace);
+            self.release_launch_workspace(store, request, &workspace);
             self.refuse_launch(store, request, &invocation, reason.into(), now_unix_seconds)?;
             return Ok(());
         }
@@ -3698,7 +3708,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 // prepared must not wedge a retry on 'receipt belongs
                 // to another request', and a read role's workspace is
                 // never released.
-                self.release_launch_workspace(request, &workspace);
+                self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
             }
             Err(SpawnError::Unknown { pgid, .. }) => {
@@ -3779,21 +3789,79 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// its `.prepare` receipt — the receipt lives in a sibling
     /// control area, not inside `ws-<work>`, so a deleted workspace
     /// alone still refuses the Work's next preparation on 'receipt
-    /// belongs to another request'. The check's per-Invocation
-    /// snapshot is this launch's own scratch. The review leg's
-    /// workspace is the shared writer checkout `ws-<work>` — never
-    /// released here: `run_recovery_scoped`/`drive_handoffs` still
-    /// read the artifact and recovery source from it, so a refused
-    /// review launch must not destroy the producing tree.
-    fn release_launch_workspace(&self, request: &InvocationRequest, workspace: &Path) {
+    /// belongs to another request' — and with the preserved-tree
+    /// archive entries no incomplete handoff still names. The
+    /// check's per-Invocation snapshot is this launch's own scratch.
+    /// The review leg's workspace is the shared writer checkout
+    /// `ws-<work>` — never released here:
+    /// `run_recovery_scoped`/`drive_handoffs` still read the artifact
+    /// and recovery source from it, so a refused review launch must
+    /// not destroy the producing tree.
+    fn release_launch_workspace(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+        workspace: &Path,
+    ) {
         match request.role {
             InvocationRole::Review => {}
             InvocationRole::InvariantCheck => isolation::release(workspace),
             _ => {
                 isolation::release(workspace);
                 crate::workspace::release_receipt(&self.workspace_root, &request.work_id.0);
+                if let Ok(keep) = self.archive_digests_in_use(store, &request.work_id.0) {
+                    crate::workspace::release_archive(
+                        &self.workspace_root,
+                        &request.work_id.0,
+                        &keep,
+                    );
+                }
             }
         }
+    }
+
+    /// The 16-char request-digest suffixes `.archive/ws-<work>`
+    /// entries still serve: a displaced tree is its producing row's
+    /// export source until `drive_handoffs` reads it, so a launch
+    /// release must not reclaim an entry an incomplete handoff still
+    /// names — `consume_requests` runs before `drive_handoffs` in the
+    /// same pass, and a deleted entry leaves the row with no honest
+    /// source. A row whose digest cannot be proven (unreadable body,
+    /// store error) keeps every entry — a release failure never
+    /// destroys evidence.
+    fn archive_digests_in_use(
+        &self,
+        store: &impl Store,
+        work_id: &str,
+    ) -> Result<std::collections::BTreeSet<String>, ExecError> {
+        store
+            .transact(|tx| {
+                let mut needed = std::collections::BTreeSet::new();
+                for row in tx.incomplete_handoffs()? {
+                    if row.work_id.0 != work_id {
+                        continue;
+                    }
+                    let Some(body) = tx.worker_request_body(&row.request_id)? else {
+                        // A v1 dispatch carries no request body and
+                        // its tree never passed through the archive.
+                        continue;
+                    };
+                    if !body.verifies() {
+                        return Err(StoreError::Internal {
+                            detail: "worker request body fails integrity verification".into(),
+                        });
+                    }
+                    let req = serde_json::from_slice::<WorkerRequestV2>(&body.canonical_body)
+                        .map_err(|e| StoreError::Internal {
+                            detail: format!("worker request body unreadable: {e}"),
+                        })?;
+                    if !req.request_digest.is_empty() {
+                        needed.insert(req.request_digest.chars().take(16).collect::<String>());
+                    }
+                }
+                Ok(needed)
+            })
+            .map_err(ExecError::Store)
     }
 
     /// Bound `.invocations`: per-Invocation request/input/output trees

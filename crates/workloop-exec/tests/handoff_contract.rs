@@ -244,6 +244,7 @@ fn seed(invocation: &Invocation, work_id: &WorkId, base: &str) -> HandoffSeed {
         branch_start: String::new(),
         branch: format!("work/{}", work_id.0),
         work_id: work_id.clone(),
+        request_digest: String::new(),
         verification_argv: vec![],
         verification_egress_hosts: vec![],
     }
@@ -447,6 +448,109 @@ fn crash_after_export_started_resumes_from_the_row() {
     .unwrap();
     assert_eq!(h.state, HandoffState::Acknowledged);
     assert_eq!(h.produced.as_deref(), Some(produced.as_str()));
+}
+
+/// A produced commit survives the workspace rebuild a retried request
+/// performs: the retry displaced this row's tree into `.archive` and
+/// rebuilt `ws-<work>` at its own pin, so the row's export source is
+/// the archived copy the producing request's receipt-bound digest
+/// names. Reading the rebuilt tree instead would record
+/// `nothing_produced` and lose the commit the refusal path preserved.
+#[test]
+fn an_archived_workspace_still_exports_its_produced_commit() {
+    let root = tmp_root("archived-export");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-arch-exp");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-arch");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    seed_export_started(&store, &invocation, &w, &base);
+
+    // The retried request's prepare displaced this row's tree: the
+    // archive entry's name carries the displaced receipt's digest —
+    // the producing request's own — and `ws-<work>` is rebuilt at the
+    // retry's pin.
+    let request_digest = "d".repeat(64);
+    let work_archive = layout
+        .workspace_root
+        .join(".archive")
+        .join(format!("ws-{}", w.0));
+    std::fs::create_dir_all(&work_archive).unwrap();
+    std::fs::rename(
+        &ws_dir,
+        work_archive.join(format!(
+            "preserved-{:020}-000042-{}",
+            7,
+            &request_digest[..16]
+        )),
+    )
+    .unwrap();
+    // The rebuilt tree's `work/<work>` carries the retry's own commit —
+    // a source read there settles `nothing_produced` only when that tip
+    // equals the row's recorded branch start, so give the retry a
+    // distinct tip.
+    let (_rebuilt_base, _rebuilt_produced) = git_workspace(&ws_dir, &w);
+    std::fs::write(ws_dir.join("retry.txt"), "retry").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-m", "rebuilt"]);
+    let rebuilt_tip = git(&ws_dir, &["rev-parse", "HEAD"]);
+
+    let mut s = seed(&invocation, &w, &base);
+    s.branch_start = rebuilt_tip;
+    s.request_digest = request_digest;
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        h.state,
+        HandoffState::Acknowledged,
+        "invalid_reason={:?}",
+        h.invalid_reason
+    );
+    assert_eq!(h.produced.as_deref(), Some(produced.as_str()));
+    assert_eq!(
+        git(&layout.repository, &["rev-parse", &artifact_ref(&aid)]),
+        produced,
+        "the produced commit was exported from the archived tree"
+    );
+}
+
+/// A `.archive` area that exists but is not a plain directory is
+/// corrupt managed state — charged as a transport failure against the
+/// bound, never silently read as 'no archive' so a different attempt's
+/// rebuilt tree settles `nothing_produced` under a false claim.
+#[test]
+fn a_symlinked_archive_area_is_a_transport_fault_not_a_source() {
+    let root = tmp_root("archive-symlink");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-arsl");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-arsl");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    seed_export_started(&store, &invocation, &w, &base);
+
+    // The archive root is real but this Work's archive area is a
+    // planted symlink — even pointing at a live tree, it is never
+    // followed and never read as 'absent'.
+    let archive_root = layout.workspace_root.join(".archive");
+    std::fs::create_dir_all(&archive_root).unwrap();
+    std::os::unix::fs::symlink(&ws_dir, archive_root.join(format!("ws-{}", w.0))).unwrap();
+
+    let mut s = seed(&invocation, &w, &base);
+    s.request_digest = "d".repeat(64);
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        h.state,
+        HandoffState::ExportStarted,
+        "the corrupt area is a transport charge, not invalid({:?})",
+        h.invalid_reason
+    );
+    assert_eq!(
+        h.attempt, 2,
+        "the transport failure is charged to the bound"
+    );
 }
 
 /// A truncated bundle left by a crash is not evidence: it is deleted

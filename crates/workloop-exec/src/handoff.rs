@@ -643,6 +643,13 @@ pub struct HandoffSeed {
     /// Work branch the worker committed on (`work/<work_id>`).
     pub branch: String,
     pub work_id: WorkId,
+    /// The producing request's durable digest. A retried request's
+    /// preparation can displace this Invocation's tree into the
+    /// bounded `.archive/ws-<work>/preserved-*-<digest16>` area; the
+    /// digest names that request's own receipt binding, so the export
+    /// source can still be resolved after the rebuild. Empty for a v1
+    /// dispatch — its workspace never passes through v2 preparation.
+    pub request_digest: String,
     /// `verification_argv` entries declared for the artifact.
     pub verification_argv: Vec<Vec<String>>,
     /// The request's immutable `required_capabilities
@@ -734,6 +741,110 @@ fn mark_invalid(
     Ok(())
 }
 
+/// The tree this row's Invocation produced into. While the managed
+/// `ws-<work>` still belongs to the producing request it is the
+/// export source; once a retried request's preparation displaces it,
+/// the source is the archived copy — a rebuilt `ws-<work>` carries a
+/// different attempt's commits, so it is never this row's source
+/// even when it satisfies the surface checks. `Ok(None)` is the
+/// honest "the evidence is gone" answer: the digest-matched archive
+/// entry is absent and the live receipt no longer names this
+/// request, so bundling `ws-<work>` would record another attempt's
+/// branch tip as this row's produced commit.
+fn export_source(
+    layout: &HandoffLayout,
+    handoff: &ArtifactHandoff,
+    seed: &HandoffSeed,
+) -> Result<Option<PathBuf>, HandoffError> {
+    if let Some(archived) = archived_source(
+        &layout.workspace_root,
+        &handoff.work_id,
+        &seed.request_digest,
+    )? {
+        return Ok(Some(archived));
+    }
+    // A v1 dispatch declares no request digest and its workspace
+    // never passed through v2 preparation — `ws-<work>` is the only
+    // source it can have.
+    if seed.request_digest.is_empty() {
+        return Ok(Some(layout.workspace_of(&handoff.work_id)));
+    }
+    // The live tree is this row's source only while the workspace
+    // receipt still names the producing request — the same durable
+    // digest the archive entry carries. A receipt bound to a
+    // successor's digest means the tree was displaced or re-bound,
+    // and no receipt means the tree was released; either way the
+    // producing tree is gone when no archived copy names the row.
+    if crate::workspace::live_request_digest(&layout.workspace_root, &handoff.work_id.0)
+        .is_some_and(|d| d == seed.request_digest)
+    {
+        Ok(Some(layout.workspace_of(&handoff.work_id)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The newest `.archive/ws-<work>/preserved-*-<digest16>` entry the
+/// producing request's receipt-bound digest names — `None` when the
+/// tree was never archived (or the row predates the archive
+/// machinery). The archive area is untrusted-shaped input like every
+/// managed path: a symlink at either level is never followed. An
+/// area that *exists* but is not a plain directory is corrupt
+/// managed state — the writer side refuses the same shape outright —
+/// so it is a transport failure the bound charges, never a silent
+/// fallback to a different attempt's tree.
+fn archived_source(
+    workspace_root: &Path,
+    work_id: &WorkId,
+    request_digest: &str,
+) -> Result<Option<PathBuf>, HandoffError> {
+    if request_digest.is_empty() {
+        return Ok(None);
+    }
+    let short: String = request_digest.chars().take(16).collect();
+    let archive_root = workspace_root.join(".archive");
+    let work_archive = crate::workspace::work_archive_dir(workspace_root, &work_id.0);
+    for dir in [&archive_root, &work_archive] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(HandoffError::Transport(format!(
+                    "archive area is not a plain directory: {}",
+                    dir.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(HandoffError::Transport(e.to_string())),
+        }
+    }
+    let suffix = format!("-{short}");
+    let mut newest: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(&work_archive)
+        .map_err(|e| HandoffError::Transport(e.to_string()))?
+        .flatten()
+    {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // `preserved-<nanos>-*` names sort chronologically, so the
+        // greatest match is the newest retained copy.
+        if name.starts_with("preserved-")
+            && name.ends_with(&suffix)
+            && newest.as_ref().is_none_or(|p| entry.path() > *p)
+        {
+            newest = Some(entry.path());
+        }
+    }
+    Ok(newest)
+}
+
 /// `export_started`: produce (or re-validate) the bundle. A crashed
 /// export leaves an absent or truncated bundle — both re-export, never
 /// trusted. A bundle that verifies is reused. Transport failures
@@ -747,7 +858,14 @@ fn export_stage(
 ) -> Result<(), HandoffError> {
     let out_dir = layout.out_dir_of(handoff);
     let bundle = out_dir.join("export.bundle");
-    let workspace = layout.workspace_of(&handoff.work_id);
+    let Some(workspace) = export_source(layout, handoff, seed)? else {
+        // The producing tree was displaced and its archived copy is
+        // gone — evicted past the bound or released. Bundling the
+        // rebuilt `ws-<work>` would record a different attempt's
+        // branch tip as this row's produced commit, so the row
+        // converges on absent evidence instead.
+        return mark_invalid(store, handoff, "missing_source");
+    };
 
     let produced = git(&workspace, &["rev-parse", "--verify", &seed.branch])?;
 
