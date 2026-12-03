@@ -1970,18 +1970,70 @@ fn cancel_while_waiting_settles_once_no_writer_remains() {
     else {
         panic!("the stage effect is a push_ref intent: {intent:?}")
     };
+    // An in-flight write joins the minted pending intent: an `unknown`
+    // effect may already have landed at the host, so its reconciliation
+    // still defers the terminal cancellation (lifecycle.md rule 6).
+    let unknown_id = "act-waitcancel-unknown".to_string();
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: unknown_id.clone(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: intent_branch.clone(),
+                        produced: intent_produced.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Unknown {
+                        reason: "transport lost".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+
     cancel(&store, &w, "k-w2");
     assert_eq!(execution(&store, &eid).state, ExecutionState::Stopping);
-    // Stop proof is immediate (no unresolved writer), but the pending
-    // publish intent is an outstanding external effect: the terminal
+    // The cancel decision retires the unattempted write with the
+    // transition: a `pending` intent is a dead letter once its owning
+    // Execution cancels — it can never outlive the Execution and fire
+    // under a later drain (#576).
+    let pending_status = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id)
+                .map(|i| i.status))
+        })
+        .unwrap();
+    assert_eq!(
+        pending_status,
+        Some(HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        }),
+        "the cancel tombstones the unattempted publish intent"
+    );
+    // Stop proof is immediate (no unresolved writer), but the `unknown`
+    // intent is an outstanding external effect: the terminal
     // cancellation waits for its reconciliation instead of releasing
-    // the work under an outbox row the drain would still execute.
+    // the work under an outbox row whose write may already have landed.
     sup.run_once(&store, NOW).unwrap();
     let e = execution(&store, &eid);
     assert_eq!(
         e.state,
         ExecutionState::Stopping,
-        "terminal settle defers on the outstanding publish intent"
+        "terminal settle defers on the in-flight publish intent"
     );
     let (slots, reservations) = store
         .transact(|tx| Ok((tx.slot_holders()?.len(), tx.reservations()?.len())))
@@ -2006,7 +2058,7 @@ fn cancel_while_waiting_settles_once_no_writer_remains() {
             subject_work_id: Some(w.clone()),
             subject_execution_id: Some(eid.clone()),
             fact: ObservationFact::HostActionResult {
-                action_id,
+                action_id: unknown_id,
                 authenticated_actor: None,
                 status: HostActionStatus::Applied,
                 effects: vec![NormalizedEffectFact::RefPublished {
@@ -3158,8 +3210,9 @@ fn a_mid_stop_crash_holds_the_slot_until_stop_and_effects_reconcile() {
         .remove(0);
     let leader = invocation.process_identity.clone().unwrap();
 
-    // An outstanding required effect: the terminal release must wait
-    // for its reconciliation even after the writer is verified stopped.
+    // An outstanding required effect — a write that may already have
+    // landed at the host: the terminal release must wait for its
+    // reconciliation even after the writer is verified stopped.
     let action_id = "act-midstop".to_string();
     store
         .transact(|tx| {
@@ -3179,7 +3232,9 @@ fn a_mid_stop_crash_holds_the_slot_until_stop_and_effects_reconcile() {
                         expected_prior: None,
                     },
                     payload_digest: "digest".into(),
-                    status: HostActionStatus::Pending,
+                    status: HostActionStatus::Unknown {
+                        reason: "transport lost".into(),
+                    },
                     authenticated_actor: None,
                     effects: vec![],
                     created_seq,

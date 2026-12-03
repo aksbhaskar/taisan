@@ -27,7 +27,9 @@ use workloop_core::observation::{
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
 use crate::credential::{
@@ -2798,6 +2800,18 @@ impl FixtureGithub {
         let Some(execution) = execution else {
             return Ok(AttemptOutcome::Skipped("missing_execution"));
         };
+        // A `pending` intent whose owning Execution is already terminal
+        // is a dead letter: the drain's grant keys the Work's latest
+        // Execution, so firing it would land a dead Execution's write
+        // under whatever identity that row carries (#576). The gate
+        // tombstones it inside a status-re-checked transaction instead
+        // of skipping it — a stranded durable row stays dead forever,
+        // the write is recorded, and a receipt that landed since the
+        // snapshot read is never clobbered.
+        if gate_intent_write(store, &work_id, &intent.action_id, false)? == IntentWriteGate::Resolve
+        {
+            return Ok(AttemptOutcome::Attempted);
+        }
         if !execution.allowed_effects.host_write {
             return Ok(AttemptOutcome::Skipped("host_write_denied"));
         }
@@ -2942,6 +2956,15 @@ impl FixtureGithub {
                 )),
                 now,
             )?;
+            return Ok(AttemptOutcome::Attempted);
+        }
+
+        // The attempt mark commits before the remote mutation: a crash
+        // past this point leaves `unknown`, never a `pending` intent a
+        // terminal decision could retire while its write may have
+        // landed (#576).
+        if gate_intent_write(store, &work_id, &intent.action_id, true)? == IntentWriteGate::Resolve
+        {
             return Ok(AttemptOutcome::Attempted);
         }
 

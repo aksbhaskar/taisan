@@ -59,7 +59,9 @@ use workloop_core::observation::{
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 
 use crate::api::{
     ApiError, GitHubApi, PullState, RemoteMergeability, RemotePull, RemoteReview,
@@ -3138,6 +3140,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let Some(execution) = execution else {
             return Ok(AttemptOutcome::Skipped("missing_execution"));
         };
+        // A `pending` intent whose owning Execution is already terminal
+        // is a dead letter: the drain's grant keys the Work's latest
+        // Execution, so firing it would land a dead Execution's write
+        // under whatever identity that row carries (#576). The gate
+        // tombstones it inside a status-re-checked transaction instead
+        // of skipping it — a stranded durable row stays dead forever,
+        // the write is recorded, and a receipt that landed since the
+        // snapshot read is never clobbered.
+        if gate_intent_write(store, &work_id, &intent.action_id, false)? == IntentWriteGate::Resolve
+        {
+            return Ok(AttemptOutcome::Attempted);
+        }
         if !execution.allowed_effects.host_write {
             return Ok(AttemptOutcome::Skipped("host_write_denied"));
         }
@@ -3281,6 +3295,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 produced,
                 expected_prior,
             } => {
+                // The attempt mark commits before the remote mutation:
+                // a crash past this point leaves `unknown`, never a
+                // `pending` intent a terminal decision could retire
+                // while its write may have landed (#576).
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
                 let expected = expected_prior.as_ref().map(|prior| prior.object.as_str());
                 match self
                     .client
@@ -3443,77 +3466,84 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 target_branch,
                 title,
                 body,
-            } => match self.client.open_pull(
-                &intent.repository,
-                source_branch,
-                target_branch,
-                title,
-                body,
-            ) {
-                Ok(pull) => {
-                    let change = ChangeRequestRef {
-                        repository: intent.repository.clone(),
-                        change_request: ChangeRequestId::trusted(pull.id.clone()),
-                        display_number: Some(pull.display_number),
-                    };
-                    let head = CommitRevision::new(intent.repository.clone(), pull.head_sha)
-                        .map_err(|detail| StoreError::Internal { detail })?;
-                    self.applied.push(format!(
-                        "open_change:{}:{}",
-                        intent.repository, change.change_request
-                    ));
-                    // The host's stored state for the opened change —
-                    // a fresh read of what the write created.
-                    self.ingest(
-                        store,
-                        config,
-                        obs(ObservationFact::ChangeHead {
-                            change: change.clone(),
-                            head: head.clone(),
-                        }),
-                        now,
-                    )?;
-                    self.ingest(
-                        store,
-                        config,
-                        obs(result(
-                            intent.action_id,
-                            HostActionStatus::Applied,
-                            vec![NormalizedEffectFact::ChangeOpened {
-                                change,
-                                head,
-                                source_branch: source_branch.clone(),
-                                target_branch: target_branch.clone(),
-                            }],
-                        )),
-                        now,
-                    )?;
+            } => {
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
                 }
-                Err(ApiError::Refused { reason }) => {
-                    self.ingest(
-                        store,
-                        config,
-                        obs(result(
-                            intent.action_id,
-                            HostActionStatus::Failed { reason },
-                            vec![],
-                        )),
-                        now,
-                    )?;
+                match self.client.open_pull(
+                    &intent.repository,
+                    source_branch,
+                    target_branch,
+                    title,
+                    body,
+                ) {
+                    Ok(pull) => {
+                        let change = ChangeRequestRef {
+                            repository: intent.repository.clone(),
+                            change_request: ChangeRequestId::trusted(pull.id.clone()),
+                            display_number: Some(pull.display_number),
+                        };
+                        let head = CommitRevision::new(intent.repository.clone(), pull.head_sha)
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                        self.applied.push(format!(
+                            "open_change:{}:{}",
+                            intent.repository, change.change_request
+                        ));
+                        // The host's stored state for the opened change —
+                        // a fresh read of what the write created.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(ObservationFact::ChangeHead {
+                                change: change.clone(),
+                                head: head.clone(),
+                            }),
+                            now,
+                        )?;
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::ChangeOpened {
+                                    change,
+                                    head,
+                                    source_branch: source_branch.clone(),
+                                    target_branch: target_branch.clone(),
+                                }],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
                 }
-                Err(ApiError::Unknown { reason }) => {
-                    self.ingest(
-                        store,
-                        config,
-                        obs(result(
-                            intent.action_id,
-                            HostActionStatus::Unknown { reason },
-                            vec![],
-                        )),
-                        now,
-                    )?;
-                }
-            },
+            }
             HostAction::UpdateChangeRequest {
                 change,
                 expected_head,
@@ -3575,6 +3605,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }),
                         now,
                     )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
                     return Ok(AttemptOutcome::Attempted);
                 }
                 match self.client.update_pull(
@@ -3693,6 +3728,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }),
                         now,
                     )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
                     return Ok(AttemptOutcome::Attempted);
                 }
                 match self.client.comment_on_pull(

@@ -1673,27 +1673,32 @@ fn decide_retry(
     let mut next_work = work.clone();
     next_work.version += 1;
     let command_id = CommandId(tx.alloc_id("cmd")?);
+    let execution_id = execution.id.clone();
+    // A successor inherits nothing from the dead lineage: a `pending`
+    // intent left over from the failed Execution is a dead letter —
+    // tombstone it with this commit so the drain never fires it under
+    // the new Execution's identity (#576).
+    let mut effects = vec![
+        Effect::UpdateWork {
+            work: next_work.clone(),
+            expected: work.version,
+        },
+        Effect::InsertExecution { execution },
+        Effect::InsertIssueClaims {
+            work_id: work_id.clone(),
+            issues: issue_refs,
+        },
+    ];
+    effects.extend(retire_pending_intent_effects(tx, work_id)?);
     Ok((
         CommandDecision::Accepted {
             command_id,
             work_id: Some(work_id.clone()),
             work_version: Some(next_work.version),
-            effect: CommandEffect::ExecutionCreated {
-                execution_id: execution.id.clone(),
-            },
+            effect: CommandEffect::ExecutionCreated { execution_id },
             committed_at: seq,
         },
-        vec![
-            Effect::UpdateWork {
-                work: next_work,
-                expected: work.version,
-            },
-            Effect::InsertExecution { execution },
-            Effect::InsertIssueClaims {
-                work_id: work_id.clone(),
-                issues: issue_refs,
-            },
-        ],
+        effects,
     ))
 }
 
@@ -1898,6 +1903,7 @@ fn paused_exhaustion_effects(
             expected: work.version,
         },
     );
+    effects.extend(retire_pending_intent_effects(tx, &work.id)?);
     effects.push(Effect::UpdateExecution {
         execution: next,
         expected_state: ExecutionState::Paused,
@@ -1998,6 +2004,138 @@ fn close_pause_effects(
     Ok(vec![])
 }
 
+/// The retirements a terminal decision owes the Work's `pending` host
+/// intents: an Execution that can no longer attempt a write owns no
+/// live effect — leaving the intent `pending` lets a later outbox pass
+/// fire a dead Execution's write under whatever identity it finds
+/// (#576). `pending` is only ever the never-attempted state here —
+/// the write drain marks `unknown{attempt_started}` durably before the
+/// remote mutation runs ([`gate_intent_write`]), so a crash mid-attempt
+/// cannot leave an already-written effect reachable by this sweep.
+/// `unknown` intents are never retired: an effect that may have landed
+/// at the host stays reconcilable (lifecycle.md rule 6).
+fn retire_pending_intent_effects(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<Vec<Effect>, StoreError> {
+    Ok(tx
+        .action_intents()?
+        .into_iter()
+        .filter(|i| i.work_id == *work_id && i.status == HostActionStatus::Pending)
+        .map(|i| Effect::UpdateHostActionIntent {
+            action_id: i.action_id,
+            status: HostActionStatus::Retired {
+                reason: "execution_terminal".into(),
+            },
+            authenticated_actor: None,
+            effects: vec![],
+        })
+        .collect())
+}
+
+/// Tombstone the Work's `pending` host intents in this transaction —
+/// the apply-side twin of [`retire_pending_intent_effects`].
+fn retire_pending_intents(tx: &mut dyn TxView, work_id: &WorkId) -> Result<(), StoreError> {
+    for effect in retire_pending_intent_effects(tx, work_id)? {
+        tx.apply(&effect)?;
+    }
+    Ok(())
+}
+
+/// The verdict the write drain's admission gate hands back for one
+/// intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentWriteGate {
+    /// The intent's durable state admits a write attempt under a live
+    /// owning Execution — proceed to the guarded write. With
+    /// `mark_attempt_started` the status is now
+    /// `unknown{attempt_started}`; otherwise it stays `pending` (or
+    /// `unknown`, for a reconciled re-attempt).
+    Proceed,
+    /// No remote write may run: the intent is settled, tombstoned, or
+    /// owned by a terminal Execution — the drain is done with it.
+    Resolve,
+}
+
+/// Admission gate for a write drain's remote mutation, evaluated
+/// inside a single transaction so the status re-check and the status
+/// write are atomic — a receipt landing between the drain's snapshot
+/// read and this gate is never clobbered by the tombstone or the
+/// attempt mark (#576).
+///
+/// Two call points frame every guarded write:
+///
+/// - at attempt entry (`mark_attempt_started = false`): a `pending`
+///   intent whose latest Execution is terminal is tombstoned `retired`
+///   in place — the durable belt for rows stranded before the
+///   decision-side retire existed;
+/// - immediately before the remote mutation (`true`): the intent is
+///   first recorded `unknown{attempt_started}` — the durable mark that
+///   makes `pending` mean *never attempted*. A crash between mark and
+///   mutation leaves a reconcilable `unknown`, never a `pending`
+///   intent a terminal decision could retire while its write may have
+///   landed (lifecycle.md rule 6).
+///
+/// `unknown` intents are never tombstoned here — an effect that may
+/// have landed stays reconcilable; a terminal Execution merely refuses
+/// the re-attempt.
+///
+/// The gate resolves silently in two shapes production drains never
+/// reach: an intent row absent from the store (drains only ever pass
+/// intents they just read from `action_intents`), and any settled
+/// status (`applied`/`failed`/`unsupported`/`retired`, or `unknown`
+/// under a terminal Execution) — the row's owner already resolved it.
+pub fn gate_intent_write(
+    store: &impl Store,
+    work_id: &WorkId,
+    action_id: &str,
+    mark_attempt_started: bool,
+) -> Result<IntentWriteGate, StoreError> {
+    store.transact(|tx| {
+        let Some(intent) = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| i.action_id == action_id && i.work_id == *work_id)
+        else {
+            return Ok(IntentWriteGate::Resolve);
+        };
+        let terminal = tx
+            .executions_for_work(work_id)?
+            .into_iter()
+            .max_by_key(|execution| execution.ordinal)
+            .is_some_and(|execution| execution.state.is_terminal());
+        match intent.status {
+            HostActionStatus::Pending => {
+                if terminal {
+                    tx.apply(&Effect::UpdateHostActionIntent {
+                        action_id: action_id.to_string(),
+                        status: HostActionStatus::Retired {
+                            reason: "execution_terminal".into(),
+                        },
+                        authenticated_actor: None,
+                        effects: vec![],
+                    })?;
+                    Ok(IntentWriteGate::Resolve)
+                } else {
+                    if mark_attempt_started {
+                        tx.apply(&Effect::UpdateHostActionIntent {
+                            action_id: action_id.to_string(),
+                            status: HostActionStatus::Unknown {
+                                reason: "attempt_started".into(),
+                            },
+                            authenticated_actor: None,
+                            effects: vec![],
+                        })?;
+                    }
+                    Ok(IntentWriteGate::Proceed)
+                }
+            }
+            HostActionStatus::Unknown { .. } if !terminal => Ok(IntentWriteGate::Proceed),
+            _ => Ok(IntentWriteGate::Resolve),
+        }
+    })
+}
+
 fn decide_cancel(
     tx: &mut dyn TxView,
     work_id: &WorkId,
@@ -2051,6 +2189,13 @@ fn decide_cancel(
     let release_claims = Effect::ReleaseIssueClaims {
         work_id: work_id.clone(),
     };
+    // A cancel revokes the Work's unattempted writes with the decision:
+    // the tombstone commits with the terminal transition (or the
+    // stopping intent), so a `pending` intent can never outlive its
+    // owning Execution and fire under a later drain (#576). `unknown`
+    // intents are untouched — an effect that may have landed stays
+    // reconcilable.
+    let retire = retire_pending_intent_effects(tx, work_id)?;
     // A no-op arm reports the stored version — returning a version the
     // commit did not produce would strand the caller's next precondition.
     let accept = |effects: Vec<Effect>, next_version: u64| {
@@ -2080,29 +2225,28 @@ fn decide_cancel(
             // A resumed Execution is requeued while retaining its
             // reservations; cancelling it must release them here —
             // execution-held claims have no TTL to reclaim them later.
-            Ok(accept(
-                vec![
-                    bump,
-                    release_claims,
-                    Effect::UpdateExecution {
-                        execution: next,
-                        expected_state: ExecutionState::Queued,
-                    },
-                    Effect::ReleaseSlot {
+            let mut effects = vec![
+                bump,
+                release_claims,
+                Effect::UpdateExecution {
+                    execution: next,
+                    expected_state: ExecutionState::Queued,
+                },
+                Effect::ReleaseSlot {
+                    execution_id: execution.id.clone(),
+                },
+                Effect::ClearDeferral {
+                    execution_id: execution.id.clone(),
+                },
+                Effect::DeleteReservations {
+                    resource_keys: resources_keys_of(tx, &execution)?,
+                    holder: ReservationHolder::Execution {
                         execution_id: execution.id.clone(),
                     },
-                    Effect::ClearDeferral {
-                        execution_id: execution.id.clone(),
-                    },
-                    Effect::DeleteReservations {
-                        resource_keys: resources_keys_of(tx, &execution)?,
-                        holder: ReservationHolder::Execution {
-                            execution_id: execution.id.clone(),
-                        },
-                    },
-                ],
-                next_work.version,
-            ))
+                },
+            ];
+            effects.extend(retire);
+            Ok(accept(effects, next_work.version))
         }
         ExecutionState::Paused => {
             // No writer can act: direct cancellation, reservation released.
@@ -2116,38 +2260,36 @@ fn decide_cancel(
                 evidence_refs: vec![],
                 recorded_seq: seq,
             });
-            Ok(accept(
-                vec![
-                    bump,
-                    release_claims,
-                    Effect::UpdateExecution {
-                        execution: next,
-                        expected_state: ExecutionState::Paused,
+            let mut effects = vec![
+                bump,
+                release_claims,
+                Effect::UpdateExecution {
+                    execution: next,
+                    expected_state: ExecutionState::Paused,
+                },
+                Effect::DeleteReservations {
+                    resource_keys: resources_keys_of(tx, &execution)?,
+                    holder: ReservationHolder::Execution {
+                        execution_id: execution.id.clone(),
                     },
-                    Effect::DeleteReservations {
-                        resource_keys: resources_keys_of(tx, &execution)?,
-                        holder: ReservationHolder::Execution {
-                            execution_id: execution.id.clone(),
-                        },
-                    },
-                ],
-                next_work.version,
-            ))
+                },
+            ];
+            effects.extend(retire);
+            Ok(accept(effects, next_work.version))
         }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             let mut next = execution.clone();
             next.state = ExecutionState::Stopping;
             next.desired_action = Some(DesiredAction::Cancel);
-            Ok(accept(
-                vec![
-                    bump,
-                    Effect::UpdateExecution {
-                        execution: next,
-                        expected_state: execution.state.clone(),
-                    },
-                ],
-                next_work.version,
-            ))
+            let mut effects = vec![
+                bump,
+                Effect::UpdateExecution {
+                    execution: next,
+                    expected_state: execution.state.clone(),
+                },
+            ];
+            effects.extend(retire);
+            Ok(accept(effects, next_work.version))
         }
         ExecutionState::Uncertain => {
             if matches!(
@@ -2159,16 +2301,15 @@ fn decide_cancel(
             } else {
                 let mut next = execution.clone();
                 next.desired_action = Some(DesiredAction::Cancel);
-                Ok(accept(
-                    vec![
-                        bump,
-                        Effect::UpdateExecution {
-                            execution: next,
-                            expected_state: ExecutionState::Uncertain,
-                        },
-                    ],
-                    next_work.version,
-                ))
+                let mut effects = vec![
+                    bump,
+                    Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: ExecutionState::Uncertain,
+                    },
+                ];
+                effects.extend(retire);
+                Ok(accept(effects, next_work.version))
             }
         }
         ExecutionState::Stopping => Ok(accept(vec![], work.version)),
@@ -4094,6 +4235,10 @@ fn trigger_conflict_repair(
         input,
     )?;
     successor.next_role = Some(InvocationRole::Fix);
+    // A successor inherits nothing from the dead lineage: a `pending`
+    // intent that outlived its owning Execution is tombstoned with this
+    // commit, never fired under the new Execution's identity (#576).
+    retire_pending_intents(tx, work_id)?;
     tx.apply(&Effect::InsertExecution {
         execution: successor.clone(),
     })?;
@@ -4193,6 +4338,10 @@ fn escalate_conflict(
     paused.pause_reason = Some(reason);
     paused.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
     paused.paused_since_unix_seconds = Some(now_unix_seconds);
+    // A successor inherits nothing from the dead lineage: a `pending`
+    // intent that outlived its owning Execution is tombstoned with this
+    // commit, never fired under the new Execution's identity (#576).
+    retire_pending_intents(tx, work_id)?;
     tx.apply(&Effect::InsertExecution { execution: paused })?;
     // A paused successor holds no issue claims — only an active
     // Execution does. Re-acquiring them here would both contradict
@@ -4275,9 +4424,9 @@ fn reconcile_intent(
         return Ok(());
     };
     // Terminal reconciliation sticks: a late receipt cannot resurrect a
-    // failed or unsupported intent or downgrade an applied one — with
-    // one drift exception. An `applied` intent whose remote fact later
-    // diverges is re-armable: an `unknown` receipt re-opens
+    // failed, unsupported, or retired intent or downgrade an applied
+    // one — with one drift exception. An `applied` intent whose remote
+    // fact later diverges is re-armable: an `unknown` receipt re-opens
     // reconciliation, but only when authenticated by the intent's bound
     // actor *and* the receipt's effects carry the drift fact itself. A
     // stale or out-of-order transport-`unknown` without drift evidence
@@ -4302,7 +4451,9 @@ fn reconcile_intent(
     }
     if matches!(
         intent.status,
-        HostActionStatus::Failed { .. } | HostActionStatus::Unsupported { .. }
+        HostActionStatus::Failed { .. }
+            | HostActionStatus::Unsupported { .. }
+            | HostActionStatus::Retired { .. }
     ) {
         return Ok(());
     }
@@ -4327,6 +4478,12 @@ fn reconcile_intent(
         HostActionStatus::Applied if effect_matches(&intent, &effects) => HostActionStatus::Applied,
         HostActionStatus::Applied => HostActionStatus::Unknown {
             reason: "applied claim carried no matching effect fact".into(),
+        },
+        // `retired` is a lifecycle tombstone only the supervisor
+        // records — a receipt claiming it proves nothing about the
+        // remote and settles no verdict.
+        HostActionStatus::Retired { .. } => HostActionStatus::Unknown {
+            reason: "retired is a lifecycle record, not a host verdict".into(),
         },
         other => other,
     };
@@ -5172,6 +5329,15 @@ fn settle_after_writer_gone(
     };
     next.desired_action = None;
     next.uncertain_since_unix_seconds = None;
+    if release_reservations {
+        // A terminal commit retires the Work's unattempted intents in
+        // the same transaction — a dead Execution owns no live write
+        // (#576). The deferral above already kept `unknown` intents
+        // reconcilable; a `pending` row here is either unattemptable
+        // (denied grant) or a stranded durable row, and either way it
+        // must not fire under a later Execution's identity.
+        retire_pending_intents(tx, &execution.work_id)?;
+    }
     tx.apply(&Effect::UpdateExecution {
         execution: next,
         expected_state: execution.state.clone(),
@@ -5676,10 +5842,15 @@ fn maybe_publish(
         matches!(i.action, HostAction::OpenChangeRequest { .. })
             && !matches!(
                 i.status,
-                HostActionStatus::Failed { .. } | HostActionStatus::Unsupported { .. }
+                HostActionStatus::Failed { .. }
+                    | HostActionStatus::Unsupported { .. }
+                    | HostActionStatus::Retired { .. }
             )
     }) {
-        // A pending/unknown open intent is outstanding; wait for its receipt.
+        // A pending/unknown open intent is outstanding; wait for its
+        // receipt. `retired` is a lifecycle tombstone, never an
+        // outstanding attempt — a dead lineage's retired open cannot
+        // wedge the lane (#576).
         return Ok(());
     }
     if work_intents.iter().any(|i| {
@@ -6934,6 +7105,11 @@ fn fail_terminal(
         evidence_refs: vec![],
         recorded_seq: seq,
     });
+    // A terminal commit retires the Work's unattempted intents in the
+    // same transaction: a dead Execution owns no live write, and a
+    // `pending` row left behind would fire under whatever Execution
+    // identity a later drain finds (#576).
+    retire_pending_intents(tx, &execution.work_id)?;
     tx.apply(&Effect::UpdateExecution {
         execution: next,
         expected_state: execution.state.clone(),

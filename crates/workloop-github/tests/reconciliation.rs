@@ -182,11 +182,12 @@ fn intent(store: &SqliteStore, action_id: &str) -> HostActionIntent {
 }
 
 /// AC: the worker is killed between the remote write landing and its
-/// receipt being persisted — the durable record keeps the intent
-/// `pending` while the remote already shows the effect. Recovery must
-/// reread the host facts and settle each intent from the observed
-/// evidence; replaying the effect to learn its outcome is never
-/// allowed.
+/// receipt being persisted — the durable attempt mark keeps the intent
+/// `unknown{attempt_started}` while the remote already shows the
+/// effect, never `pending` with a possibly-landed write (#576).
+/// Recovery must reread the host facts and settle each intent from the
+/// observed evidence; replaying the effect to learn its outcome is
+/// never allowed.
 #[test]
 fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
     let dir =
@@ -197,8 +198,8 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
     let config = config();
     let mut gh = FixtureGithub::new();
 
-    // Process 1: the drain attempts the first intent and dies right
-    // after the remote write — before the receipt can persist.
+    // Process 1: the drain marks the first intent's attempt, the remote
+    // write lands, and the worker dies before the receipt can persist.
     let (push_id, open_id) = {
         let store = SqliteStore::open(&db, 1).unwrap();
         let work_id = submit(&store, &config, "u35-lost");
@@ -225,8 +226,11 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
         gh.apply_outbox(&store, &config, NOW).unwrap();
         assert_eq!(
             intent(&store, &push_id).status,
-            HostActionStatus::Pending,
-            "the receipt died with the worker — the intent never settled"
+            HostActionStatus::Unknown {
+                reason: "attempt_started".into()
+            },
+            "the receipt died with the worker — the attempt mark keeps \
+             the possibly-landed write reconcilable, never pending"
         );
         assert_eq!(
             intent(&store, &open_id).status,
@@ -244,14 +248,17 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
 
     // Restart: the store reopens and the durable records survive —
     // the remote, a different process, kept the landed effect. The
-    // new drain's pre-write read adopts the landed push rather than
-    // pushing again, then the worker dies the same way on the open:
-    // its remote write lands and the receipt is lost.
+    // write drain only fires `pending` intents: the marked push is
+    // never re-attempted (its landed effect is adopted by the
+    // reconcile pass below), while the pending open is marked and its
+    // write lands before the second kill drops the receipt.
     let store = SqliteStore::open(&db, 1).unwrap();
     assert_eq!(
         intent(&store, &push_id).status,
-        HostActionStatus::Pending,
-        "the lost receipt survives the restart as outstanding"
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "the lost receipt survives the restart as reconcilable-unknown"
     );
     assert_eq!(intent(&store, &open_id).status, HostActionStatus::Pending);
 
@@ -259,13 +266,17 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
     gh.apply_outbox(&store, &config, NOW).unwrap();
     assert_eq!(
         intent(&store, &push_id).status,
-        HostActionStatus::Applied,
-        "the pre-write read adopted the landed push — no second push"
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "a marked intent is never re-fired by the write drain"
     );
     assert_eq!(
         intent(&store, &open_id).status,
-        HostActionStatus::Pending,
-        "the open's receipt died with the worker"
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "the open's receipt died with the worker — marked, not pending"
     );
     assert_eq!(
         gh.applied().len(),
@@ -274,10 +285,14 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
         gh.applied()
     );
 
-    // Recovery settles the open intent through the host read alone:
-    // the reconcile pass replays nothing.
+    // Recovery settles both intents through the host read alone: the
+    // reconcile pass replays nothing.
     let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
-    assert_eq!(report.applied, 1, "the open intent settles from the read");
+    assert_eq!(
+        report.applied, 2,
+        "the marked push and open settle from the read"
+    );
+    assert_eq!(intent(&store, &push_id).status, HostActionStatus::Applied);
     assert_eq!(intent(&store, &open_id).status, HostActionStatus::Applied);
     match &intent(&store, &open_id).effects[..] {
         [

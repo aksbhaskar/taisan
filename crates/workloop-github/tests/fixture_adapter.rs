@@ -959,11 +959,15 @@ fn repeated_artifact_evidence_does_not_queue_a_second_publish() {
     assert_eq!(store.transact(|tx| tx.action_intents()).unwrap().len(), 2);
 }
 
+/// Regression (#576): a terminal Execution authorizes nothing a drain
+/// could still *write* — its `pending` intents are dead letters the
+/// drain tombstones — while an `unknown` intent's possibly-landed
+/// effect stays reconcilable forever (lifecycle.md rule 6).
 #[test]
 fn terminal_execution_still_authorizes_outstanding_effect_reconciliation() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = submit(&store, "terminal-outbox");
-    let action_id = insert_intent(
+    let pending_id = insert_intent(
         &store,
         &work_id,
         HostAction::PushRef {
@@ -972,8 +976,25 @@ fn terminal_execution_still_authorizes_outstanding_effect_reconciliation() {
             expected_prior: None,
         },
     );
+    let unknown_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/terminal-2".into(),
+            produced: rev("head-u"),
+            expected_prior: None,
+        },
+    );
     store
         .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: unknown_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })?;
             let mut execution = tx.execution(&eid)?.unwrap();
             execution.state = ExecutionState::Cancelled;
             tx.apply(&Effect::UpdateExecution {
@@ -984,8 +1005,33 @@ fn terminal_execution_still_authorizes_outstanding_effect_reconciliation() {
         .unwrap();
     let mut gh = FixtureGithub::new();
     gh.apply_outbox(&store, &config(), NOW).unwrap();
-    assert_eq!(gh.applied(), &["push_ref:test-host/local-repo:head-t"]);
-    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    assert!(
+        gh.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the dead Execution's write never fires: {:?}",
+        gh.applied()
+    );
+    assert_eq!(
+        intent_status(&store, &pending_id),
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the drain tombstones the dead letter"
+    );
+    // The `unknown` intent stays outstanding for reconciliation —
+    // the remote has no matching write, so the read settles `failed`.
+    assert!(matches!(
+        intent_status(&store, &unknown_id),
+        HostActionStatus::Unknown { .. }
+    ));
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &unknown_id),
+            HostActionStatus::Failed { .. }
+        ),
+        "reconciliation still resolves the in-flight effect: {:?}",
+        intent_status(&store, &unknown_id)
+    );
     assert_eq!(
         store
             .transact(|tx| tx.execution(&eid))
@@ -1535,8 +1581,13 @@ fn delayed_review_on_a_superseded_target_does_not_complete_the_work() {
     assert_eq!(e.state, ExecutionState::Succeeded);
 }
 
+/// Regression (#576): a cancel retires the Work's `pending` intents
+/// with the decision — the unattempted write is a dead letter the
+/// drain must never fire — while an `unknown` intent's possibly-landed
+/// effect still defers the terminal settle until it reconciles
+/// (lifecycle.md rule 6).
 #[test]
-fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
+fn cancel_retires_pending_and_defers_terminal_settlement_until_the_outbox_reconciles() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = submit(&store, "k-g9");
     store
@@ -1551,6 +1602,29 @@ fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
             expected_prior: None,
         },
     );
+    // A second write already attempted — its receipt never persisted.
+    // `unknown` is the outstanding effect the settle still waits on.
+    let unknown_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w-2".into(),
+            produced: rev("head-9b"),
+            expected_prior: None,
+        },
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: unknown_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
     store
         .transact(|tx| {
             let request_id = tx
@@ -1621,9 +1695,19 @@ fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
             .state,
         ExecutionState::Stopping
     );
+    // The cancel decision tombstones the unattempted write with the
+    // transition — the drain can never fire it under a later
+    // Execution's identity (#576).
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel retires the pending publish intent"
+    );
     // Writer stop is proven (the Invocation is Done): the exit fact
-    // reaches settle, which must defer — the pending publish would be
-    // drained by the outbox after a recorded cancellation otherwise.
+    // reaches settle, which defers — the `unknown` intent's effect may
+    // already have landed at the host and must reconcile first.
     let gh = FixtureGithub::new();
     gh.emit(
         &store,
@@ -1650,16 +1734,27 @@ fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
             .unwrap()
             .state,
         ExecutionState::Stopping,
-        "terminal settlement defers while the publish intent is outstanding"
+        "terminal settlement defers while the in-flight effect is outstanding"
     );
-    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Pending);
-    // The outbox drains the intent: the ref is published, its result
-    // reconciles the row, and the deferred cancellation lands only
-    // after that reconciliation.
+    // The drain never fires the retired write; reconciliation resolves
+    // the `unknown` intent — no matching remote write settles `failed`
+    // — and the deferred cancellation lands only after that.
     let mut gh = gh;
     gh.apply_outbox(&store, &config(), NOW).unwrap();
-    assert_eq!(gh.applied(), &["push_ref:test-host/local-repo:head-9"]);
-    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    assert!(
+        gh.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the retired write never reached the remote: {:?}",
+        gh.applied()
+    );
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &unknown_id),
+            HostActionStatus::Failed { .. }
+        ),
+        "the remote has no matching write: {:?}",
+        intent_status(&store, &unknown_id)
+    );
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(
         e.state,

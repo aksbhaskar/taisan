@@ -18,7 +18,9 @@ use workloop_core::observation::{
     Observation, ObservationFact, ReadRevision, ReadSubject, RefRelation,
 };
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 
 use crate::credential::bind_credential;
 use crate::fixture::{
@@ -930,6 +932,17 @@ impl SparseHost {
                 )?;
                 return Ok(());
             }
+        }
+
+        // The attempt mark commits before the remote mutation — the
+        // same admission gate `FixtureGithub` and the production
+        // adapter run (#576). A fault past this point leaves
+        // `unknown`, never a `pending` intent a terminal decision could
+        // retire while its write may have landed; a `pending` intent
+        // under a terminal Execution is tombstoned instead.
+        if gate_intent_write(store, &work_id, &intent.action_id, true)? == IntentWriteGate::Resolve
+        {
+            return Ok(());
         }
 
         match &intent.action {

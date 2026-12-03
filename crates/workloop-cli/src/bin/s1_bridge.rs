@@ -29,7 +29,9 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::*;
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 use workloop_store::sqlite::SqliteStore;
 
 #[derive(Parser)]
@@ -1106,6 +1108,18 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
     let Some(execution) = execution else {
         return Ok(());
     };
+    // A `pending` intent whose owning Execution is already terminal is
+    // a dead letter — the gate tombstones it inside a status-re-checked
+    // transaction; a dead Execution's write never fires under whatever
+    // identity the latest Execution row carries (#576). An `unknown`
+    // intent is never tombstoned: an effect that may have landed stays
+    // reconcilable, the gate only refuses the re-attempt.
+    if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, false)
+        .map_err(|e| e.to_string())?
+        == IntentWriteGate::Resolve
+    {
+        return Ok(());
+    }
     if !execution.allowed_effects.host_write {
         return Ok(());
     }
@@ -1237,6 +1251,16 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
                 );
                 return Ok(());
             }
+            // The attempt mark commits before the remote mutation: a
+            // kill past this point leaves `unknown`, never a `pending`
+            // intent a terminal decision could retire while its write
+            // may have landed (#576).
+            if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, true)
+                .map_err(|e| e.to_string())?
+                == IntentWriteGate::Resolve
+            {
+                return Ok(());
+            }
             let lease = format!("--force-with-lease=refs/heads/{branch}:{prior_sha}");
             let push = git(
                 &repo_dir,
@@ -1359,6 +1383,15 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
             // adopt *this* intent's change rather than any pre-existing
             // one on the same branches.
             let marker = action_marker(intent);
+            // Same attempt mark as the push path: the durable
+            // `unknown{attempt_started}` records that the create may
+            // have landed before any kill or lost response (#576).
+            if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, true)
+                .map_err(|e| e.to_string())?
+                == IntentWriteGate::Resolve
+            {
+                return Ok(());
+            }
             match gh(&[
                 "pr",
                 "create",
@@ -1965,6 +1998,7 @@ mod tests {
         ActorRole, AdapterId, CredentialRef, HostInstanceId, RepositoryId, RepositoryRef,
         RoleBinding,
     };
+    use workloop_core::store::Effect;
     use workloop_core::work::{HostTemplate, handle_command};
 
     // The isolated S1 scenario repository — private, owner-only.
@@ -2172,6 +2206,15 @@ mod tests {
                 *expected_prior =
                     Some(CommitRevision::new(repository.clone(), "different-prior").unwrap());
             }
+            // The drain's admission gate needs the durable row: every
+            // production attempt is preceded by the recorded intent.
+            ctx.store
+                .transact(|tx| {
+                    tx.apply(&Effect::InsertHostActionIntent {
+                        intent: intent.clone(),
+                    })
+                })
+                .unwrap();
             attempt(&ctx, &intent, &format!("act:{}", work.0)).unwrap();
         }
         let all = ctx

@@ -737,8 +737,23 @@ pub enum HostActionStatus {
         reason: String,
     },
     /// The action's effect cannot be determined; never treated as
-    /// success and never silently re-attempted.
+    /// success and never silently re-attempted. Reason
+    /// `attempt_started` is the write drain's own mark — committed
+    /// immediately before the remote mutation so a crash leaves a
+    /// reconcilable `unknown`, never a retirable `pending` (#576).
     Unknown {
+        reason: String,
+    },
+    /// A lifecycle tombstone, never a host verdict: the intent's owning
+    /// Execution ended (or was superseded) before the intent was
+    /// attempted, so the write can never legitimately land — a dead
+    /// Execution owns no live effect. Retiring a `pending` intent is
+    /// the durable answer to the outbox reviving it under a later
+    /// Execution's identity; an `unknown` intent is never retired —
+    /// its possibly-landed effect stays reconcilable. `retired` is
+    /// terminal for stage gates too: only `pending`/`unknown` count as
+    /// outstanding.
+    Retired {
         reason: String,
     },
 }
