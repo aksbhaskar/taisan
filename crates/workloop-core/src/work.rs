@@ -5298,6 +5298,28 @@ fn invariant_lane_gate(
         }
         return Ok(false);
     }
+    // A complete assessment that still carries `inconclusive` items
+    // is settled evidence, not a hold (#575): the check finished its
+    // full pass and honestly reported the items it cannot prove — the
+    // completion gate can never accept them, and a recheck on the
+    // same produced revision judges the same bound evidence. The lane
+    // settles `failed` under a dedicated terminal code naming exactly
+    // the unproven items, rather than passing the gate to publish and
+    // then parking at `waiting` forever. Fresher unbound conclusive
+    // evidence still outranks it: `unjudged` owes that evidence a
+    // re-judged assessment first.
+    if !unjudged && let Some(unproven) = assessment_unproven_items(tx, &work.id)? {
+        fail_terminal(
+            tx,
+            execution,
+            "invariant_unproven",
+            &format!(
+                "invariant assessment complete but unproven; inconclusive items: {}",
+                unproven.join(", ")
+            ),
+        )?;
+        return Ok(false);
+    }
     let incomplete = assessment_incomplete(tx, &work.id)?;
     if checked && !unjudged && !incomplete {
         return Ok(true);
@@ -6023,6 +6045,53 @@ fn assessment_records_violation(tx: &dyn ReadView, work_id: &WorkId) -> Result<b
             _ => None,
         })
         .unwrap_or(false))
+}
+
+/// Evidence the lane's newest assessment finished its pass but could
+/// not prove every invariant (#575): the newest `Assessment` fact on
+/// the current target is `complete` — the check judged the full set —
+/// yet still carries `Inconclusive` items. Returns their ids, in the
+/// assessment's own order. `None` when the newest assessment is
+/// all-positive, incomplete (`complete:false`/no items — the #515
+/// recheck path owns that shape and is never conflated with it), or a
+/// recorded violation (`assessment_records_violation` owns it). Only
+/// the newest assessment on the current target decides: a superseded
+/// inconclusive verdict on an older target is history, never this
+/// lane's outcome.
+fn assessment_unproven_items(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<Option<Vec<String>>, StoreError> {
+    let Some(target) = current_target(tx, work_id)? else {
+        return Ok(None);
+    };
+    Ok(tx
+        .observations_for_work(work_id)?
+        .iter()
+        .rev()
+        .find_map(|o| match &o.fact {
+            ObservationFact::Assessment {
+                target: t,
+                complete,
+                items,
+                ..
+            } if t == &target => Some(if *complete {
+                let unproven: Vec<String> = items
+                    .iter()
+                    .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Inconclusive)
+                    .map(|i| i.id.clone())
+                    .collect();
+                if unproven.is_empty() {
+                    None
+                } else {
+                    Some(unproven)
+                }
+            } else {
+                None
+            }),
+            _ => None,
+        })
+        .flatten())
 }
 
 /// `succeeded` requires the required stage effects applied, the declared
