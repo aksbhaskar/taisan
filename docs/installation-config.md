@@ -218,7 +218,10 @@ binding, `capacity`, `worker_argv`, `worker_isolation_profile`,
 `verification_egress_allowlist` ([v0.3 §14.3–§14.5](v0.3.md#14-operational-launch-verification-and-host-composition)),
 the optional v2 dispatch profile `worker_dispatch` —
 `source_path`, positive wire `budget` bounds, an optional approved
-`invariant_set`, and a `capabilities` floor; present means requests
+`invariant_set` (each item a bare invariant id or
+`{"id": …, "proof": {"mechanical": ["verification_argv[N]"]}}`
+binding the item's positive to a bound `pass` record on the exact
+produced commit; #602), and a `capabilities` floor; present means requests
 not yet consumed launch through the complete bound-request transport
 ([v0.3 §4, §14.8](v0.3.md)), absent keeps the recorded v1 argv-only
 launch, and a semantically malformed section refuses `taisan run`'s

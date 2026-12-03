@@ -26,20 +26,22 @@
 //! `complete: false`, and nothing the Worker writes can mark its own
 //! assessment complete or seal its own round.
 
+use std::collections::BTreeMap;
+
 use workloop_core::domain::{
     ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, HandoffState, Invocation, InvocationRequest,
-    InvocationRole, Work, WorkId,
+    InvocationRole, VerificationOutcome, Work, WorkId,
 };
-use workloop_core::identity::{ActorRole, CommitRevision, DiffSnapshot};
+use workloop_core::identity::{ActorRole, CommitRevision, DiffSnapshot, EvidenceRef};
 use workloop_core::observation::{
     AssessmentItem, AssessmentVerdict, Completeness, ObservationFact, OccurrenceInput,
 };
 use workloop_core::store::{ReadView, Store, StoreError};
 use workloop_core::work::current_target;
 use workloop_core::worker_v2::{
-    InvariantSetBody, MAX_REPORT_MEMBERS, ReportClassification, ReportFinding, ReportInvariantItem,
-    ReportItemVerdict, TaskBody, WORKER_REQUEST_V2_FORMAT, WorkerReportV2, WorkerRequestV2,
-    member_claim_digest,
+    ArtifactRef, InvariantSetBody, MAX_REPORT_MEMBERS, ReportClassification, ReportFinding,
+    ReportInvariantItem, ReportItemVerdict, TaskBody, VerificationEvidence,
+    WORKER_REQUEST_V2_FORMAT, WorkerReportV2, WorkerRequestV2, member_claim_digest,
 };
 
 use crate::bodies::{BodyError, BodyStore, CAS_CATEGORY};
@@ -306,7 +308,7 @@ fn bind_invariant_check(
     let TaskBody::InvariantCheck {
         artifact,
         invariant_set,
-        ..
+        verification_evidence,
     } = &gathered.wire.task
     else {
         return Err(ExecError::Store(StoreError::Internal {
@@ -362,7 +364,9 @@ fn bind_invariant_check(
     // must still verify against the wire ref, or coverage is
     // unverifiable.
     let set = resolve_invariant_set(store, bodies, invariant_set)?;
-    let (covered, items) = assess_items(&gathered.report.invariant_items, set.as_ref());
+    let proven = store
+        .transact(|tx| mechanically_proven(tx, set.as_ref(), artifact, verification_evidence))?;
+    let (covered, items) = assess_items(&gathered.report.invariant_items, set.as_ref(), &proven);
     // A Negative report is the check's own failure claim — never a
     // completed assessment, whatever its member coverage says.
     let complete = covered && !matches!(gathered.classification, ReportClassification::Negative);
@@ -408,15 +412,74 @@ fn resolve_invariant_set(
     Ok(Some(set))
 }
 
+/// The items whose declared `proof: mechanical(…)` this request's own
+/// bound evidence satisfies (#602): every named requirement must
+/// resolve to a bound `VerificationResult` with outcome `Pass` on the
+/// exact produced commit — an unbound or non-passing record leaves
+/// the item on the model path, and an empty requirement list proves
+/// nothing. Evaluating proof over the request's bound evidence keeps
+/// the assessment consistent with the task list the worker read; a
+/// fresher `Pass` re-mints the check through
+/// `unjudged_conclusive_evidence` (#469) rather than rewriting this
+/// assessment's evidence.
+fn mechanically_proven(
+    tx: &dyn ReadView,
+    set: Option<&InvariantSetBody>,
+    artifact: &ArtifactRef,
+    evidence: &[VerificationEvidence],
+) -> Result<BTreeMap<String, Vec<EvidenceRef>>, StoreError> {
+    let mut proven = BTreeMap::new();
+    let Some(set) = set else {
+        return Ok(proven);
+    };
+    let bound: BTreeMap<&str, &VerificationEvidence> = evidence
+        .iter()
+        .map(|e| (e.evidence_id.as_str(), e))
+        .collect();
+    let results = tx.verification_results(&artifact.artifact_id)?;
+    for item in &set.items {
+        let Some(proof) = item.proof() else {
+            continue;
+        };
+        if proof.mechanical.is_empty() {
+            continue;
+        }
+        let mut refs = Vec::with_capacity(proof.mechanical.len());
+        for requirement in &proof.mechanical {
+            let Some(result) = results.iter().find(|r| {
+                r.requirement == *requirement
+                    && r.result == VerificationOutcome::Pass
+                    && r.produced == artifact.produced
+                    && bound.contains_key(r.id.as_str())
+            }) else {
+                break;
+            };
+            let evidence = bound[result.id.as_str()];
+            refs.push(EvidenceRef {
+                id: evidence.evidence_id.clone(),
+                digest: evidence.digest.clone(),
+            });
+        }
+        if refs.len() == proof.mechanical.len() {
+            proven.insert(item.id().to_string(), refs);
+        }
+    }
+    Ok(proven)
+}
+
 /// Map the report's `invariant_items` claims to assessment items.
 /// `complete` requires the approved set to resolve AND every member to
-/// parse AND coverage to be exact — each approved id exactly once, no
-/// unknown ids, no duplicates. Anything less records `complete:
-/// false` with whatever valid claims parsed; the gate can never read
-/// it as a pass.
+/// parse AND coverage to be exact — each unproven approved id claimed
+/// exactly once, each mechanically-proven id satisfied by bound
+/// evidence (#602), no unknown ids, no duplicates, and no member claim
+/// for a proven item (a model claim must never contradict machine
+/// evidence — the claim is rejected coverage, never a second verdict
+/// on it). Anything less records `complete: false` with whatever
+/// valid claims parsed; the gate can never read it as a pass.
 fn assess_items(
     members: &[serde_json::Value],
     set: Option<&InvariantSetBody>,
+    proven: &BTreeMap<String, Vec<EvidenceRef>>,
 ) -> (bool, Vec<AssessmentItem>) {
     let mut malformed = members.len() > MAX_REPORT_MEMBERS;
     let mut parsed: Vec<ReportInvariantItem> = Vec::new();
@@ -430,36 +493,52 @@ fn assess_items(
     }
     let mut coverage_exact = false;
     if let Some(set) = set {
-        coverage_exact = set
-            .items
-            .iter()
-            .all(|id| parsed.iter().filter(|item| &item.id == id).count() == 1)
-            && parsed.iter().all(|item| set.items.contains(&item.id))
-            && !malformed;
+        coverage_exact = set.items.iter().all(|item| {
+            proven.contains_key(item.id())
+                || parsed.iter().filter(|i| i.id == item.id()).count() == 1
+        }) && parsed.iter().all(|item| {
+            set.items.iter().any(|s| s.id() == item.id) && !proven.contains_key(&item.id)
+        }) && !malformed;
     }
     let complete = !malformed && coverage_exact;
-    let ordered: Vec<&ReportInvariantItem> = if complete {
-        // Canonical order is the approved set's declared order.
-        set.expect("complete implies a resolved set")
-            .items
-            .iter()
-            .filter_map(|id| parsed.iter().find(|item| &item.id == id))
-            .collect()
-    } else {
-        parsed.iter().collect()
+    let assessment_item = |item: &ReportInvariantItem| AssessmentItem {
+        id: item.id.clone(),
+        verdict: match item.verdict {
+            ReportItemVerdict::Conforms => AssessmentVerdict::Positive,
+            ReportItemVerdict::Violates => AssessmentVerdict::Negative,
+            ReportItemVerdict::Inconclusive => AssessmentVerdict::Inconclusive,
+        },
+        refs: item.refs.clone(),
     };
-    let items = ordered
-        .into_iter()
-        .map(|item| AssessmentItem {
-            id: item.id.clone(),
-            verdict: match item.verdict {
-                ReportItemVerdict::Conforms => AssessmentVerdict::Positive,
-                ReportItemVerdict::Violates => AssessmentVerdict::Negative,
-                ReportItemVerdict::Inconclusive => AssessmentVerdict::Inconclusive,
-            },
-            refs: item.refs.clone(),
-        })
-        .collect();
+    // Emitted items follow the approved set's declared order: a
+    // proven item records the machine verdict and the bound evidence
+    // that proves it; an unproven item records its claim. Claims that
+    // take no canonical slot — duplicates, unknown ids — trail in
+    // report order; a claim for a proven item is dropped outright:
+    // rejected coverage stays visible in the retained report but
+    // never lands as a verdict item.
+    let mut items = Vec::new();
+    let mut used = vec![false; parsed.len()];
+    if let Some(set) = set {
+        for item in &set.items {
+            if let Some(refs) = proven.get(item.id()) {
+                items.push(AssessmentItem {
+                    id: item.id().to_string(),
+                    verdict: AssessmentVerdict::Positive,
+                    refs: refs.clone(),
+                });
+            } else if let Some(index) = parsed.iter().position(|i| i.id == item.id()) {
+                used[index] = true;
+                items.push(assessment_item(&parsed[index]));
+            }
+        }
+    }
+    for (index, claim) in parsed.iter().enumerate() {
+        if used[index] || proven.contains_key(&claim.id) {
+            continue;
+        }
+        items.push(assessment_item(claim));
+    }
     (complete, items)
 }
 

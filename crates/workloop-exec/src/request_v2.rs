@@ -32,12 +32,12 @@ use workloop_core::identity::{
 use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
-    FixOrigin, GoalRef, GroupedIssue, InvariantSetBody, InvariantSetRef, IssueBodyRef,
-    IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities, ReviewSourceBody,
-    ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef, ReviewSourceRound, SpecRef,
-    TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence, VerificationEvidenceBody,
-    WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository, WorkerRequestBody, WorkerRequestV2,
-    goal_body_bytes, goal_body_digest,
+    FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
+    IssueBodyRef, IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities,
+    ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef,
+    ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence,
+    VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository,
+    WorkerRequestBody, WorkerRequestV2, goal_body_bytes, goal_body_digest,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -88,12 +88,13 @@ pub struct V2BudgetBounds {
 
 /// The installation-approved invariant set an InvariantCheck request
 /// binds. A changed set is a new `(id, revision)` pair — the retained
-/// body is immutable once written.
+/// body is immutable once written. An item may declare a mechanical
+/// proof (`docs/evidence-gates.md`, #602).
 #[derive(Debug, Clone)]
 pub struct InvariantSetConfig {
     pub id: String,
     pub revision: u64,
-    pub items: Vec<String>,
+    pub items: Vec<InvariantItem>,
 }
 
 /// The v2 dispatch profile the composition root supplies: where the

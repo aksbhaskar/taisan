@@ -538,11 +538,75 @@ pub struct InvariantSetBody {
     pub revision: u64,
     /// The invariant identities the check must assess, in declared
     /// order — order is significant and readers never sort it.
-    pub items: Vec<String>,
+    pub items: Vec<InvariantItem>,
+}
+
+/// One approved invariant — a bare id, or an id carrying a declared
+/// proof binding (`docs/evidence-gates.md`, #602). The untagged member
+/// keeps a bare id serializing to the same string a pre-proof set
+/// recorded, so a set without bindings keeps its wire digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InvariantItem {
+    /// A free-text invariant: only a checker verdict can prove it.
+    Id(String),
+    /// An invariant id plus its declared proof binding.
+    Bound(InvariantItemBody),
+}
+
+/// An invariant id carrying the proof it declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantItemBody {
+    pub id: String,
+    pub proof: InvariantProof,
+}
+
+/// The proof an invariant item declares. `mechanical` names the
+/// verification requirements (`verification_argv[N]`) whose bound
+/// `pass` records on the assessed artifact prove the item directly —
+/// every named requirement must carry one, and an empty list proves
+/// nothing. A declared-but-unsatisfied binding changes nothing: the
+/// item stays on the model-assessment path and `inconclusive` still
+/// cannot pass it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantProof {
+    pub mechanical: Vec<String>,
+}
+
+impl InvariantItem {
+    /// The invariant id either member form carries.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Bound(body) => &body.id,
+        }
+    }
+
+    /// The declared proof binding, when the item carries one.
+    pub fn proof(&self) -> Option<&InvariantProof> {
+        match self {
+            Self::Id(_) => None,
+            Self::Bound(body) => Some(&body.proof),
+        }
+    }
+}
+
+impl From<String> for InvariantItem {
+    fn from(id: String) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl From<&str> for InvariantItem {
+    fn from(id: &str) -> Self {
+        Self::Id(id.into())
+    }
 }
 
 impl InvariantSetBody {
-    pub fn new(id: impl Into<String>, revision: u64, items: Vec<String>) -> Self {
+    pub fn new(id: impl Into<String>, revision: u64, items: Vec<InvariantItem>) -> Self {
         Self {
             format: INVARIANT_SET_FORMAT.into(),
             id: id.into(),
@@ -2269,6 +2333,71 @@ mod tests {
         assert!(
             body.verifies(),
             "a body minted before verification evidence must keep verifying"
+        );
+    }
+
+    /// A set retained before proof bindings existed — bare string
+    /// items — parses and re-serializes to identical canonical bytes,
+    /// so its recorded wire digest still verifies (#602).
+    #[test]
+    fn an_invariant_set_without_proofs_keeps_its_wire_digest() {
+        let legacy = serde_json::json!({
+            "format": "taisan.invariant-set/1",
+            "id": "invariants-1",
+            "revision": 3,
+            "items": ["no-todo", "tests-pass"],
+        });
+        let bytes = canonical_json(&legacy);
+        let set = InvariantSetBody::parse(&bytes).expect("legacy set parses");
+        assert!(
+            set.items.iter().all(|item| item.proof().is_none()),
+            "bare strings are ids without bindings"
+        );
+        assert_eq!(
+            set.canonical_bytes(),
+            bytes,
+            "a bare-id item re-serializes to the same string"
+        );
+    }
+
+    /// An item may declare `proof: mechanical(…)` — the object member
+    /// round-trips, and an object missing `proof` is not a bare id:
+    /// the closed member shape refuses it.
+    #[test]
+    fn an_invariant_set_item_may_declare_a_mechanical_proof() {
+        let set = InvariantSetBody::new(
+            "invariants-1",
+            4,
+            vec![
+                InvariantItem::Id("no-todo".into()),
+                InvariantItem::Bound(InvariantItemBody {
+                    id: "tests-pass".into(),
+                    proof: InvariantProof {
+                        mechanical: vec!["verification_argv[0]".into()],
+                    },
+                }),
+            ],
+        );
+        let parsed = InvariantSetBody::parse(&set.canonical_bytes()).expect("set parses");
+        assert_eq!(parsed, set);
+        assert_eq!(parsed.items[1].id(), "tests-pass");
+        assert_eq!(
+            parsed.items[1]
+                .proof()
+                .expect("binding declared")
+                .mechanical,
+            vec!["verification_argv[0]".to_string()]
+        );
+
+        let malformed = serde_json::json!({
+            "format": "taisan.invariant-set/1",
+            "id": "invariants-1",
+            "revision": 1,
+            "items": [{"id": "tests-pass"}],
+        });
+        assert!(
+            InvariantSetBody::parse(&canonical_json(&malformed)).is_err(),
+            "an object member without `proof` is refused"
         );
     }
 

@@ -378,13 +378,14 @@ pub struct WorkerDispatchBudgetSection {
 
 /// The approved invariant set inside [`WorkerDispatchSection`]. A
 /// changed set is a new `(id, revision)` pair — the retained request
-/// body is immutable once written.
+/// body is immutable once written. An item may declare a mechanical
+/// proof (`docs/evidence-gates.md`, #602).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerInvariantSetSection {
     pub id: String,
     pub revision: u64,
-    pub items: Vec<String>,
+    pub items: Vec<workloop_core::worker_v2::InvariantItem>,
 }
 
 /// The validated v2 dispatch surface returned by
@@ -566,6 +567,30 @@ fn uuidish() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{nanos:x}-{}", std::process::id())
+}
+
+/// The `verification_argv[N]` slot index a mechanical-proof
+/// requirement names — the same canonical string the
+/// handoff/remote-verify paths mint per declared argv slot
+/// (`format!("verification_argv[{i}]")` over a `usize`). Fail-closed
+/// at the configuration boundary: a requirement that cannot equal a
+/// minted string would silently never satisfy the item's proof, so a
+/// non-canonical index — leading zeros, a sign, padding, or one that
+/// overflows `usize` — refuses the same as a mistyped one.
+fn verification_requirement_index(value: &str) -> Option<usize> {
+    let digits = value
+        .strip_prefix("verification_argv[")?
+        .strip_suffix(']')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `usize`'s `Display` never renders leading zeros, so
+    // `verification_argv[00]` can never match the minted
+    // `verification_argv[0]` the requirement compares verbatim.
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// A `worker_dispatch` identifier (invariant id/item, capability
@@ -1134,9 +1159,74 @@ impl Installation {
                             .into(),
                     );
                 }
+                let mut seen_items = std::collections::HashSet::new();
                 for item in &mut set.items {
-                    *item = check_dispatch_token("worker_dispatch.invariant_set.items", item, 256)?
+                    let (id, proof) = match item {
+                        workloop_core::worker_v2::InvariantItem::Id(id) => (id, None),
+                        workloop_core::worker_v2::InvariantItem::Bound(body) => {
+                            (&mut body.id, Some(&mut body.proof))
+                        }
+                    };
+                    *id = check_dispatch_token("worker_dispatch.invariant_set.items", id, 256)?
                         .to_string();
+                    // Both member forms share one id namespace:
+                    // assessment keys the proven map and the coverage
+                    // check by item id, so a repeated id — a bare
+                    // `Id("x")` shadowing a `Bound{id:"x"}` — would let
+                    // one proof or one claim silently certify two
+                    // declared slots. Refuse on the normalized id; a
+                    // newly minted set is written verbatim from this
+                    // profile, so this boundary is the only place that
+                    // can reject it.
+                    if !seen_items.insert(id.clone()) {
+                        return Err(format!(
+                            "installation worker_dispatch.invariant_set.items: \
+                             invariant `{id}` is declared twice — each approved \
+                             invariant id names one item"
+                        ));
+                    }
+                    if let Some(proof) = proof {
+                        if proof.mechanical.is_empty() {
+                            return Err("installation worker_dispatch.invariant_set.items: \
+                                 mechanical proof must name at least one requirement"
+                                .into());
+                        }
+                        let mut seen = std::collections::HashSet::new();
+                        for requirement in &mut proof.mechanical {
+                            *requirement = check_dispatch_token(
+                                "worker_dispatch.invariant_set.items",
+                                requirement,
+                                256,
+                            )?
+                            .to_string();
+                            if !seen.insert(requirement.clone()) {
+                                return Err(format!(
+                                    "installation worker_dispatch.invariant_set.items: \
+                                     mechanical proof requirement `{requirement}` is declared \
+                                     twice — each named requirement is bound once"
+                                ));
+                            }
+                            // Canonical form is the only check this
+                            // boundary can make: the index counts a
+                            // *producing* spec's argv under whatever
+                            // bound was in force when the run recorded,
+                            // and retained results keep their minted
+                            // requirement string verbatim across bound
+                            // changes — a `verification_argv[5]` a
+                            // v1-produced artifact still carries is a
+                            // satisfiable binding, not a load error.
+                            // An index that names no recorded result
+                            // degrades to the checker path, which the
+                            // proof contract already defines.
+                            if verification_requirement_index(requirement).is_none() {
+                                return Err(format!(
+                                    "installation worker_dispatch.invariant_set.items: \
+                                     mechanical proof requirement `{requirement}` is not a \
+                                     `verification_argv[N]` requirement"
+                                ));
+                            }
+                        }
+                    }
                 }
                 Some(set)
             }
@@ -1916,12 +2006,169 @@ mod tests {
         assert_eq!(set.revision, 2);
         assert_eq!(
             set.items,
-            vec!["no-todo".to_string(), "tests-pass".to_string()]
+            vec![
+                workloop_core::worker_v2::InvariantItem::Id("no-todo".into()),
+                workloop_core::worker_v2::InvariantItem::Id("tests-pass".into())
+            ]
         );
         assert_eq!(
             profile.capabilities,
             vec!["artifact_json".to_string(), "process_control".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An item's `proof: mechanical(…)` must name
+    /// `verification_argv[N]` requirements — a mistyped requirement
+    /// would satisfy no result forever, so the misshapen binding fails
+    /// at this boundary rather than silently dead-locking the item
+    /// (#602).
+    #[test]
+    fn worker_dispatch_validates_mechanical_proof_items() {
+        use workloop_core::worker_v2::{InvariantItem, InvariantItemBody, InvariantProof};
+        let (dir, mut installation) = installation("dispatch-proof");
+        installation.worker_argv = vec!["worker".into()];
+        let bound = |mechanical: Vec<String>| WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![
+                    InvariantItem::Id("no-todo".into()),
+                    InvariantItem::Bound(InvariantItemBody {
+                        id: "tests-pass".into(),
+                        proof: InvariantProof { mechanical },
+                    }),
+                ],
+            }),
+            capabilities: vec![],
+        };
+        // A well-formed binding validates and stays visible on the
+        // normalized profile.
+        installation.worker_dispatch = Some(bound(vec!["verification_argv[0]".into()]));
+        let set = installation
+            .worker_dispatch()
+            .unwrap()
+            .unwrap()
+            .invariant_set
+            .unwrap();
+        assert_eq!(set.items[1].id(), "tests-pass");
+        // An empty requirement list proves nothing — refuse it.
+        installation.worker_dispatch = Some(bound(vec![]));
+        assert!(
+            installation
+                .worker_dispatch()
+                .unwrap_err()
+                .contains("mechanical")
+        );
+        // A requirement outside the `verification_argv[N]` grammar
+        // fails closed.
+        installation.worker_dispatch = Some(bound(vec!["build".into()]));
+        let err = installation.worker_dispatch().unwrap_err();
+        assert!(err.contains("verification_argv[N]"), "{err}");
+        // Only the canonical minted form counts — `usize`'s `Display`
+        // never renders leading zeros, so `verification_argv[00]`
+        // could never equal the minted `verification_argv[0]`; the
+        // same holds for a digit string beyond `usize`. Each refuses
+        // at this boundary rather than silently staying unprovable.
+        for requirement in [
+            "verification_argv[00]",
+            "verification_argv[01]",
+            "verification_argv[+1]",
+            "verification_argv[-1]",
+            "verification_argv[ 1]",
+            "verification_argv[18446744073709551616]",
+        ] {
+            installation.worker_dispatch = Some(bound(vec![requirement.into()]));
+            let err = installation.worker_dispatch().unwrap_err();
+            assert!(err.contains("verification_argv[N]"), "{requirement}: {err}");
+        }
+        // Each named requirement is bound once — a duplicate would
+        // record the same evidence ref twice on a proven item.
+        installation.worker_dispatch = Some(bound(vec![
+            "verification_argv[0]".into(),
+            "verification_argv[0]".into(),
+        ]));
+        let err = installation.worker_dispatch().unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+        // Canonical indices validate trimmed or untrimmed — including
+        // one at or beyond this profile's command budget: the index
+        // counts a producing spec's argv under whatever bound applied
+        // when the run recorded, so a durable `verification_argv[9]`
+        // an earlier admission minted stays a satisfiable binding.
+        installation.worker_dispatch = Some(bound(vec!["verification_argv[3]".into()]));
+        assert!(installation.worker_dispatch().is_ok());
+        installation.worker_dispatch = Some(bound(vec![" verification_argv[1] ".into()]));
+        assert!(installation.worker_dispatch().is_ok());
+        installation.worker_dispatch = Some(bound(vec!["verification_argv[9]".into()]));
+        assert!(installation.worker_dispatch().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An invariant id names one approved item: `Id("x")` and
+    /// `Bound{id:"x"}` share a single id namespace, and assessment
+    /// keys the proven map by item id — a repeat would let one proof
+    /// or one claim silently certify two declared slots, so the set
+    /// refuses here rather than minting that body (#602).
+    #[test]
+    fn worker_dispatch_rejects_duplicate_invariant_items() {
+        use workloop_core::worker_v2::{InvariantItem, InvariantItemBody, InvariantProof};
+        let (dir, mut installation) = installation("dispatch-dup-items");
+        installation.worker_argv = vec!["worker".into()];
+        let section = |items: Vec<InvariantItem>| WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items,
+            }),
+            capabilities: vec![],
+        };
+        let bound = |id: &str| {
+            InvariantItem::Bound(InvariantItemBody {
+                id: id.into(),
+                proof: InvariantProof {
+                    mechanical: vec!["verification_argv[0]".into()],
+                },
+            })
+        };
+        // Every repeat of an id refuses — mixed member forms in either
+        // order, and both same-form repeats; the comparison runs on
+        // the normalized id, so a padded duplicate refuses too.
+        for items in [
+            vec![bound("x"), InvariantItem::Id("x".into())],
+            vec![InvariantItem::Id("x".into()), bound("x")],
+            vec![bound("x"), bound("x")],
+            vec![InvariantItem::Id("x".into()), InvariantItem::Id("x".into())],
+            vec![
+                InvariantItem::Id(" x ".into()),
+                InvariantItem::Id("x".into()),
+            ],
+        ] {
+            installation.worker_dispatch = Some(section(items));
+            let err = installation.worker_dispatch().unwrap_err();
+            assert!(err.contains("twice"), "{err}");
+        }
+        // Distinct ids across member forms validate.
+        installation.worker_dispatch = Some(section(vec![
+            InvariantItem::Id("no-todo".into()),
+            bound("tests-pass"),
+        ]));
+        assert!(installation.worker_dispatch().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

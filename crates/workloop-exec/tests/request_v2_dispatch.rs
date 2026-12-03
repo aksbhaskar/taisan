@@ -5094,6 +5094,7 @@ struct AssessRig {
     execution_id: ExecutionId,
     base: String,
     produced: String,
+    artifact_id: String,
     change: ChangeRequestRef,
     head: CommitRevision,
 }
@@ -5108,13 +5109,46 @@ fn assess_rig_cfg(
     with_target: bool,
     cfg: &WorkloopConfig,
 ) -> AssessRig {
+    assess_rig_full(
+        tag,
+        argv,
+        with_target,
+        cfg,
+        vec!["no-todo".into(), "tests-pass".into()],
+    )
+}
+
+/// `assess_rig_cfg` with an explicit invariant set — mechanical-proof
+/// tests bind items the shared `dispatch_profile` does not declare.
+fn assess_rig_full(
+    tag: &str,
+    argv: Vec<String>,
+    with_target: bool,
+    cfg: &WorkloopConfig,
+    items: Vec<InvariantItem>,
+) -> AssessRig {
     let root = tmp_root(tag);
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
     let store = SqliteStore::in_memory(1).unwrap();
     let (src, base, produced) = git_source(&root);
     let (w, e, rid0) = admit_ex_cfg(&store, &format!("v2-assess-{tag}"), vec![], vec![], cfg);
-    let sup = supervisor_v2_argv(&root, &state_root, &src, argv);
+    let handoff = layout(&root);
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut dispatch = dispatch_profile(&state_root, &src);
+    dispatch
+        .invariant_set
+        .as_mut()
+        .expect("invariant set")
+        .items = items;
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        argv,
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(dispatch);
     let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
     publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
     let change = ChangeRequestRef {
@@ -5133,6 +5167,7 @@ fn assess_rig_cfg(
         execution_id: e,
         base,
         produced,
+        artifact_id,
         change,
         head,
     }
@@ -5337,6 +5372,161 @@ fn invariant_item_verdicts_map_to_assessment_verdicts() {
             ("tests-pass".to_string(), AssessmentVerdict::Inconclusive),
         ]
     );
+}
+
+/// The set the mechanical-proof tests bind: `tests-pass` declares
+/// `proof: mechanical(verification_argv[0])` — a bound `pass` on
+/// `verification_argv[0]` proves it without a member claim (#602).
+fn mechanical_set() -> Vec<InvariantItem> {
+    mechanical_set_on("verification_argv[0]")
+}
+
+fn mechanical_set_on(requirement: &str) -> Vec<InvariantItem> {
+    vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: vec![requirement.into()],
+            },
+        }),
+    ]
+}
+
+/// A bound `pass` on the declared requirement proves the item
+/// directly: the report never claims `tests-pass`, the assessment is
+/// complete, and the item lands positive with the bound evidence as
+/// its supporting references.
+#[test]
+fn a_mechanically_proven_item_is_positive_without_a_member_claim() {
+    let rig = assess_rig_full(
+        "ic-mech",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &config(),
+        mechanical_set(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(
+        facts[0].0,
+        "mechanical proof plus the unproven claim is exact coverage"
+    );
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Positive),
+            ("tests-pass".to_string(), AssessmentVerdict::Positive),
+        ],
+        "the proven item is positive in declared order"
+    );
+    // The machine verdict's references are the bound evidence, never
+    // worker-supplied text.
+    let items = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .find_map(|o| match o.fact {
+            ObservationFact::Assessment { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let proven = items
+        .iter()
+        .find(|i| i.id == "tests-pass")
+        .expect("proven item recorded");
+    assert_eq!(proven.refs.len(), 1, "the proving record is the ref");
+    assert_eq!(proven.refs[0].id, "vr-b");
+}
+
+/// A declared binding with no bound `pass` — a `fail` record, or no
+/// record at all — changes nothing: the item still owes a member
+/// verdict, which alone can pass or fail it.
+#[test]
+fn an_unsatisfied_mechanical_binding_keeps_the_item_on_the_model_path() {
+    for (tag, set, items_json, complete) in [
+        // `verification_argv[1]` recorded `fail` — no proof, and the
+        // omitted claim is missing coverage.
+        (
+            "ic-mech-fail",
+            mechanical_set_on("verification_argv[1]"),
+            r#"[{"id":"no-todo","verdict":"conforms"}]"#,
+            false,
+        ),
+        // Same unsatisfied binding, but the model's claim judges it —
+        // the item passes on the model path exactly like an unbound
+        // invariant.
+        (
+            "ic-mech-fail-claimed",
+            mechanical_set_on("verification_argv[1]"),
+            IC_CONFORMS,
+            true,
+        ),
+        // A requirement no recorded result names never proves.
+        (
+            "ic-mech-absent",
+            mechanical_set_on("verification_argv[9]"),
+            r#"[{"id":"no-todo","verdict":"conforms"}]"#,
+            false,
+        ),
+    ] {
+        let rig = assess_rig_full(tag, ic_argv(items_json), true, &config(), set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        let facts = assessment_facts(&rig.store, &rig.work_id);
+        assert_eq!(facts.len(), 1, "{tag}: {facts:?}");
+        assert_eq!(
+            facts[0].0, complete,
+            "{tag}: unsatisfied bindings keep model coverage: {facts:?}"
+        );
+    }
+}
+
+/// A member claim for a mechanically-proven item is rejected
+/// coverage — machine evidence is never silently contradicted (#602).
+/// The rejected claim lands in neither `complete` nor the item list:
+/// a `violates` claim on a proven item can never record a violation.
+#[test]
+fn a_member_claim_for_a_proven_item_is_rejected_coverage() {
+    for (tag, items_json) in [
+        (
+            "ic-mech-extra",
+            r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"conforms"}]"#,
+        ),
+        (
+            "ic-mech-contra",
+            r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"violates"}]"#,
+        ),
+    ] {
+        let rig = assess_rig_full(tag, ic_argv(items_json), true, &config(), mechanical_set());
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        let facts = assessment_facts(&rig.store, &rig.work_id);
+        assert_eq!(facts.len(), 1, "{tag}: {facts:?}");
+        assert!(
+            !facts[0].0,
+            "{tag}: a claim for a proven item is rejected coverage"
+        );
+        assert!(
+            facts[0]
+                .1
+                .iter()
+                .all(|(_, verdict)| *verdict != AssessmentVerdict::Negative),
+            "{tag}: a rejected claim never lands as a verdict item: {:?}",
+            facts[0].1
+        );
+        assert_eq!(
+            facts[0].1.as_slice(),
+            [
+                ("no-todo".to_string(), AssessmentVerdict::Positive),
+                ("tests-pass".to_string(), AssessmentVerdict::Positive),
+            ],
+            "{tag}: the machine verdict stands alone on the item"
+        );
+    }
 }
 
 #[test]
