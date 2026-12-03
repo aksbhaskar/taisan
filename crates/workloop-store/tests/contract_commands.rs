@@ -4690,7 +4690,8 @@ fn incomplete_assessment(head: &str) -> ObservationFact {
 }
 
 /// An inconclusive lane assessment fact on the current target — the
-/// verdict that parked the lane forever before the #469 re-drive.
+/// verdict that parked the lane forever before the #469 re-drive and
+/// the #575 `invariant_unproven` settle.
 fn inconclusive_assessment(head: &str) -> ObservationFact {
     ObservationFact::Assessment {
         target: target(head),
@@ -4949,8 +4950,9 @@ fn sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence() {
 }
 
 /// The re-drive needs *newer* conclusive evidence: an inconclusive
-/// lane with only its judged results stays waiting — no churn, and a
-/// rerun that is itself still inconclusive never mints either.
+/// lane with only its judged results settles `invariant_unproven`
+/// (#575) rather than minting a recheck — no churn — and a rerun
+/// that is itself still inconclusive never mints either.
 #[test]
 fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
     let store = SqliteStore::in_memory(2).unwrap();
@@ -4992,12 +4994,20 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
     );
 
     let report = sweep(&store, &config(), NOW).unwrap();
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
-    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Waiting);
-    assert!(
-        report.completed == 0,
-        "nothing settles on stale or still-inconclusive evidence: {report:?}"
-    );
+    for eid in [&e1, &e2] {
+        let e = read_execution(&store, eid);
+        assert_eq!(
+            e.state,
+            ExecutionState::Failed,
+            "the inconclusive lane settles a named terminal: {report:?}"
+        );
+        assert_eq!(
+            e.terminal_code.as_deref(),
+            Some("invariant_unproven"),
+            "{report:?}"
+        );
+    }
+    assert_eq!(report.terminal_failures, 2, "{report:?}");
     let pending = store.transact(|tx| tx.pending_requests()).unwrap();
     assert!(
         pending
@@ -5010,7 +5020,8 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
 /// "Newer" is ordered against the bound set, not just against
 /// membership: an unbound conclusive result recorded BEFORE the newest
 /// bound result is older evidence the request's evidence window
-/// skipped — it must not mint.
+/// skipped — it does not save the lane from the `invariant_unproven`
+/// settle (#575), and it must not mint a recheck either.
 #[test]
 fn an_older_unbound_conclusive_result_does_not_remint() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -5038,10 +5049,16 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
     record_unassessed_observation(&store, &w, inconclusive_assessment("sha-1"));
 
     let report = sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
     assert_eq!(
-        read_execution(&store, &e1).state,
-        ExecutionState::Waiting,
-        "an older unbound result is not newer evidence: {report:?}"
+        e.state,
+        ExecutionState::Failed,
+        "an older unbound result is not newer evidence — the lane settles: {report:?}"
+    );
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "{report:?}"
     );
     let pending = store.transact(|tx| tx.pending_requests()).unwrap();
     assert!(
@@ -5049,6 +5066,88 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
             .iter()
             .all(|r| r.role != InvocationRole::InvariantCheck),
         "no check re-minted: {pending:?}"
+    );
+}
+
+/// #575: a complete assessment that still carries `inconclusive`
+/// items is settled evidence — the check judged every required
+/// invariant and honestly reported the ones it cannot prove, a
+/// verdict no recheck on the same produced revision can overturn.
+/// The lane settles `failed` with the `invariant_unproven` terminal
+/// code naming the unproven items, instead of publishing and then
+/// parking at `waiting` forever.
+#[test]
+fn an_inconclusive_assessment_settles_to_invariant_unproven() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("up1"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "up1");
+    // A finished pass with mixed verdicts: one item proven, two the
+    // check honestly could not prove.
+    record_unassessed_observation(
+        &store,
+        &w,
+        ObservationFact::Assessment {
+            target: target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![
+                AssessmentItem {
+                    id: "tests-pass".into(),
+                    verdict: AssessmentVerdict::Positive,
+                    refs: vec![],
+                },
+                AssessmentItem {
+                    id: "no-todo".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                },
+                AssessmentItem {
+                    id: "fmt-clean".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                },
+            ],
+        },
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "the unproven lane settles a named terminal instead of parking: {report:?}"
+    );
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    let detail = e
+        .outcome
+        .as_ref()
+        .and_then(|o| o.detail.as_deref())
+        .unwrap_or("");
+    assert!(
+        detail.contains("no-todo") && detail.contains("fmt-clean"),
+        "the terminal record names every unproven item: {detail:?}"
+    );
+    assert!(
+        !detail.contains("tests-pass"),
+        "proven items are not named as unproven: {detail:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "a settled verdict mints no recheck"
+    );
+
+    // The settle is durable: a further sweep never re-arms it.
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Failed,
+        "{report:?}"
     );
 }
 
