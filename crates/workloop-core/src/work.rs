@@ -6484,41 +6484,6 @@ fn mint_republish_push(
     )
 }
 
-/// The newest acknowledged artifact handoff for the Work — the
-/// produced artifact every follow-on role binds. `produced` and
-/// `manifest_digest` must both be recorded: an acknowledged row
-/// without them cannot name an exact artifact.
-pub fn latest_acknowledged_handoff(
-    tx: &dyn ReadView,
-    work_id: &WorkId,
-) -> Result<Option<ArtifactHandoff>, StoreError> {
-    let mut best: Option<ArtifactHandoff> = None;
-    for execution in tx.executions_for_work(work_id)? {
-        for invocation in tx.invocations_for_execution(&execution.id)? {
-            for required in &invocation.required_artifacts {
-                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
-                let Some(row) = tx.artifact_handoff(&artifact_id)? else {
-                    continue;
-                };
-                if row.state != HandoffState::Acknowledged
-                    || row.work_id != *work_id
-                    || row.produced.is_none()
-                    || row.manifest_digest.is_none()
-                {
-                    continue;
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|b| row.recorded_seq > b.recorded_seq)
-                {
-                    best = Some(row);
-                }
-            }
-        }
-    }
-    Ok(best)
-}
-
 /// The revision `push_ref` must publish for `invocation`: the produced
 /// commit the newest acknowledged handoff names, or — for a v1
 /// invocation that can never grow a handoff row — the first recorded
@@ -7988,15 +7953,53 @@ fn stale_requeue_pin(
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(None);
     };
-    let Some(pinned) = latest_acknowledged_handoff(tx, &work.id)?.and_then(|row| row.produced)
-    else {
+    // The head is stale only when it leaves the Work's own produced
+    // lineage — a move the preserved workspace can never reach. A head
+    // the lineage still names — an earlier acknowledged produced, the
+    // recorded base, or the head the change opened at — sits *behind*
+    // the pin awaiting publish: the normal `unpublished_produced_head`
+    // state, where the intent's job is re-driving the lane into the
+    // hold, not dying (#589). `pinned` is the newest acknowledged
+    // handoff's `produced` — [`latest_acknowledged_handoff`]'s
+    // Work-wide selection, the same pin the minted request binds.
+    let mut lineage: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pinned: Option<String> = None;
+    let mut pinned_seq = 0;
+    for execution in tx.executions_for_work(&work.id)? {
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            for required in &invocation.required_artifacts {
+                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+                let Some(row) = tx.artifact_handoff(&artifact_id)? else {
+                    continue;
+                };
+                if row.state != HandoffState::Acknowledged
+                    || row.work_id != work.id
+                    || row.produced.is_none()
+                    || row.manifest_digest.is_none()
+                {
+                    continue;
+                }
+                lineage.insert(row.base.clone());
+                if let Some(produced) = &row.produced {
+                    lineage.insert(produced.clone());
+                }
+                if row.recorded_seq > pinned_seq {
+                    pinned_seq = row.recorded_seq;
+                    pinned = row.produced.clone();
+                }
+            }
+        }
+    }
+    if let Some((_, opened_head)) = applied_opened_change(tx, &work.id)? {
+        lineage.insert(opened_head);
+    }
+    let Some(pinned) = pinned else {
         return Ok(None);
     };
-    if pinned != target.head.object {
-        Ok(Some((pinned, target.head.object)))
-    } else {
-        Ok(None)
+    if pinned == target.head.object || lineage.contains(&target.head.object) {
+        return Ok(None);
     }
+    Ok(Some((pinned, target.head.object)))
 }
 
 /// Fire a due `requeue` intent: re-enter the same `paused` Execution
