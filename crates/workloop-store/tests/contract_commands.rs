@@ -8541,6 +8541,720 @@ fn publication_waits_for_the_acknowledged_produced_commit() {
         .unwrap();
 }
 
+/// `seal_review` carrying content digests — the review-origin fix path
+/// binds only digest-carrying occurrences.
+fn seal_review_digested(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &[&str]) {
+    workloop_core::work::handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target(head),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: source_keys
+                    .iter()
+                    .map(|key| OccurrenceInput {
+                        source_key: key.to_string(),
+                        content_digest: Some(format!("digest-{key}")),
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Record an acknowledged produced commit the publish chain never
+/// carried — the judged fix's output an unpushed `push_ref` left
+/// behind (#589).
+fn acknowledge_unpublished_produced(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    eid: &ExecutionId,
+    invocation_id: &str,
+    produced_object: &str,
+) {
+    let mut invocation = recorded_invocation(eid, invocation_id);
+    invocation.state = InvocationState::Done;
+    invocation.role = InvocationRole::Fix;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: format!("{invocation_id}/artifact.json"),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-sha".into(),
+                    produced: Some(produced_object.into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+}
+
+fn authorize_push_ref(store: &SqliteStore, work_id: &WorkId, eid: &ExecutionId) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(eid.clone()),
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![CapabilityEntry {
+                    capability: HostCapability::PushRef,
+                    support: CapabilityState::Supported,
+                    authorization: CapabilityState::Authorized,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Seed `next_role` like `admit_judged_role` but return the admission
+/// result — the wedge mint is expected to hold, not admit.
+fn try_admit_judged_role(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    eid: &ExecutionId,
+    role: InvocationRole,
+) -> Option<Execution> {
+    let mut seeded = read_execution(store, eid);
+    seeded.next_role = Some(role);
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution: seeded.clone(),
+            expected_state: seeded.state.clone(),
+        }],
+    );
+    store
+        .transact(|tx| workloop_core::work::admit_queued(tx, config, eid, NOW))
+        .unwrap()
+}
+
+/// Issue #589: a judged fix invocation's produced commit stayed
+/// unpublished — no `push_ref` was ever minted — so the follow-on fix
+/// mint reached the `request.head_stale` refusal and every `resume`
+/// re-minted it. The admission seam now detects the unpublished
+/// produced head, binds the republish intent, and parks the mint on
+/// the recorded effect's resolution.
+#[test]
+fn a_fix_mint_on_an_unpublished_produced_head_binds_the_republish_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("up1"), NOW).unwrap());
+    // The accepted head h1 is published; the judged fix produced p2
+    // which the publish chain never carried.
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "up2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "up1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the unpublished head");
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    let pause = e.pause_reason.expect("the park records its reason");
+    assert!(
+        pause.contains("p2"),
+        "the attention names the unpublished head: {pause}"
+    );
+    let (intents, requests) = store
+        .transact(|tx| Ok((tx.action_intents()?, tx.pending_requests()?)))
+        .unwrap();
+    let push = intents
+        .iter()
+        .find(|i| {
+            matches!(&i.action, HostAction::PushRef { produced, .. } if produced.object == "p2")
+        })
+        .expect("the republish intent is bound at mint time");
+    match &push.action {
+        HostAction::PushRef { branch, .. } => {
+            assert_eq!(branch, &format!("work/{}", w.0));
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        requests.is_empty(),
+        "no fix request reaches dispatch while the head is unpublished"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::EffectResolution {
+            action_id: push.action_id.clone(),
+        }],
+        "the lane holds on the recorded effect's resolution, so a \
+         resume before it lands is refused instead of re-minting"
+    );
+    assert!(
+        store
+            .transact(|tx| Ok(tx.recovery_intents()?.iter().any(|i| {
+                i.execution_id.as_ref() == Some(&e1)
+                    && i.kind == "requeue"
+                    && i.state == RecoveryIntentState::Pending
+            })))
+            .unwrap(),
+        "the recorded requeue waits for the prerequisite"
+    );
+}
+
+/// The unpublished-head hold is scoped to the mints that would refuse
+/// `request.head_stale`: a fix without a live review origin — no
+/// judged round selects a `fix` disposition — binds mechanical or
+/// conflict evidence and mints without the produced-head check.
+#[test]
+fn a_fix_without_a_review_origin_still_mints_on_an_unpublished_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("up3"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "up4", &w, 2, "h1", FindingChoice::Dismiss),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "up3-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(
+        admitted.is_some(),
+        "a fix with no `fix` disposition never reaches the produced-head check"
+    );
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].role, InvocationRole::Fix);
+}
+
+/// Issue #589, Review arm: a lane/converge Review mint on an
+/// unpublished produced head parks on the republish the same way —
+/// the wire target check applies to every non-adopted Review.
+#[test]
+fn a_review_mint_on_an_unpublished_produced_head_binds_the_republish_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("up5"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    acknowledge_unpublished_produced(&store, &w, &e1, "up5-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Review);
+    assert!(admitted.is_none(), "the mint holds on the unpublished head");
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert!(
+        e.pause_reason.as_deref().is_some_and(|p| p.contains("p2")),
+        "the attention names the unpublished head"
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        intents.iter().any(|i| {
+            matches!(&i.action, HostAction::PushRef { produced, .. } if produced.object == "p2")
+        }),
+        "the republish intent is bound at mint time"
+    );
+}
+
+/// Record a `push_ref` intent for `produced` and deliver its definitive
+/// failure receipt — the durable state the #589 republish hold
+/// re-decides on. The receipt is the transport account's single
+/// charger.
+fn fail_push_ref(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    eid: &ExecutionId,
+    action_id: &str,
+    produced: &str,
+) {
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", work_id.0),
+                        produced: rev(produced),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    workloop_core::work::handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(eid.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: action_id.into(),
+                authenticated_actor: Some(publisher()),
+                status: HostActionStatus::Failed {
+                    reason: "declined".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn push_ref_intents(store: &SqliteStore) -> Vec<HostActionIntent> {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                .collect::<Vec<_>>())
+        })
+        .unwrap()
+}
+
+fn transport_retries_used(store: &SqliteStore, work_id: &WorkId) -> u32 {
+    store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .map(|u| u.transport_retries_used)
+        .unwrap_or(0)
+}
+
+/// Issue #589, transport account: one failed push is charged exactly
+/// once — at its receipt — no matter which state the owning Execution
+/// was in when the resolution landed. A re-issue the admission-side
+/// hold performs must never charge the same failure again, or the
+/// account exhausts at half the retries the policy granted.
+#[test]
+fn a_failed_push_is_charged_once_even_when_the_hold_reissues() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rc1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "rc2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "rc1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // The lane's first push resolves Failed while the Execution is
+    // queued: the receipt charges the account once; the `retry`
+    // schedule is the waiting lane's, so none is persisted here.
+    fail_push_ref(&store, &w, &e1, "act-f1", "p2");
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the receipt charges a failed effect resolved off the waiting lane"
+    );
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the unpublished head");
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the hold re-issues on the receipt's charge, never a second one"
+    );
+    let pushes = push_ref_intents(&store);
+    assert_eq!(pushes.len(), 2, "one republish intent is minted");
+    let minted = pushes
+        .iter()
+        .find(|i| i.status == HostActionStatus::Pending)
+        .expect("the republish intent is outstanding");
+
+    // That republish also resolves Failed while the Execution is parked
+    // on it: the receipt charges again — the second failed effect —
+    // and the requeue the park scheduled re-drives the admission.
+    let repush_id = minted.action_id.clone();
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: repush_id,
+                authenticated_actor: Some(publisher()),
+                status: HostActionStatus::Failed {
+                    reason: "declined".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        2,
+        "each failed effect costs the account exactly once"
+    );
+    fire_due_recovery(&store, NOW);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the resolved effect releases the parked lane back to the queue"
+    );
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the hold re-binds the republish");
+    assert_eq!(push_ref_intents(&store).len(), 3);
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        2,
+        "a re-driven admission must not charge the failure it re-issues"
+    );
+}
+
+/// Issue #589, retry backoff: a persisted `retry` intent owns the next
+/// republish — an admission re-driven while it backs off must neither
+/// mint a second push nor charge the account again. A `queued`
+/// Execution can never reach the `waiting`-only firing path, so once
+/// the backoff elapses the hold itself consumes the due intent and
+/// performs the re-issue it gated.
+#[test]
+fn a_resume_during_retry_backoff_defers_the_republish_to_the_scheduled_retry() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rb1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "rb2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "rb1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // The push fails while `waiting`: the receipt charges the account
+    // and persists the backoff `retry` intent in the same transaction.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    fail_push_ref(&store, &w, &e1, "act-f1", "p2");
+    let retry = store
+        .transact(|tx| {
+            Ok(tx
+                .recovery_intents()?
+                .into_iter()
+                .find(|i| i.kind == "retry" && i.state == RecoveryIntentState::Pending))
+        })
+        .unwrap()
+        .expect("the waiting receipt persists the scheduled retry");
+    assert!(retry.due_at_unix_seconds > NOW);
+
+    // Resume during the backoff: the queued admission sees the failed
+    // push but the persisted retry still owns the re-issue.
+    force_state(&store, &e1, ExecutionState::Queued);
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none());
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Queued,
+        "the hold defers — no mint, no park"
+    );
+    assert_eq!(
+        push_ref_intents(&store).len(),
+        1,
+        "no second push may queue behind the scheduled retry"
+    );
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the receipt's charge stands alone"
+    );
+    assert!(
+        store
+            .transact(|tx| Ok(
+                tx.recovery_intents()?
+                    .iter()
+                    .any(|i| i.intent_id == retry.intent_id
+                        && i.state == RecoveryIntentState::Pending)
+            ))
+            .unwrap(),
+        "the scheduled retry still owns the re-issue"
+    );
+
+    // Once the backoff elapses, the queued admission performs the gated
+    // re-issue itself — `consumed` recorded before the minted effect.
+    let admitted = store
+        .transact(|tx| {
+            workloop_core::work::admit_queued(tx, &config, &e1, retry.due_at_unix_seconds + 5)
+        })
+        .unwrap();
+    assert!(admitted.is_none(), "the mint holds on the recorded effect");
+    let pushes = push_ref_intents(&store);
+    assert_eq!(pushes.len(), 2, "exactly one push owns the failure");
+    let repush = pushes
+        .iter()
+        .find(|i| i.status == HostActionStatus::Pending)
+        .expect("the republish intent is minted once the backoff elapsed");
+    assert!(
+        store
+            .transact(|tx| Ok(tx.recovery_intents()?.iter().any(|i| i.intent_id
+                == retry.intent_id
+                && i.state == RecoveryIntentState::Consumed)))
+            .unwrap(),
+        "the gated intent is consumed by the re-issue it scheduled"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::EffectResolution {
+            action_id: repush.action_id.clone(),
+        }]
+    );
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the failure was charged by its receipt — the re-issue adds none"
+    );
+}
+
+/// Issue #589, re-issue ordering: a failed `latest_push` may re-issue
+/// only while no effect is outstanding — the same `outstanding` gate
+/// `maybe_publish` applies on the `waiting` lane. An unrelated in-flight
+/// write (or an older attempt still `pending`) must park the admission
+/// on its resolution instead of queuing a republish behind it.
+#[test]
+fn the_republish_hold_holds_while_another_effect_is_outstanding() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("os1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "os2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "os1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+    fail_push_ref(&store, &w, &e1, "act-f1", "p2");
+
+    // A second, unrelated effect is still in flight: the hold must not
+    // queue a republish behind it.
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-pending".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", w.0),
+                        target_branch: "main".into(),
+                        title: "seed".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::EffectResolution {
+            action_id: "act-pending".into(),
+        }],
+        "the lane holds on the outstanding effect's resolution"
+    );
+    assert_eq!(
+        push_ref_intents(&store).len(),
+        1,
+        "no republish queues behind the outstanding effect"
+    );
+    assert_eq!(transport_retries_used(&store, &w), 1);
+}
+
+/// Issue #589, transport bound parity: the hold's exhaustion threshold
+/// is the same `>` the publish lane's `maybe_publish` and the retry
+/// firing apply — at `== max` the account still permits the re-issue;
+/// past it the park names the unpublished head for an operator.
+#[test]
+fn the_republish_hold_parks_at_the_same_threshold_the_publish_lane_uses() {
+    for (used, expects_mint) in [(3, true), (4, false)] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = config();
+        let (w, e1) =
+            accepted_with_execution(&handle_command(&store, &config, &submit("tb1"), NOW).unwrap());
+        seed_change(&store, &w, "h1", NOW);
+        seal_review_digested(&store, &w, "h1", &["f1"]);
+        accepted(
+            &handle_command(
+                &store,
+                &config,
+                &judge_request(&store, "tb2", &w, 2, "h1", FindingChoice::Fix),
+                NOW,
+            )
+            .unwrap(),
+        );
+        acknowledge_unpublished_produced(&store, &w, &e1, "tb1-fix", "p2");
+        authorize_push_ref(&store, &w, &e1);
+        // The durable counter as the receipts left it: `used` failed
+        // pushes already charged. A consumed retry row records that the
+        // latest failure's receipt already ran its backoff lane.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+                usage.transport_retries_used = used;
+                tx.apply(&Effect::UpdateWorkUsage { usage })?;
+                let created_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertHostActionIntent {
+                    intent: HostActionIntent {
+                        action_id: "act-f1".into(),
+                        work_id: w.clone(),
+                        host: host(),
+                        repository: repo(),
+                        role: ActorRole::Publication,
+                        actor: publisher(),
+                        action: HostAction::PushRef {
+                            branch: format!("work/{}", w.0),
+                            produced: rev("p2"),
+                            expected_prior: None,
+                        },
+                        payload_digest: "test".into(),
+                        status: HostActionStatus::Failed {
+                            reason: "declined".into(),
+                        },
+                        authenticated_actor: None,
+                        effects: vec![],
+                        created_seq,
+                    },
+                })
+            })
+            .unwrap();
+
+        let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+        assert!(admitted.is_none());
+        let pushes = push_ref_intents(&store);
+        let e = read_execution(&store, &e1);
+        if expects_mint {
+            assert_eq!(
+                pushes.len(),
+                2,
+                "at `== max` the account still permits the re-issue"
+            );
+            assert!(
+                e.repair_prerequisites
+                    .iter()
+                    .any(|p| matches!(p, RepairPrerequisite::EffectResolution { .. })),
+                "the lane holds on the minted effect's resolution"
+            );
+        } else {
+            assert_eq!(pushes.len(), 1, "past `max` no further push mints");
+            assert_eq!(e.state, ExecutionState::Paused);
+            assert_eq!(
+                e.repair_prerequisites,
+                vec![RepairPrerequisite::OperatorDecision],
+                "exhaustion parks on the named operator attention"
+            );
+            assert!(
+                e.pause_reason.as_deref().is_some_and(|p| p.contains("p2")),
+                "the attention names the unpublished head"
+            );
+        }
+    }
+}
+
 /// A v2 producing Invocation whose finish lands before the handoff
 /// drive writes its row records no push intent: an empty row set at
 /// that moment is the pending window between finish and the drive,

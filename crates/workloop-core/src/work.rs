@@ -3114,6 +3114,28 @@ pub fn admit_queued_role(
         );
     }
 
+    // The produced commit a follow-on request's diff-target check
+    // binds must be the accepted head: when the newest acknowledged
+    // handoff's produced commit never landed — the publish chain was
+    // skipped or is still in flight — a review-origin Fix or a
+    // lane/converge Review mint would refuse `request.head_stale`
+    // and every `resume` would re-mint the identical refusal (#589).
+    // Bind the produced commit to its publish intent — the same
+    // republish mechanics the `waiting` chain drives — and hold the
+    // mint on the recorded effect's resolution, or park on a named
+    // attention identifying the unpublished head and the required
+    // operator action.
+    if let Some(produced_object) = unpublished_produced_head(tx, &work, &execution, &role)? {
+        return unpublished_produced_hold(
+            tx,
+            config,
+            &work,
+            &execution,
+            &produced_object,
+            now_unix_seconds,
+        );
+    }
+
     // The judgment gate binds the exact sealed target: a judgment recorded
     // while this Execution waited must not authorize a writer after the
     // target moves. The gate fails closed whenever the latest sealed round
@@ -3321,6 +3343,321 @@ pub fn admit_queued_role(
         execution_id: execution_id.clone(),
     })?;
     Ok(Some(next))
+}
+
+/// The produced commit the workspace pins that never reached the
+/// accepted head — but only when the queued role's mint would refuse
+/// `request.head_stale` on it (#589). `None` when no acknowledged
+/// handoff names a produced commit, when no accepted target exists
+/// yet, or when the accepted head already matches — and `None` for
+/// every mint that binds no produced-head check: a conflict-repair
+/// Fix compares its recorded pair to the produced commit, never to
+/// the accepted head; a mechanical-evidence Fix and an InvariantCheck
+/// carry no diff target; a review-arm-adopted Review binds the
+/// adopted wire target, which skips the produced-head check by
+/// construction (#311/D2).
+fn unpublished_produced_head(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+    role: &InvocationRole,
+) -> Result<Option<String>, StoreError> {
+    let Some(produced) = latest_acknowledged_handoff(tx, &work.id)?.and_then(|h| h.produced) else {
+        return Ok(None);
+    };
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    if target.head.object == produced {
+        return Ok(None);
+    }
+    match role {
+        InvocationRole::Review if work.provenance != WorkProvenance::Adopted => Ok(Some(produced)),
+        InvocationRole::Fix => {
+            if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("conflict_repair")
+            {
+                return Ok(None);
+            }
+            Ok(review_origin_live(tx, &work.id, &target)?.then_some(produced))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a Fix mint would bind the review origin: the current
+/// target's latest sealed round carries a judgment over exactly its
+/// sealed occurrence set with at least one `fix` disposition naming a
+/// digest-carrying occurrence — the `judged_round`/`findings`
+/// resolution the request builder applies. Only that origin calls
+/// the produced-head check; a conflict repair or mechanical-evidence
+/// fix mints without it.
+fn review_origin_live(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(round) = latest_round_for_target(tx, work_id, target)? else {
+        return Ok(false);
+    };
+    let Some(judgment) = tx.judgment_for_round(&round.id)? else {
+        return Ok(false);
+    };
+    if judgment.set_digest != round.set_digest {
+        return Ok(false);
+    }
+    let fix_decisions: Vec<&str> = judgment
+        .decisions
+        .iter()
+        .filter(|d| d.choice == FindingChoice::Fix)
+        .map(|d| d.occurrence_id.as_str())
+        .collect();
+    if fix_decisions.is_empty() {
+        return Ok(false);
+    }
+    let occurrences = tx.occurrences(&round.id)?;
+    Ok(fix_decisions.iter().any(|id| {
+        occurrences
+            .iter()
+            .any(|o| o.id == *id && o.content_digest.is_some())
+    }))
+}
+
+/// Hold the follow-on mint when the produced commit the workspace
+/// pins never reached the accepted head. The publish intent is bound
+/// here — the same republish mechanics `maybe_publish` drives for the
+/// `waiting` lane — and the Execution parks `paused` on the recorded
+/// effect's resolution, so a `resume` before it lands is refused by
+/// the unmet prerequisite instead of re-minting the identical
+/// `request.head_stale` refusal (#589). When no write path can carry
+/// the publish — an adopted (review-only) Work that mints no
+/// host-write intents, a terminally refused or unsupported push, or
+/// a publish already applied whose head observation has not landed —
+/// the park is an operator hold whose reason names the unpublished
+/// head, its branch, and the required action.
+fn unpublished_produced_hold(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    produced_object: &str,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
+    let branch = work
+        .change_binding
+        .as_ref()
+        .map(|b| b.source_branch.clone())
+        .unwrap_or_else(|| format!("work/{}", work.id.0));
+    let intents = tx.action_intents()?;
+    let work_intents: Vec<&HostActionIntent> =
+        intents.iter().filter(|i| i.work_id == work.id).collect();
+    let produced =
+        CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
+            .map_err(|e| StoreError::Internal { detail: e })?;
+    let park = |tx: &mut dyn TxView,
+                detail: String,
+                prerequisites: Vec<RepairPrerequisite>|
+     -> Result<Option<Execution>, StoreError> {
+        let paused = pause_for_repair(
+            tx,
+            execution,
+            "unpublished_produced_head",
+            &detail,
+            prerequisites,
+            now_unix_seconds,
+        )?;
+        // A `waiting` admission parks through `stopping` first; with
+        // every writer resolved the recorded pause settles
+        // immediately — the same writer-stop proof the other repair
+        // pauses apply.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+            && !tx
+                .invocations_for_execution(&execution.id)?
+                .iter()
+                .any(|i| i.state.is_unresolved_writer())
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        Ok(paused)
+    };
+    // The newest push attempt for this produced commit decides the
+    // hold: a live attempt is the publish in flight, an applied one
+    // waits only on the head observation, a failed one re-issues
+    // while the transport account holds — the same verdict handling
+    // the `waiting` publish stage applies.
+    if let Some(latest_push) = work_intents.iter().rfind(|i| {
+        matches!(
+            &i.action,
+            HostAction::PushRef { produced: p, .. } if *p == produced
+        )
+    }) {
+        match &latest_push.status {
+            HostActionStatus::Pending | HostActionStatus::Unknown { .. } => {
+                return park(
+                    tx,
+                    format!(
+                        "produced commit {produced_object} never reached the accepted head; \
+                         publish intent {} is outstanding — the lane holds on its resolution",
+                        latest_push.action_id
+                    ),
+                    vec![RepairPrerequisite::EffectResolution {
+                        action_id: latest_push.action_id.clone(),
+                    }],
+                );
+            }
+            HostActionStatus::Applied => {
+                return park(
+                    tx,
+                    format!(
+                        "produced commit {produced_object} was published to {branch} but the \
+                         accepted head has not observed it; resume once the head observation \
+                         names {produced_object}"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                );
+            }
+            HostActionStatus::Failed { reason } => {
+                if is_authorization_verdict(reason) {
+                    return park(
+                        tx,
+                        format!(
+                            "produced commit {produced_object} is unpublished: the republish \
+                             push to {branch} was refused ({reason}); publish \
+                             {produced_object} to {branch} manually, then resume once the \
+                             head observation lands"
+                        ),
+                        vec![RepairPrerequisite::OperatorDecision],
+                    );
+                }
+                // A persisted `retry` intent owns this failure's
+                // re-issue while its backoff runs: minting here would
+                // queue a second push behind the scheduled one — the
+                // same refusal `maybe_publish` applies on the `waiting`
+                // lane. A `waiting` Execution simply holds for the
+                // scheduled firing; a `queued` admission can never
+                // reach that `waiting`-only path, so once the backoff
+                // elapses the hold consumes the intent and performs the
+                // re-issue it gated — `consumed` recorded before the
+                // action, the firing path's own ordering.
+                let retry = tx
+                    .recovery_intents()?
+                    .into_iter()
+                    .filter(|i| {
+                        i.execution_id.as_ref() == Some(&execution.id)
+                            && i.state == RecoveryIntentState::Pending
+                            && i.kind == "retry"
+                    })
+                    .min_by_key(|i| i.due_at_unix_seconds);
+                if let Some(retry) = retry {
+                    if execution.state == ExecutionState::Waiting
+                        || retry.due_at_unix_seconds > now_unix_seconds
+                    {
+                        tx.apply(&Effect::RecordDeferral {
+                            execution_id: execution.id.clone(),
+                            reason: "retry_backoff".into(),
+                            diagnostic: format!(
+                                "republish of {produced_object} defers to the persisted \
+                                 retry intent {} until {}",
+                                retry.intent_id, retry.due_at_unix_seconds
+                            ),
+                        })?;
+                        return Ok(None);
+                    }
+                    consume_intent(tx, &retry.intent_id)?;
+                }
+                // The receipt already charged this failure — the gate
+                // reads the durable counter exactly as it was left, on
+                // the same `>` threshold `maybe_publish` and the retry
+                // firing apply, so `== max` still permits the re-issue.
+                let usage = tx
+                    .work_usage(&work.id)?
+                    .unwrap_or_else(|| WorkUsage::new(&work.id));
+                if usage.transport_retries_used > work.policy.transport_max_retries {
+                    return park(
+                        tx,
+                        format!(
+                            "produced commit {produced_object} is unpublished: the republish \
+                             push to {branch} keeps failing ({reason}); publish \
+                             {produced_object} to {branch} manually, then resume once the \
+                             head observation lands"
+                        ),
+                        vec![RepairPrerequisite::OperatorDecision],
+                    );
+                }
+            }
+            HostActionStatus::Unsupported { reason } => {
+                return park(
+                    tx,
+                    format!(
+                        "produced commit {produced_object} is unpublished: push_ref is \
+                         outside the host's capability map ({reason}); publish \
+                         {produced_object} to {branch} manually, then resume once the \
+                         head observation lands"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                );
+            }
+            _ => {}
+        }
+    } else if work.provenance == WorkProvenance::Adopted {
+        // A review-arm-adopted Work mints no host-write intents
+        // (review-arming.md §9): the produced head can only reach the
+        // accepted head out-of-band.
+        return park(
+            tx,
+            format!(
+                "produced commit {produced_object} is unpublished and an adopted \
+                 (review-only) Work mints no host-write intents; publish \
+                 {produced_object} to {branch} out-of-band, then resume once the head \
+                 observation names it"
+            ),
+            vec![RepairPrerequisite::OperatorDecision],
+        );
+    }
+    // Other unreconciled intents hold the stage the way `maybe_publish`
+    // holds: park on the newest one's resolution rather than queuing a
+    // second write behind it. The gate covers a failed `latest_push`
+    // too — an older attempt still in flight or another kind of
+    // outstanding effect blocks the re-issue just as it blocks the
+    // `waiting` lane's outstanding check.
+    if let Some(outstanding) = crate::projection::outstanding_actions(tx, &work.id)?
+        .into_iter()
+        .last()
+    {
+        return park(
+            tx,
+            format!(
+                "produced commit {produced_object} never reached the accepted head; \
+                 effect {outstanding} is outstanding — the lane holds on its \
+                 resolution"
+            ),
+            vec![RepairPrerequisite::EffectResolution {
+                action_id: outstanding,
+            }],
+        );
+    }
+    match mint_republish_push(tx, work, &work_intents, produced_object, execution)? {
+        Some(action_id) => park(
+            tx,
+            format!(
+                "produced commit {produced_object} never reached the accepted head; \
+                 republish intent {action_id} recorded for {branch} — the lane resumes \
+                 when the effect resolves"
+            ),
+            vec![RepairPrerequisite::EffectResolution { action_id }],
+        ),
+        None => park(
+            tx,
+            format!(
+                "produced commit {produced_object} is unpublished and push_ref is not \
+                 authorized; authorize the capability or publish {produced_object} to \
+                 {branch} out-of-band, then resume once the head observation lands"
+            ),
+            vec![RepairPrerequisite::Capability {
+                capability: HostCapability::PushRef,
+            }],
+        ),
+    }
 }
 
 /// The persisted wait for a transport retry attempt (1-indexed): the
@@ -3961,30 +4298,32 @@ fn assess(
                     expected_state: execution.state.clone(),
                 })?;
             }
-            if matches!(status, HostActionStatus::Failed { .. })
-                && execution.state == ExecutionState::Waiting
-            {
-                if let HostActionStatus::Failed { reason } = status
-                    && is_authorization_verdict(reason)
-                {
-                    // An authorization/eligibility verdict is terminal
-                    // for the intent: retrying cannot change the
-                    // outcome, so it never consumes the transport
-                    // account or re-issues. The verdict itself pauses
-                    // for an operator decision instead of degrading to
-                    // a generic transport exhaustion.
-                    pause_for_repair(
-                        tx,
-                        &execution,
-                        "effect_authorization_denied",
-                        "the stage effect was denied or the actor was ineligible; \
-                         human action required",
-                        vec![RepairPrerequisite::OperatorDecision],
-                        now_unix_seconds,
-                    )?;
+            if let HostActionStatus::Failed { reason } = status {
+                if is_authorization_verdict(reason) {
+                    if execution.state == ExecutionState::Waiting {
+                        // An authorization/eligibility verdict is terminal
+                        // for the intent: retrying cannot change the
+                        // outcome, so it never consumes the transport
+                        // account or re-issues. The verdict itself pauses
+                        // for an operator decision instead of degrading to
+                        // a generic transport exhaustion.
+                        pause_for_repair(
+                            tx,
+                            &execution,
+                            "effect_authorization_denied",
+                            "the stage effect was denied or the actor was ineligible; \
+                             human action required",
+                            vec![RepairPrerequisite::OperatorDecision],
+                            now_unix_seconds,
+                        )?;
+                    }
                 } else {
-                    // A definite no-effect failure is safe to retry,
-                    // bounded by the Work's transport account.
+                    // A definite no-effect failure is charged once —
+                    // here, at its receipt — no matter which state the
+                    // owning Execution is in: a write resolved while the
+                    // Execution is parked or requeued consumed the same
+                    // transport attempt, and the republish hold reads
+                    // the durable counter exactly as receipts left it.
                     let work =
                         tx.work(&execution.work_id)?
                             .ok_or_else(|| StoreError::Internal {
@@ -3997,33 +4336,36 @@ fn assess(
                     let attempt = usage.transport_retries_used;
                     let over = attempt > work.policy.transport_max_retries;
                     tx.apply(&Effect::UpdateWorkUsage { usage })?;
-                    if over {
-                        pause_for_repair(
-                            tx,
-                            &execution,
-                            "transport_exhausted",
-                            "transport retry bound reached; human action required",
-                            vec![RepairPrerequisite::OperatorDecision],
-                            now_unix_seconds,
-                        )?;
-                    } else {
-                        // Persisted backoff: the retry intent is written
-                        // in this deciding transaction, before any
-                        // re-issue acts on it — `maybe_publish` defers
-                        // to the scheduled wait instead of re-issuing
-                        // immediately. The observed failure classifies to
-                        // its `recovery.*` budget key, which the intent
-                        // records as its evidence basis.
-                        if let Some(class) = classify_failure(&obs.fact) {
-                            schedule_recovery_intent(
+                    if execution.state == ExecutionState::Waiting {
+                        if over {
+                            pause_for_repair(
                                 tx,
-                                &work,
-                                Some(&execution.id),
-                                "retry",
-                                now_unix_seconds
-                                    + transport_backoff_seconds(&work.policy, attempt) as i64,
-                                class.budget_key(),
+                                &execution,
+                                "transport_exhausted",
+                                "transport retry bound reached; human action required",
+                                vec![RepairPrerequisite::OperatorDecision],
+                                now_unix_seconds,
                             )?;
+                        } else {
+                            // Persisted backoff: the retry intent is
+                            // written in this deciding transaction,
+                            // before any re-issue acts on it —
+                            // `maybe_publish` defers to the scheduled
+                            // wait instead of re-issuing immediately.
+                            // The observed failure classifies to its
+                            // `recovery.*` budget key, which the intent
+                            // records as its evidence basis.
+                            if let Some(class) = classify_failure(&obs.fact) {
+                                schedule_recovery_intent(
+                                    tx,
+                                    &work,
+                                    Some(&execution.id),
+                                    "retry",
+                                    now_unix_seconds
+                                        + transport_backoff_seconds(&work.policy, attempt) as i64,
+                                    class.budget_key(),
+                                )?;
+                            }
                         }
                     }
                 }
@@ -5935,85 +6277,8 @@ fn maybe_publish(
                 _ => {}
             }
         }
-        let produced =
-            CommitRevision::new(work.binding.repository.clone(), produced_object.clone())
-                .map_err(|e| StoreError::Internal { detail: e })?;
-        // The guard's expected prior is the freshest remote position
-        // this installation observed for the branch, ordered by
-        // (observed_unix_seconds, index) — the same ordering
-        // `current_target` applies to the same facts. A delayed older
-        // `BranchState` delivered after a newer applied read-back never
-        // moves the position backward; an explicit absent re-arms
-        // create, and a first publish expects an absent ref.
-        enum BranchPosition {
-            Unknown,
-            Absent,
-            At(CommitRevision),
-        }
-        let applied_pushes: std::collections::BTreeSet<&str> = work_intents
-            .iter()
-            .filter(|i| i.status == HostActionStatus::Applied)
-            .map(|i| i.action_id.as_str())
-            .collect();
-        let mut latest: Option<(i64, usize, BranchPosition)> = None;
-        for (index, o) in tx.observations_for_work(&work.id)?.iter().enumerate() {
-            let candidate = match &o.fact {
-                ObservationFact::BranchState {
-                    repository,
-                    branch: state_branch,
-                    state,
-                } if state_branch == &branch && repository == &work.binding.repository => {
-                    Some(match state {
-                        BranchState::At { revision } => BranchPosition::At(revision.clone()),
-                        BranchState::Absent => BranchPosition::Absent,
-                    })
-                }
-                ObservationFact::HostActionResult {
-                    action_id,
-                    status: HostActionStatus::Applied,
-                    effects,
-                    ..
-                } if applied_pushes.contains(action_id.as_str()) => effects.iter().find_map(|e| {
-                    if let NormalizedEffectFact::RefPublished {
-                        repository,
-                        branch: ref_branch,
-                        observed,
-                        ..
-                    } = e
-                        && ref_branch == &branch
-                        && repository == &work.binding.repository
-                    {
-                        Some(BranchPosition::At(observed.clone()))
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            };
-            if let Some(candidate) = candidate
-                && latest
-                    .as_ref()
-                    .is_none_or(|(t, i, _)| (*t, *i) < (o.observed_unix_seconds, index))
-            {
-                latest = Some((o.observed_unix_seconds, index, candidate));
-            }
-        }
-        let position = latest.map(|(_, _, p)| p).unwrap_or(BranchPosition::Unknown);
-        let expected_prior = match position {
-            BranchPosition::At(revision) => Some(revision),
-            BranchPosition::Absent | BranchPosition::Unknown => None,
-        };
-        return record_intent(
-            tx,
-            &work,
-            ActorRole::Publication,
-            HostAction::PushRef {
-                branch: branch.clone(),
-                produced,
-                expected_prior,
-            },
-            execution,
-        );
+        return mint_republish_push(tx, &work, &work_intents, &produced_object, execution)
+            .map(|_| ());
     }
     // An adopted Work's change request already exists — publication is
     // the pushed head on the source branch; no open stage is owed (#382).
@@ -6063,25 +6328,27 @@ fn maybe_publish(
         },
         execution,
     )
+    .map(|_| ())
 }
 
 /// Record one stage effect intent. The capability guard runs here — an
 /// effect is only authorized when the latest capability report holds
 /// the required capability; missing, denied, or unknown reports record
-/// nothing and the Execution keeps waiting.
+/// nothing and the Execution keeps waiting. Returns the recorded
+/// intent's action id, or `None` when the capability gate refused.
 fn record_intent(
     tx: &mut dyn TxView,
     work: &Work,
     role: ActorRole,
     action: HostAction,
     execution: &Execution,
-) -> Result<(), StoreError> {
+) -> Result<Option<String>, StoreError> {
     let capability = action_capability(&action);
     if !capability_held(tx, &work.binding.repository.host, &capability)? {
         // The capability is unconfirmed or denied: the effect is not
         // authorized. Keep waiting for a report (or a repair decision);
         // never record an unauthorized intent.
-        return Ok(());
+        return Ok(None);
     }
     let actor = work
         .binding
@@ -6092,9 +6359,10 @@ fn record_intent(
         .clone();
     let payload = serde_json::to_value(&action).unwrap_or_default();
     let seq = tx.alloc_seq()?;
+    let action_id = new_id("act");
     tx.apply(&Effect::InsertHostActionIntent {
         intent: HostActionIntent {
-            action_id: new_id("act"),
+            action_id: action_id.clone(),
             work_id: work.id.clone(),
             host: work.binding.repository.host.clone(),
             repository: work.binding.repository.clone(),
@@ -6113,7 +6381,142 @@ fn record_intent(
     tx.apply(&Effect::UpdateExecution {
         execution: next,
         expected_state: execution.state.clone(),
-    })
+    })?;
+    Ok(Some(action_id))
+}
+
+/// Mint the republish `push_ref` intent for `produced_object` — the
+/// stage-1 mechanics the publish chain drives: the branch is the
+/// adopted binding's source branch or `work/<id>`, and the guard's
+/// expected prior is the freshest remote position observed for it.
+/// Returns the recorded intent's action id, or `None` when the
+/// capability report does not authorize `push_ref`.
+fn mint_republish_push(
+    tx: &mut dyn TxView,
+    work: &Work,
+    work_intents: &[&HostActionIntent],
+    produced_object: &str,
+    execution: &Execution,
+) -> Result<Option<String>, StoreError> {
+    let branch = work
+        .change_binding
+        .as_ref()
+        .map(|b| b.source_branch.clone())
+        .unwrap_or_else(|| format!("work/{}", work.id.0));
+    let produced =
+        CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
+            .map_err(|e| StoreError::Internal { detail: e })?;
+    // The guard's expected prior is the freshest remote position
+    // this installation observed for the branch, ordered by
+    // (observed_unix_seconds, index) — the same ordering
+    // `current_target` applies to the same facts. A delayed older
+    // `BranchState` delivered after a newer applied read-back never
+    // moves the position backward; an explicit absent re-arms
+    // create, and a first publish expects an absent ref.
+    enum BranchPosition {
+        Unknown,
+        Absent,
+        At(CommitRevision),
+    }
+    let applied_pushes: std::collections::BTreeSet<&str> = work_intents
+        .iter()
+        .filter(|i| i.status == HostActionStatus::Applied)
+        .map(|i| i.action_id.as_str())
+        .collect();
+    let mut latest: Option<(i64, usize, BranchPosition)> = None;
+    for (index, o) in tx.observations_for_work(&work.id)?.iter().enumerate() {
+        let candidate = match &o.fact {
+            ObservationFact::BranchState {
+                repository,
+                branch: state_branch,
+                state,
+            } if state_branch == &branch && repository == &work.binding.repository => {
+                Some(match state {
+                    BranchState::At { revision } => BranchPosition::At(revision.clone()),
+                    BranchState::Absent => BranchPosition::Absent,
+                })
+            }
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Applied,
+                effects,
+                ..
+            } if applied_pushes.contains(action_id.as_str()) => effects.iter().find_map(|e| {
+                if let NormalizedEffectFact::RefPublished {
+                    repository,
+                    branch: ref_branch,
+                    observed,
+                    ..
+                } = e
+                    && ref_branch == &branch
+                    && repository == &work.binding.repository
+                {
+                    Some(BranchPosition::At(observed.clone()))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        if let Some(candidate) = candidate
+            && latest
+                .as_ref()
+                .is_none_or(|(t, i, _)| (*t, *i) < (o.observed_unix_seconds, index))
+        {
+            latest = Some((o.observed_unix_seconds, index, candidate));
+        }
+    }
+    let position = latest.map(|(_, _, p)| p).unwrap_or(BranchPosition::Unknown);
+    let expected_prior = match position {
+        BranchPosition::At(revision) => Some(revision),
+        BranchPosition::Absent | BranchPosition::Unknown => None,
+    };
+    record_intent(
+        tx,
+        work,
+        ActorRole::Publication,
+        HostAction::PushRef {
+            branch,
+            produced,
+            expected_prior,
+        },
+        execution,
+    )
+}
+
+/// The newest acknowledged artifact handoff for the Work — the
+/// produced artifact every follow-on role binds. `produced` and
+/// `manifest_digest` must both be recorded: an acknowledged row
+/// without them cannot name an exact artifact.
+pub fn latest_acknowledged_handoff(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<Option<ArtifactHandoff>, StoreError> {
+    let mut best: Option<ArtifactHandoff> = None;
+    for execution in tx.executions_for_work(work_id)? {
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            for required in &invocation.required_artifacts {
+                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+                let Some(row) = tx.artifact_handoff(&artifact_id)? else {
+                    continue;
+                };
+                if row.state != HandoffState::Acknowledged
+                    || row.work_id != *work_id
+                    || row.produced.is_none()
+                    || row.manifest_digest.is_none()
+                {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|b| row.recorded_seq > b.recorded_seq)
+                {
+                    best = Some(row);
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// The revision `push_ref` must publish for `invocation`: the produced
