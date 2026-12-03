@@ -45,6 +45,7 @@ v0.3 makes the Worker boundary executable: Workers launch through a versioned wi
 
 ## Proposals
 
+- [v0.8 Work Continuation](v0.8-work-continuation.md) — recover retained work after interruption and continue `ship` or `converge` work from the last usable stage.
 - [Read-only evidence history export for rui](proposal-rui-evidence-export.md). Proposed snapshot, history, and artifact API for an external local search index.
 - [rui evidence protocol v1](rui-evidence-v1.md). T1 wire types, generated schema, and synthetic fixtures. The runtime exporter and CLI remain future work.
 
