@@ -741,6 +741,16 @@ pub enum HostActionStatus {
     Unknown {
         reason: String,
     },
+    /// A lifecycle tombstone, never a host verdict: the intent's owning
+    /// Execution ended (or was superseded) before the intent was
+    /// attempted, so the write can never legitimately land — a dead
+    /// Execution owns no live effect. Retiring a `pending` intent is
+    /// the durable answer to the outbox reviving it under a later
+    /// Execution's identity; an `unknown` intent is never retired —
+    /// its possibly-landed effect stays reconcilable.
+    Retired {
+        reason: String,
+    },
 }
 
 /// How the observed ref relates to the produced revision.

@@ -480,3 +480,54 @@ fn fault_after_intent_persistence_leaves_the_pending_intent_durable() {
         .unwrap();
     assert_eq!(outstanding, vec![action_id]);
 }
+
+/// Regression (#576): a `pending` intent whose owning Execution is
+/// already terminal is a dead letter — the drain tombstones it rather
+/// than firing a dead Execution's write under whatever identity the
+/// latest Execution row carries.
+#[test]
+fn a_stranded_pending_intent_never_fires_under_a_dead_execution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "u33-stranded");
+    admit(&store, &eid);
+    let action_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    // The owning Execution is already terminal when the drain runs —
+    // the stranded durable row a pre-fix cancel left behind.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.expect("execution exists");
+            let expected_state = e.state.clone();
+            e.state = ExecutionState::Cancelled;
+            e.terminal_code = Some("cancelled".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state,
+            })
+        })
+        .unwrap();
+
+    let mut gh = FixtureGithub::new();
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    assert_eq!(
+        intent(&store, &action_id).status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the drain tombstones the dead Execution's write"
+    );
+    assert!(
+        gh.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the dead intent never reached the remote: {:?}",
+        gh.applied()
+    );
+    assert_eq!(gh.remote_head(&repo(), "work/w"), None);
+}

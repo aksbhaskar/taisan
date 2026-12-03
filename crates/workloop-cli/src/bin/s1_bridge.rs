@@ -28,7 +28,7 @@ use workloop_core::identity::{
     HostActorRef, HostCapability,
 };
 use workloop_core::observation::*;
-use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
+use workloop_core::store::{Effect, HostAction, HostActionIntent, Store, StoreError};
 use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
 use workloop_store::sqlite::SqliteStore;
 
@@ -1106,6 +1106,25 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
     let Some(execution) = execution else {
         return Ok(());
     };
+    // A `pending` intent whose owning Execution is already terminal is
+    // a dead letter — tombstone it; a dead Execution's write never
+    // fires under whatever identity the latest Execution row carries
+    // (#576).
+    if execution.state.is_terminal() {
+        ctx.store
+            .transact(|tx| {
+                tx.apply(&Effect::UpdateHostActionIntent {
+                    action_id: intent.action_id.clone(),
+                    status: HostActionStatus::Retired {
+                        reason: "execution_terminal".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     if !execution.allowed_effects.host_write {
         return Ok(());
     }

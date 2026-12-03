@@ -1738,8 +1738,10 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
             .any(|d| d.execution_id == e1 && d.reason == "outbox_reconciliation"),
         "no outbox-reconciliation deferral for an unattemptable intent"
     );
-    // The intent record itself is untouched: a denied permission is a
-    // deferral, not a verdict the supervisor may fabricate.
+    // The intent record itself is untouched by a verdict — but the
+    // terminal commit retires it: a dead Execution owns no live write,
+    // and a `pending` row left behind would fire under whatever
+    // Execution identity a later drain finds (#576).
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -1749,7 +1751,229 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
                 .map(|i| i.status))
         })
         .unwrap();
-    assert_eq!(status, Some(HostActionStatus::Pending));
+    assert_eq!(
+        status,
+        Some(HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        })
+    );
+}
+
+/// Regression (#576): a cancel commits the Execution's terminal record
+/// *and* retires the Work's `pending` host intents in the same commit.
+/// An unattempted write survives nothing once its owning Execution is
+/// dead — a `pending` row left behind fires under whatever Execution
+/// identity the next drain finds. An `unknown` intent is never
+/// retired: an effect that may have landed stays reconcilable
+/// (lifecycle.md rule 6).
+#[test]
+fn cancel_retires_pending_host_intents() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cx1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Paused);
+    for (action_id, status) in [
+        ("act-pending-owner", HostActionStatus::Pending),
+        (
+            "act-unknown-owner",
+            HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+        ),
+    ] {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", work_id.0),
+                        produced: rev("artifact-digest"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+    }
+
+    let cancel = req(
+        "cx2",
+        CommandBody::Cancel {
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            execution_id: Some(e1.clone()),
+        },
+    );
+    let d = handle_command(&store, &config(), &cancel, NOW).unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    let statuses = store.transact(|tx| tx.action_intents()).unwrap();
+    let pending = statuses
+        .iter()
+        .find(|i| i.action_id == "act-pending-owner")
+        .expect("the pending intent still exists");
+    assert_eq!(
+        pending.status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel's commit tombstones the unattempted write"
+    );
+    let unknown = statuses
+        .iter()
+        .find(|i| i.action_id == "act-unknown-owner")
+        .expect("the unknown intent still exists");
+    assert!(
+        matches!(unknown.status, HostActionStatus::Unknown { .. }),
+        "an in-flight effect stays reconcilable past the cancel"
+    );
+}
+
+/// Regression (#576): the direct terminal commit is not the only dead
+/// line — a cancel of a live Execution retires the unattempted write
+/// at the *decision*, so the drain can never fire it during the
+/// stopping window either.
+#[test]
+fn cancel_from_waiting_retires_pending_intents_at_the_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-waiting-owner".into(),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("artifact-digest"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Pending,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+
+    let cancel = req(
+        "cw2",
+        CommandBody::Cancel {
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            execution_id: Some(e1.clone()),
+        },
+    );
+    let d = handle_command(&store, &config(), &cancel, NOW).unwrap();
+    accepted(&d);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Stopping,
+        "a live Execution still settles through stopping"
+    );
+    let intent = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| i.action_id == "act-waiting-owner")
+        .expect("the intent still exists");
+    assert_eq!(
+        intent.status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel decision tombstones the write before the stop settles"
+    );
+}
+
+/// Regression (#576): a successor Execution inherits nothing from a
+/// dead lineage. A `pending` intent that outlived its owning Execution
+/// — the durable state a pre-fix cancel left behind — retires at the
+/// retry's commit, never fires under the new Execution's identity.
+#[test]
+fn a_successor_execution_inherits_no_dead_intents() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sx1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    // A stranded durable row: minted under e1, still `pending` after
+    // e1's terminal record committed.
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-stranded".into(),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("artifact-digest"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Pending,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+
+    let retry = req(
+        "sx2",
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            expected_execution_id: e1.clone(),
+        },
+    );
+    let d = handle_command(&store, &config(), &retry, NOW).unwrap();
+    accepted(&d);
+    let intent = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| i.action_id == "act-stranded")
+        .expect("the stranded intent still exists");
+    assert_eq!(
+        intent.status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the successor's commit retires the dead lineage's write"
+    );
 }
 
 #[test]

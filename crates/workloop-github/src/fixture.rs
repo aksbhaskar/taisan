@@ -2798,6 +2798,26 @@ impl FixtureGithub {
         let Some(execution) = execution else {
             return Ok(AttemptOutcome::Skipped("missing_execution"));
         };
+        // A `pending` intent whose owning Execution is already terminal
+        // is a dead letter: the drain's grant keys the Work's latest
+        // Execution, so firing it would land a dead Execution's write
+        // under whatever identity that row carries (#576). Tombstone
+        // the intent instead of skipping it — a stranded durable row
+        // stays dead forever, and the write is recorded, not silently
+        // dropped.
+        if execution.state.is_terminal() {
+            store.transact(|tx| {
+                tx.apply(&Effect::UpdateHostActionIntent {
+                    action_id: intent.action_id.clone(),
+                    status: HostActionStatus::Retired {
+                        reason: "execution_terminal".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                })
+            })?;
+            return Ok(AttemptOutcome::Attempted);
+        }
         if !execution.allowed_effects.host_write {
             return Ok(AttemptOutcome::Skipped("host_write_denied"));
         }
