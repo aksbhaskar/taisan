@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use workloop_core::command::FindingChoice;
 use workloop_core::domain::{
     ADOPTED_ARTIFACT_PREFIX, AdoptedArtifact, ArtifactHandoff, Execution, FindingOccurrence,
-    HandoffState, InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
-    VerificationOutcome, VerificationResult, Work, WorkId, WorkProvenance, issue_content_digest,
+    InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
+    VerificationOutcome, VerificationResult, Work, WorkProvenance, issue_content_digest,
 };
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
@@ -216,41 +216,6 @@ fn body_error_to_refusal(
         }
         BodyError::Fault(detail) => BuildError::Fault(detail),
     }
-}
-
-/// The newest acknowledged artifact handoff for the Work — the
-/// produced artifact every follow-on role binds. `produced` and
-/// `manifest_digest` must both be recorded: an acknowledged row
-/// without them cannot name an exact artifact.
-pub(crate) fn latest_acknowledged_handoff(
-    tx: &dyn ReadView,
-    work_id: &WorkId,
-) -> Result<Option<ArtifactHandoff>, StoreError> {
-    let mut best: Option<ArtifactHandoff> = None;
-    for execution in tx.executions_for_work(work_id)? {
-        for invocation in tx.invocations_for_execution(&execution.id)? {
-            for required in &invocation.required_artifacts {
-                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
-                let Some(row) = tx.artifact_handoff(&artifact_id)? else {
-                    continue;
-                };
-                if row.state != HandoffState::Acknowledged
-                    || row.work_id != *work_id
-                    || row.produced.is_none()
-                    || row.manifest_digest.is_none()
-                {
-                    continue;
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|b| row.recorded_seq > b.recorded_seq)
-                {
-                    best = Some(row);
-                }
-            }
-        }
-    }
-    Ok(best)
 }
 
 /// The produced artifact a follow-on role binds: an acknowledged
@@ -788,7 +753,7 @@ fn gather(
         InvocationRole::Fix | InvocationRole::InvariantCheck | InvocationRole::Review
     );
     let predecessor = if needs_predecessor {
-        match latest_acknowledged_handoff(tx, &work.id)? {
+        match workloop_core::work::latest_acknowledged_handoff(tx, &work.id)? {
             Some(handoff) => Some(Predecessor::Handoff(handoff)),
             // An adopted Work with no producing Invocation yet binds
             // the coordinator-recorded adopted head instead (#382).

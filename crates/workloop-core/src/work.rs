@@ -496,6 +496,48 @@ fn latest_head(tx: &dyn ReadView, work_id: &WorkId) -> Result<Option<CommitRevis
     Ok(current_target(tx, work_id)?.map(|t| t.head))
 }
 
+/// The newest acknowledged artifact handoff for the Work — the
+/// produced artifact every follow-on role binds. `produced` and
+/// `manifest_digest` must both be recorded: an acknowledged row
+/// without them cannot name an exact artifact. The scan is Work-wide
+/// — every Execution of the Work, not the caller's own — because the
+/// pin a fresh dispatch binds comes from whichever Execution's record
+/// produced it; a successor Execution continuing a preserved
+/// workspace inherits its predecessor's pin. Dispatch (`request_v2`)
+/// and the recovery requeue's staleness revalidation
+/// ([`stale_requeue_pin`]) share this one selection so the two can
+/// never disagree on what the bound pin is.
+pub fn latest_acknowledged_handoff(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<Option<ArtifactHandoff>, StoreError> {
+    let mut best: Option<ArtifactHandoff> = None;
+    for execution in tx.executions_for_work(work_id)? {
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            for required in &invocation.required_artifacts {
+                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+                let Some(row) = tx.artifact_handoff(&artifact_id)? else {
+                    continue;
+                };
+                if row.state != HandoffState::Acknowledged
+                    || row.work_id != *work_id
+                    || row.produced.is_none()
+                    || row.manifest_digest.is_none()
+                {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|b| row.recorded_seq > b.recorded_seq)
+                {
+                    best = Some(row);
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
 /// The change request and target branch a *verified* receipt opened
 /// for this Work: only an effect inside a `HostActionResult` whose
 /// `action_id` names a recorded intent reconciled to `applied` counts.
@@ -7500,6 +7542,38 @@ fn fire_due_intent_inner(
     }
 }
 
+/// Whether a `requeue` intent's bound pin still holds: the workspace
+/// checkout the Execution was paused on is preserved at the newest
+/// acknowledged handoff's `produced` commit — the same pin
+/// `verify_existing` compares `HEAD` to — while `current_target`
+/// records the change's head. The pin comes from
+/// [`latest_acknowledged_handoff`], the same Work-wide selection a
+/// fresh dispatch binds: a handoff a predecessor Execution produced
+/// still names the pin a successor Execution's preserved workspace
+/// sits at. `Some((pinned, recorded))` when they disagree: the
+/// observed head moved past the recorded pin, so the request a fire
+/// would mint binds a head the workspace was never at (#592). `None`
+/// while the durable record cannot name either side — no acknowledged
+/// produced handoff yet, or no opened change — where nothing durably
+/// proves the pin stale.
+fn stale_requeue_pin(
+    tx: &mut dyn TxView,
+    work: &Work,
+) -> Result<Option<(String, String)>, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    let Some(pinned) = latest_acknowledged_handoff(tx, &work.id)?.and_then(|row| row.produced)
+    else {
+        return Ok(None);
+    };
+    if pinned != target.head.object {
+        Ok(Some((pinned, target.head.object)))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Fire a due `requeue` intent: re-enter the same `paused` Execution
 /// through the queue when every recorded hold still allows it.
 fn fire_requeue_intent(
@@ -7618,6 +7692,45 @@ fn fire_requeue_intent(
             requeued: false,
             failed_terminal: true,
         });
+    }
+    // Every hold has passed: the fire is committed. Re-validate the
+    // bound pin last, at the point a doomed Invocation would be
+    // minted — the requeue's request gate (`verify_existing`) compares
+    // the preserved workspace's `HEAD` to the recorded pin. When the
+    // change's recorded head no longer equals the produced commit the
+    // workspace was left at, the minted invocation could only refuse
+    // `HEAD differs from the recorded pin` into the preserved
+    // workspace — the intent's validity window closed with the move
+    // (#592). Retire it here (the same tombstone `retire_intent`
+    // writes for terminal evidence) and leave a named decision the
+    // Attention derivation surfaces; the pause's own holds still own
+    // the Execution's resume.
+    if let Some((pinned, recorded)) = stale_requeue_pin(tx, &work)? {
+        retire_intent(tx, intent, "bound_pin_moved")?;
+        let usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        let seq = tx.alloc_seq()?;
+        tx.apply(&Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work.id.clone(),
+                execution_id: Some(execution.id.clone()),
+                classification: "requeue_pin_moved".into(),
+                signature: None,
+                prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                detail: format!(
+                    "the workspace's recorded pin {pinned} is no longer the \
+                     change's recorded head {recorded}; the pending requeue \
+                     intent {} was dropped instead of minting a doomed \
+                     invocation",
+                    intent.intent_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        })?;
+        return Ok(FireOutcome::Retired);
     }
     let (effects, _seq, _version) = paused_requeue_effects(tx, &work, execution, now)?;
     consume_intent(tx, &intent.intent_id)?;

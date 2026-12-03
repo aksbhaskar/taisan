@@ -459,6 +459,35 @@ fn attention_views(
             );
         }
     }
+    // A `requeue` recovery intent retired because the recorded head
+    // moved past the pin it was minted against (#592): the intent
+    // itself is tombstoned, so the decision ledger is the only record
+    // that the automatic recovery was dropped — the Execution stays
+    // paused on its original hold and nothing surfaces why the intent
+    // is gone without this derivation. The same scoping
+    // `conflict_unresolvable` uses applies: only decisions recorded
+    // under the current queueing describe the hold the operator still
+    // owes, and a resume re-stamps `enqueued_seq` to clear them.
+    if matches!(
+        execution.state,
+        ExecutionState::Paused | ExecutionState::Stopping
+    ) {
+        for decision in tx.recovery_decisions(work_id)? {
+            if decision.execution_id.as_ref() != Some(&execution.id)
+                || decision.classification != "requeue_pin_moved"
+                || decision.seq <= execution.enqueued_seq
+            {
+                continue;
+            }
+            push(
+                "requeue_pin_moved",
+                decision.id.clone(),
+                None,
+                "reconcile the moved recorded head, then resume or retire the Execution",
+                vec![decision.detail.clone()],
+            );
+        }
+    }
     // A remote-executor fence (contract §14, #378) is a recorded
     // decision too — the possibly-live writer keeps the Execution in
     // `stopping`, `uncertain`, or `paused` while the fence class holds
