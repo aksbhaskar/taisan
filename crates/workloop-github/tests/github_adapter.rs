@@ -2418,7 +2418,9 @@ fn review_findings_from_the_host_block_the_review_lane_until_dispositioned() {
         ExecutionState::Succeeded,
         "a finding-bearing review is never recorded as clean"
     );
-    assert_eq!(execution.state, ExecutionState::Stopping);
+    // Every writer is already resolved, so the findings pause settles
+    // straight to `paused` in the same pass (#574).
+    assert_eq!(execution.state, ExecutionState::Paused);
     assert_eq!(
         execution.pause_reason.as_deref(),
         Some("review findings require human disposition"),

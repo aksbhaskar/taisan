@@ -269,13 +269,17 @@ coverage scan ──(reconciler)───────────────┤
   `InvariantCheck`) — the contract change decided in D3.
 - **Lane-owned PR, bound Execution `paused`** — the arm records
   `next_role = Review` on the bound Execution durably, so the next
-  accepted `resume` dispatches the review before any other role. A
-  `paused` Execution is the case that matters most: a `review_findings`
-  pause waiting on a judgment that itself needs the sealed round the
-  arm produces. Setting `next_role` on a paused Execution changes what
-  the *next resume* runs — recorded, honest, and exactly the documented
-  meaning of the field. (A `queued` bound Execution is a live producer
-  by §2.3's definition — it will move the head — so the gate defers
+  accepted `resume` dispatches the review before any other role — with
+  one exception: a `fix` disposition recorded on the current round's
+  judgment outranks it at requeue. Dispatching the review first would
+  seal a round the fix's judgment never bound, staling the recorded
+  disposition into an endless review loop (#574). A `paused` Execution
+  is the case that matters most: a `review_findings` pause waiting on
+  a judgment that itself needs the sealed round the arm produces.
+  Setting `next_role` on a paused Execution changes what the *next
+  resume* runs — recorded, honest, and exactly the documented meaning
+  of the field. (A `queued` bound Execution is a live producer by
+  §2.3's definition — it will move the head — so the gate defers
   rather than pre-recording a role.)
 - **Lane-owned PR, bound Execution terminal** (post-merge/external push
   on a succeeded or failed Work) — a **successor Execution** carries

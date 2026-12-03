@@ -2416,6 +2416,436 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
 }
 
+// ---- Judgment-gate reachability (issues #573, #574) ----
+
+/// #573/G19: the judgment gate binds writers only. A judgment recorded
+/// for a superseded target keeps refusing writer admissions — but the
+/// armed Review is read-only evidence collection: it must still admit,
+/// because the round it produces is the only evidence a fresh judgment
+/// can bind. Gating it deadlocked the lane on the stale judgment with
+/// no in-band escape.
+#[test]
+fn an_armed_review_admission_survives_a_judgment_for_a_moved_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rg1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    force_state(&store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rg2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("rg3", &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The judged fix republished: the head moved while E1 queued.
+    seed_head(&store, &work_id, "h2", NOW + 10);
+
+    // A writer is still refused — the stale judgment authorizes nothing.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none(),
+                "a judgment for the old target cannot authorize a writer"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // The review arm's paused-vehicle path records the read-only role
+    // durably; the requeued Execution must admit it under the stale
+    // judgment — gating it starves the only escape route.
+    let mut seeded = read_execution(&store, &e1);
+    seeded.state = ExecutionState::Queued;
+    seeded.next_role = Some(InvocationRole::Review);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: seeded,
+            expected_state: ExecutionState::Paused,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30)?.is_some(),
+                "the read-only Review admits under a stale-target judgment"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review),
+        "the review request is minted"
+    );
+
+    // The admitted review produces the round for the moved head; with
+    // no judgment recorded on it, the lane pauses for disposition and
+    // the ordinary judge → release cycle frees it under the fix role.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the fresh undecided round pauses for judgment"
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rg4", &work_id, 5, "h2", FindingChoice::Fix),
+            NOW + 40,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("rg5", &work_id, 6, "h2"),
+            NOW + 40,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_some(),
+                "the current-target judgment admits the fix"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+}
+
+/// #574/G25: findings that land while a writer still runs reach the
+/// human-decision gate when the Execution settles into `waiting` — the
+/// gate is level-triggered on the sealed record, not edge-triggered on
+/// the review observation. Findings never pause a live writer.
+#[test]
+fn findings_recorded_while_running_pause_on_settle_into_waiting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("mw1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-mw1"),
+        }],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::ProcessState {
+        invocation_id: InvocationId("inv-mw1".into()),
+        process_identity: "1@1".into(),
+        state: ProcessStateFact::Running,
+        exit_code: None,
+    });
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Running);
+
+    // Findings land mid-run: the round seals but the live writer's own
+    // settle owns the state transition — never a mid-write pause.
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Running,
+        "findings recorded under a live writer do not pause it"
+    );
+
+    // The writer exits; settling into `waiting` reaches the gate —
+    // writers are resolved, so the recorded pause settles to `paused`
+    // in the same pass.
+    emit(ObservationFact::ProcessState {
+        invocation_id: InvocationId("inv-mw1".into()),
+        process_identity: "1@1".into(),
+        state: ProcessStateFact::Exited,
+        exit_code: Some(0),
+    });
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+
+    // The ordinary judgment cycle releases it under the judged role.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "mw2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("mw3", &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+}
+
+/// A `waiting` Execution whose current round already carries a recorded
+/// judgment releases straight back to `queued` under the judged role —
+/// writers are resolved by construction, so no `paused` detour is
+/// required — but a still-unresolved writer keeps the release ineligible.
+#[test]
+fn release_judgment_requeues_a_waiting_execution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rw1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rw2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+
+    // The wait-shape wedge: the Execution sits `waiting` holding its
+    // capacity slot, its producing writer already resolved.
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    let mut resolved = recorded_invocation(&e1, "inv-rw1");
+    resolved.state = InvocationState::Done;
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: resolved,
+        }],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    // A still-live writer may act — the release defers until it settles.
+    let mut live = recorded_invocation(&e1, "inv-rw2");
+    live.request_id = format!("{}:inv:1", e1.0);
+    apply_effects(&store, &[Effect::InsertInvocation { invocation: live }]);
+    let d = handle_command(
+        &store,
+        &config(),
+        &release_request("rw3", &work_id, 3, "h1"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let mut settled = recorded_invocation(&e1, "inv-rw2");
+    settled.request_id = format!("{}:inv:1", e1.0);
+    settled.state = InvocationState::Done;
+    apply_effects(
+        &store,
+        &[Effect::UpdateInvocation {
+            invocation: settled,
+            expected_state: InvocationState::Prepared,
+        }],
+    );
+
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("rw4", &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    assert_eq!(e.waiting_reason, None);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the requeue hands the wait-held slot back for re-admission"
+    );
+}
+
+/// A bare `resume` after a `fix` judgment requeues the judged role: the
+/// recorded disposition outranks even an arm-recorded `Review`, because
+/// dispatching the review first would seal a round the fix's judgment
+/// never bound — the review loop that starved adopted Works (#574).
+#[test]
+fn resume_requeues_the_judged_fix_role() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rs1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rs2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let mut seeded = read_execution(&store, &e1);
+    seeded.state = ExecutionState::Paused;
+    seeded.next_role = Some(InvocationRole::Review);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: seeded,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rs3",
+                CommandBody::Resume {
+                    work_id: work_id.clone(),
+                    expected_work_version: 3,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the recorded fix disposition routes the requeue"
+    );
+
+    // With no judgment on the current round, a recorded role survives:
+    // the wiring is a disposition lookup, never an overwrite.
+    let (work_id2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rs4"), NOW).unwrap());
+    let mut seeded = read_execution(&store, &e2);
+    seeded.state = ExecutionState::Paused;
+    seeded.next_role = Some(InvocationRole::Review);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: seeded,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rs5",
+                CommandBody::Resume {
+                    work_id: work_id2,
+                    expected_work_version: 1,
+                    execution_id: e2.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e2).next_role,
+        Some(InvocationRole::Review)
+    );
+}
+
+/// The sweep's level-triggered re-assessment reaches the findings gate
+/// for an Execution already parked `waiting` when the findings were
+/// recorded — the acceptance-DB wedge's self-heal path (#574).
+#[test]
+fn sweep_pauses_a_waiting_execution_with_undispositioned_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sw1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
 // ---- Converge round 2: recording the Invocation consumes its request ----
 
 fn pending_request_ids(store: &SqliteStore) -> Vec<String> {

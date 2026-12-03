@@ -1920,6 +1920,23 @@ fn paused_exhaustion_effects(
     Ok(Some((effects, seq, next_version)))
 }
 
+/// Whether the current diff target's latest sealed round carries a
+/// judgment with a `fix` disposition — the recorded continuation a
+/// requeue must honor ahead of any arm-recorded or default role. A
+/// judgment bound to a superseded round never routes: its
+/// authorization is spent.
+fn judgment_demands_fix(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreError> {
+    let Some(target) = current_target(tx, work_id)? else {
+        return Ok(false);
+    };
+    let Some(round) = latest_round_for_target(tx, work_id, &target)? else {
+        return Ok(false);
+    };
+    Ok(tx
+        .judgment_for_round(&round.id)?
+        .is_some_and(|j| j.decisions.iter().any(|d| d.choice == FindingChoice::Fix)))
+}
+
 /// Requeue a `paused` Execution back through the queue while retaining
 /// its reservations and charging the pause as human-decision waiting.
 /// Shared by `resume` and recovery-intent firing so an automatic requeue
@@ -1938,6 +1955,13 @@ fn paused_requeue_effects(
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
     next.paused_since_unix_seconds = None;
+    // A `fix` disposition on the current round's judgment wires the
+    // bounded fix account — the same continuation `release_judgment`
+    // records — so a bare `resume` cannot starve it back into an
+    // arm-recorded or default role (#574).
+    if judgment_demands_fix(tx, &work.id)? {
+        next.next_role = Some(InvocationRole::Fix);
+    }
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
@@ -2480,7 +2504,11 @@ fn decide_release_judgment(
     expected_head: &CommitRevision,
     now_unix_seconds: i64,
 ) -> Verdict {
-    // Releases the human gate: valid on a paused Execution, requeues it.
+    // Releases the human gate: valid on a `paused` or `waiting`
+    // Execution, requeues it `queued`. A `waiting` release requires the
+    // same writer-safety proof the pause settle does — every Invocation
+    // resolved — so a still-live writer keeps the release ineligible
+    // (#574).
     let work = match check_work(tx, work_id, expected_version)? {
         Ok(w) => w,
         Err(mut d) => {
@@ -2499,16 +2527,39 @@ fn decide_release_judgment(
             vec![],
         ));
     };
-    if execution.state != ExecutionState::Paused {
-        return Ok((
-            rejected_now(
-                tx,
-                RejectionCode::Ineligible,
-                Some(work_id.clone()),
-                vec!["release_judgment requires a paused Execution".into()],
-            ),
-            vec![],
-        ));
+    match execution.state {
+        ExecutionState::Paused => {}
+        ExecutionState::Waiting => {
+            let unresolved = tx
+                .invocations_for_execution(&execution.id)?
+                .iter()
+                .any(|i| i.state.is_unresolved_writer());
+            if unresolved {
+                return Ok((
+                    rejected_now(
+                        tx,
+                        RejectionCode::Ineligible,
+                        Some(work_id.clone()),
+                        vec![
+                            "release_judgment on a waiting Execution requires every writer resolved"
+                                .into(),
+                        ],
+                    ),
+                    vec![],
+                ));
+            }
+        }
+        _ => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(work_id.clone()),
+                    vec!["release_judgment requires a paused or waiting Execution".into()],
+                ),
+                vec![],
+            ));
+        }
     }
     // The gate releases only against a recorded judgment on the sealed
     // round for the caller's expected head — and that head must still be
@@ -2545,21 +2596,20 @@ fn decide_release_judgment(
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
     next.paused_since_unix_seconds = None;
+    next.waiting_reason = None;
     // `fix` dispositions route the next admission to the bounded fix
-    // account; terminal dispositions leave the normal Coding role. An
-    // arm-recorded `Review` survives: review-arming D3 dispatches the
-    // armed review on the next resume before any other role.
-    next.next_role = execution.next_role.clone().or_else(|| {
-        if judgment
-            .decisions
-            .iter()
-            .any(|d| d.choice == FindingChoice::Fix)
-        {
-            Some(InvocationRole::Fix)
-        } else {
-            None
-        }
-    });
+    // account; terminal dispositions leave the recorded or default
+    // role. The judged continuation outranks even an arm-recorded
+    // `Review`: dispatching the review first would seal a round this
+    // judgment never bound, staling the release it just authorized
+    // (#574).
+    if judgment
+        .decisions
+        .iter()
+        .any(|d| d.choice == FindingChoice::Fix)
+    {
+        next.next_role = Some(InvocationRole::Fix);
+    }
     let mut next_work = work.clone();
     next_work.version += 1;
     let mut effects = close_pause_effects(tx, &work, &execution, now_unix_seconds)?;
@@ -2569,8 +2619,15 @@ fn decide_release_judgment(
     });
     effects.push(Effect::UpdateExecution {
         execution: next,
-        expected_state: ExecutionState::Paused,
+        expected_state: execution.state.clone(),
     });
+    // `waiting` holds a capacity slot the requeued Execution no longer
+    // needs — admission re-claims one at dispatch.
+    if execution.state == ExecutionState::Waiting {
+        effects.push(Effect::ReleaseSlot {
+            execution_id: execution.id.clone(),
+        });
+    }
     effects.push(Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     });
@@ -2767,7 +2824,12 @@ pub fn admit_queued_role(
     // is not the judged round — a moved head, a moved target branch, or a
     // grown finding set all supersede the recorded judgment — or when the
     // judged round's target no longer matches the current diff target.
-    if let Some(judgment) = tx.latest_judgment(&work.id)?
+    // Only the writer roles consume that authorization: a Review or
+    // InvariantCheck admission produces the evidence the next judgment
+    // binds — gating it would deadlock the lane on the stale judgment it
+    // exists to supersede (#573).
+    if matches!(role, InvocationRole::Coding | InvocationRole::Fix)
+        && let Some(judgment) = tx.latest_judgment(&work.id)?
         && let Some(target) = current_target(tx, &work.id)?
     {
         let current = latest_round_for_target(tx, &work.id, &target)?
@@ -3719,32 +3781,11 @@ fn assess(
             Ok(())
         }
         ObservationFact::Review { .. } => {
-            // A fresh complete round with undecided occurrences pauses
-            // for human judgment. Only a round covering the current
-            // diff target counts — a stale-target review is recorded but
-            // cannot suspend the work.
-            if execution.state == ExecutionState::Waiting
-                && let Some(target) = current_target(tx, &execution.work_id)?
-                && let Some(round) = latest_round_for_target(tx, &execution.work_id, &target)?
-                && round.completeness == "complete"
-            {
-                let occurrences = tx.occurrences(&round.id)?;
-                let judged = tx.judgment_for_round(&round.id)?.is_some_and(|j| {
-                    j.decisions
-                        .iter()
-                        .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss))
-                });
-                if !occurrences.is_empty() && !judged {
-                    pause_for_repair(
-                        tx,
-                        &execution,
-                        "review_findings",
-                        "review findings require human disposition",
-                        vec![RepairPrerequisite::OperatorDecision],
-                        now_unix_seconds,
-                    )?;
-                }
-            }
+            // The findings pause is level-triggered: `assess_completion`
+            // below pauses a `waiting` Execution whose sealed
+            // current-target round still lacks a recorded judgment —
+            // whether the review landed while `waiting` or while a
+            // writer still ran (#574).
             Ok(())
         }
         ObservationFact::Check { .. } => assess_check_failure(tx, &execution, now_unix_seconds),
@@ -3765,7 +3806,7 @@ fn assess(
     let Some(current) = tx.execution(&execution.id)? else {
         return Ok(());
     };
-    assess_completion(tx, &current)
+    assess_completion(tx, config, &current, now_unix_seconds)
 }
 
 /// Decide one mergeability observation: a required-window conflict mints
@@ -6098,7 +6139,12 @@ fn assessment_unproven_items(
 /// checks passing on the current target, the enabled lanes satisfied by
 /// their exact evidence, and no unresolved writer, gate, or outgoing
 /// action. Evidence references are typed and nonempty.
-fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), StoreError> {
+fn assess_completion(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
     if execution.state != ExecutionState::Waiting {
         return Ok(());
     }
@@ -6159,6 +6205,39 @@ fn assess_completion(tx: &mut dyn TxView, execution: &Execution) -> Result<(), S
             return Ok(());
         }
         return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+    }
+    // The human-judgment gate is level-triggered: a sealed complete
+    // round on the current target whose occurrences carry no recorded
+    // judgment pauses the Execution for human disposition. Findings
+    // that landed while a writer still ran reach the gate here — this
+    // pass runs on every observation tail and every timed sweep, so
+    // the trigger is the durable record, never the review event (#574).
+    // A round carrying any recorded judgment is dispositioned: its
+    // continuation belongs to `release_judgment`, not to a second
+    // pause.
+    if let Some(target) = current_target(tx, &execution.work_id)?
+        && let Some(round) = latest_round_for_target(tx, &execution.work_id, &target)?
+        && round.completeness == "complete"
+        && !tx.occurrences(&round.id)?.is_empty()
+        && tx.judgment_for_round(&round.id)?.is_none()
+    {
+        pause_for_repair(
+            tx,
+            execution,
+            "review_findings",
+            "review findings require human disposition",
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        // Every writer is already resolved (the check at the top of
+        // this pass), so the recorded pause settles immediately — the
+        // same writer-stop proof the invariant lane gates apply.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(());
     }
     let work = tx
         .work(&execution.work_id)?
@@ -6826,7 +6905,7 @@ fn sweep_one(
         // lane now belongs to the new check's evidence, not to this
         // pass's re-assessment.
         if execution.state == ExecutionState::Waiting {
-            assess_completion(tx, &execution)?;
+            assess_completion(tx, config, &execution, now_unix_seconds)?;
             match tx.execution(&execution.id)?.map(|e| e.state) {
                 Some(ExecutionState::Succeeded) => return Ok(SweepOutcome::Completed),
                 Some(ExecutionState::Failed) => return Ok(SweepOutcome::TerminalFailure),
