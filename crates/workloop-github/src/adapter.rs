@@ -83,8 +83,8 @@ enum ProbeCredential {
 }
 use crate::fixture::{
     AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, SkippedIntent,
-    SourceRefreshReport, clear_outbox_hold, declared_sources, hold_deferred_outbox,
-    latest_recorded_head, latest_recorded_issue, latest_recorded_merge,
+    SourceRefreshReport, change_currently_closed, clear_outbox_hold, declared_sources,
+    hold_deferred_outbox, latest_recorded_head, latest_recorded_issue, latest_recorded_merge,
     latest_recorded_merge_check, latest_recorded_mergeability, record_outbox_hold,
     recorded_change_pairs,
 };
@@ -1012,6 +1012,41 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 );
             }
         };
+        // A pull the host closed without merge is dead history for the
+        // lane: record the close so the bound open stage's satisfaction
+        // re-derives from live evidence (#578). A merged pull is the
+        // landed terminal the merge pass owns — never a close — and an
+        // open pull is the live lane the rest of this refresh reads.
+        if pull.state == PullState::Closed && !pull.merged {
+            self.poll_ingest(
+                store,
+                config,
+                Observation {
+                    delivery: Some(DeliveryId {
+                        scope: DeliveryScope::Host {
+                            host: change.repository.host.clone(),
+                        },
+                        source: "github.poll".into(),
+                        event_id: format!(
+                            "closed:{}:{}:{change}#{epoch}",
+                            work_id.0.as_str(),
+                            execution_id
+                                .as_ref()
+                                .map(|id| id.0.as_str())
+                                .unwrap_or("none"),
+                        ),
+                    }),
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: execution_id.clone(),
+                    fact: ObservationFact::ChangeClosed {
+                        change: change.clone(),
+                    },
+                    observed_unix_seconds: now_unix_seconds,
+                },
+                now_unix_seconds,
+            )?;
+            return Ok(());
+        }
         let head = CommitRevision::new(change.repository.clone(), pull.head_sha)
             .map_err(|detail| StoreError::Internal { detail })?;
         let work_label = work_id.0.as_str();
@@ -1886,6 +1921,35 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }
                     };
                     if !pull.merged {
+                        // A closed-unmerged pull retires the bound open
+                        // stage the same way the bound-change refresh
+                        // reports it (#578). The durable check record
+                        // still advances the ordering key.
+                        if pull.state == PullState::Closed {
+                            self.poll_ingest(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: Some(DeliveryId {
+                                        scope: DeliveryScope::Host {
+                                            host: change.repository.host.clone(),
+                                        },
+                                        source: "github.merge".into(),
+                                        event_id: format!(
+                                            "merge-closed:{}:{change}#{check_epoch}",
+                                            work_id.0.as_str(),
+                                        ),
+                                    }),
+                                    subject_work_id: Some(work_id.clone()),
+                                    subject_execution_id: None,
+                                    fact: ObservationFact::ChangeClosed {
+                                        change: change.clone(),
+                                    },
+                                    observed_unix_seconds: now,
+                                },
+                                now,
+                            )?;
+                        }
                         // The durable check record is the ordering key
                         // the next pass sorts on; without it the same
                         // leading pairs would be re-read every pass and
@@ -4189,6 +4253,14 @@ fn poll_fact_is_new(
                     if r == repository && b == branch)
             });
             Ok(!latest.is_some_and(same))
+        }
+        // Lifecycle dedupe is work-scoped, never execution-scoped: a
+        // close re-reported after a reopen is new evidence, while a
+        // steady closed pull emits once. The live-head reads the
+        // reopen carries may ride another execution's refresh, so the
+        // check scans every observation for the work (#578).
+        ObservationFact::ChangeClosed { change } => {
+            Ok(!change_currently_closed(store, work_id, change)?)
         }
         ObservationFact::HostRead { subject, .. } => {
             let latest = observations.iter().rev().find(

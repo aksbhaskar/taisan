@@ -555,6 +555,108 @@ pub(crate) fn applied_opened_change(
     Ok(change)
 }
 
+/// Whether the newest lifecycle evidence for one change request is a
+/// host-reported close: a `ChangeClosed` recorded after the latest
+/// live-head or merge evidence retires the applied open stage. A
+/// reopened change reports a fresh `ChangeHead` and re-satisfies; a
+/// merged change is the landed terminal — never a close to retire.
+/// Ordered by `(observed_unix_seconds, index)` — the latest-wins rule
+/// every recorded-fact gate uses.
+fn change_currently_closed(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    let mut live: Option<(i64, usize)> = None;
+    let mut closed: Option<(i64, usize)> = None;
+    for (index, o) in tx.observations_for_work(work_id)?.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. }
+            | ObservationFact::ChangeMerged { change: c, .. }
+                if c == change =>
+            {
+                live = Some((o.observed_unix_seconds, index));
+            }
+            ObservationFact::ChangeClosed { change: c } if c == change => {
+                closed = Some((o.observed_unix_seconds, index));
+            }
+            _ => {}
+        }
+    }
+    Ok(closed.is_some_and(|closed| live.is_none_or(|live| live < closed)))
+}
+
+/// Whether an applied `open_change_request` still names a live
+/// change request: the applied receipt is durable history — never
+/// falsified — but satisfaction re-derives from the newest lifecycle
+/// evidence. A bound change the host closed without merge can never
+/// carry the diff, so the stage re-mints a fresh open rather than
+/// watching the dead request forever (#578). The publication gate and
+/// the completion gate share this so they can never drift apart.
+fn open_change_stage_live(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreError> {
+    let Some((change, _)) = applied_opened_change(tx, work_id)? else {
+        return Ok(false);
+    };
+    Ok(!change_currently_closed(tx, work_id, &change)?)
+}
+
+/// Whether the producing Invocation's evidence settled terminally
+/// empty: every durable produce record reached `Invalid` on the
+/// `nothing_produced` verdict — the writer exited cleanly having
+/// produced no revision. The remote form is the bound request's
+/// collection row; the local form is one handoff row per required
+/// artifact, all settled the same way. A row still in flight, a row
+/// absent in the pending window, or a verdict on any other reason is
+/// not this wedge.
+fn settled_empty_produce(tx: &dyn ReadView, invocation: &Invocation) -> Result<bool, StoreError> {
+    if let Some(collection) = tx.executor_collection(&invocation.request_id)? {
+        return Ok(
+            collection.state == crate::executor::ExecutorCollectionState::Invalid
+                && collection.invalid_reason.as_deref() == Some("nothing_produced"),
+        );
+    }
+    if invocation.required_artifacts.is_empty() {
+        return Ok(false);
+    }
+    for required in &invocation.required_artifacts {
+        let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+        let settled_empty = tx.artifact_handoff(&artifact_id)?.is_some_and(|row| {
+            row.state == HandoffState::Invalid
+                && row.invalid_reason.as_deref() == Some("nothing_produced")
+        });
+        if !settled_empty {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Re-drive an Invocation that produced nothing: the Execution moves
+/// back to `queued` under the same role and admission is the single
+/// request-creation seam — the invocation and fix budgets, the
+/// source, spec, and judgment gates all re-evaluate there and name
+/// the terminal or attention outcome when an account is spent (#577).
+fn requeue_empty_produce(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    role: &InvocationRole,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let seq = tx.alloc_seq()?;
+    let mut next = execution.clone();
+    next.state = ExecutionState::Queued;
+    next.enqueued_seq = seq;
+    next.waiting_reason = None;
+    next.next_role = Some(role.clone());
+    tx.apply(&Effect::UpdateExecution {
+        execution: next,
+        expected_state: execution.state.clone(),
+    })?;
+    admit_queued_role(tx, config, &execution.id, role.clone(), now_unix_seconds)?;
+    Ok(())
+}
+
 /// The Work's current diff target, derived from persisted evidence:
 /// the change request its `open_change_request` receipt opened, the
 /// latest observed head for it, and the latest target-branch revision.
@@ -3563,6 +3665,7 @@ fn assess(
                 ObservationFact::Check { .. }
                     | ObservationFact::Review { .. }
                     | ObservationFact::ChangeHead { .. }
+                    | ObservationFact::ChangeClosed { .. }
                     | ObservationFact::BranchState { .. }
                     | ObservationFact::HostActionResult { .. }
                     | ObservationFact::Issue { .. }
@@ -3932,6 +4035,12 @@ fn assess(
         ObservationFact::Check { .. } => assess_check_failure(tx, &execution, now_unix_seconds),
         ObservationFact::Mergeability { .. } => {
             assess_mergeability(tx, config, &execution, obs, now_unix_seconds)
+        }
+        // The bound change closed without merge on the host: the
+        // applied open stage is retired, so the publish pass re-derives
+        // satisfaction from live evidence and re-mints the open (#578).
+        ObservationFact::ChangeClosed { .. } if execution.state == ExecutionState::Waiting => {
+            maybe_publish(tx, config, &execution, now_unix_seconds)
         }
         // The handoff acknowledgement these facts ride on is the
         // moment the produced commit became durable: publication may
@@ -5661,6 +5770,23 @@ fn maybe_publish(
     if latest.state != InvocationState::Done {
         return Ok(());
     }
+    // A produce whose evidence settled terminally empty can never name
+    // a revision: every durable produce record ended `invalid` on the
+    // `nothing_produced` verdict, so no later pass yields `Present`
+    // publication evidence and the lane would hold on `waiting`
+    // forever. Re-queue the same producing role through the ordinary
+    // admission seam — the invocation and fix budgets bound the
+    // re-drive and name the terminal or attention outcome when the
+    // account is spent (#577). A wait the bounded-recovery policy
+    // already owns is left to it: the durable artifact store may still
+    // hold the bound copy, and exhaustion names
+    // `artifact_recovery_exhausted` on its own bound (#577 names the
+    // `waiting|reconciliation` wedge, not the recovery lane).
+    if execution.waiting_reason != Some(WaitingReason::ArtifactRecovery)
+        && settled_empty_produce(tx, latest)?
+    {
+        return requeue_empty_produce(tx, config, execution, &latest.role, now_unix_seconds);
+    }
     let artifact_digests = artifact_digests(tx, &execution.id, latest)?;
     if artifact_digests.is_empty() {
         return Ok(());
@@ -5830,27 +5956,27 @@ fn maybe_publish(
     if work.change_binding.is_some() {
         return Ok(());
     }
-    // Stage 2: open_change_request once the ref is published.
-    let opened = work_intents.iter().any(|i| {
-        matches!(i.action, HostAction::OpenChangeRequest { .. })
-            && i.status == HostActionStatus::Applied
-    });
-    if opened {
+    // Stage 2: open_change_request once the ref is published. The
+    // applied receipt is durable history — never falsified — but
+    // satisfaction re-derives from the bound change's live lifecycle
+    // evidence: a `ChangeClosed` newer than the last live-head read
+    // retires the stage so publication re-mints the open instead of
+    // watching a dead change request forever (#578).
+    if open_change_stage_live(tx, &work.id)? {
         return Ok(());
     }
     if work_intents.iter().any(|i| {
         matches!(i.action, HostAction::OpenChangeRequest { .. })
-            && !matches!(
+            && matches!(
                 i.status,
-                HostActionStatus::Failed { .. }
-                    | HostActionStatus::Unsupported { .. }
-                    | HostActionStatus::Retired { .. }
+                HostActionStatus::Pending | HostActionStatus::Unknown { .. }
             )
     }) {
         // A pending/unknown open intent is outstanding; wait for its
         // receipt. `retired` is a lifecycle tombstone, never an
-        // outstanding attempt — a dead lineage's retired open cannot
-        // wedge the lane (#576).
+        // outstanding attempt (#576) — and an applied open whose bound
+        // change closed is retired history the check above already
+        // ruled out, so neither blocks the re-mint (#578).
         return Ok(());
     }
     if work_intents.iter().any(|i| {
@@ -6469,11 +6595,7 @@ fn assess_completion(
             && matches!(i.action, HostAction::PushRef { .. })
             && i.status == HostActionStatus::Applied
     });
-    let open_applied = intents.iter().any(|i| {
-        i.work_id == work.id
-            && matches!(i.action, HostAction::OpenChangeRequest { .. })
-            && i.status == HostActionStatus::Applied
-    });
+    let open_applied = adopted || open_change_stage_live(tx, &work.id)?;
     // An adopted Work never owes the open stage — the change request
     // exists externally — and owes the push stage only once a producing
     // Invocation has something to republish (#382). A review-arm-adopted

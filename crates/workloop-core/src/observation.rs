@@ -257,6 +257,15 @@ pub enum ObservationFact {
         base: CommitRevision,
         target_branch: String,
     },
+    /// A host read reported the change request closed without merge.
+    /// The applied `open_change_request` receipt stays durable history
+    /// — never falsified — but stage satisfaction re-derives from the
+    /// newest lifecycle evidence, so a close newer than the last
+    /// live-head read retires the stage (#578). A reopened change
+    /// reports a fresh `ChangeHead` and the stage re-satisfies; a
+    /// merged change is the landed terminal `ChangeMerged` owns and
+    /// never records this fact.
+    ChangeClosed { change: ChangeRequestRef },
     /// A merge-detection read or a merge-scan slot ran for the change —
     /// the "last serviced" signal the bounded merge-detection and
     /// merge-scan sets share, so a deferred pair is reached on a later

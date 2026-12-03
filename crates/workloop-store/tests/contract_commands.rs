@@ -9418,3 +9418,360 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade");
     assert!(again.body_state("no-such-body").unwrap().is_none());
 }
+
+/// #577: a produce that settles `invalid:nothing_produced` can never
+/// name a revision — the durable verdict is complete and empty, so
+/// the publish lane would hold `waiting` forever. The sweep
+/// re-queues the same producing role through the ordinary admission
+/// seam: budgets bound the re-drive and name the outcome when the
+/// account is spent.
+#[test]
+fn a_nothing_produced_fix_requeues_the_producing_role() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("np1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut coding = recorded_invocation(&e1, "np1-coding");
+    coding.state = InvocationState::Done;
+    coding.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    let mut fix = recorded_invocation(&e1, "np1-fix");
+    fix.role = InvocationRole::Fix;
+    fix.state = InvocationState::Done;
+    fix.request_id = format!("{}:inv:1", e1.0);
+    fix.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: coding },
+            Effect::InsertInvocation {
+                invocation: fix.clone(),
+            },
+            // A no-op run still lands the manifest fact; the durable
+            // produce record is the terminal `nothing_produced` verdict.
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(e1.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: fix.id.clone(),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "artifact-digest".into(),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "np1-fix/artifact.json".into(),
+                    invocation_id: fix.id.clone(),
+                    request_id: fix.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::Invalid,
+                    invalid_reason: Some("nothing_produced".into()),
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the empty produce re-queues the producing role: {report:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|r| r.execution_id == e1 && r.role == InvocationRole::Fix),
+        "a fresh Fix request is durable: {pending:?}"
+    );
+}
+
+/// #577: the remote form of the same wedge — the bound request's
+/// collection row settles `Invalid` on `nothing_produced`, emitting
+/// no artifact facts at all. The lane re-queues exactly like the
+/// local handoff verdict.
+#[test]
+fn an_invalid_nothing_produced_collection_requeues_the_producing_role() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("np2"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut fix = recorded_invocation(&e1, "np2-fix");
+    fix.role = InvocationRole::Fix;
+    fix.state = InvocationState::Done;
+    fix.request_id = format!("{}:inv:1", e1.0);
+    fix.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    let binding = workloop_core::executor::ExecutorBinding::new(
+        workloop_core::executor::ExecutorBindingFields {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            endpoint_identity_digest: "a".repeat(64),
+            bound_incarnation_id: "boot-7f1c".into(),
+            protocol_version: workloop_core::executor::EXECUTOR_PROTOCOL_V1.into(),
+            capabilities_digest: "e".repeat(64),
+            launch_config_digest: "c".repeat(64),
+            request_id: fix.request_id.clone(),
+            invocation_id: fix.id.0.clone(),
+            request_digest: "b".repeat(64),
+            deadline_unix_ms: 1_800_000_000_000,
+            limits: workloop_core::executor::ExecutorLimits {
+                max_input_bytes: 4 * 1024 * 1024,
+                max_output_bytes: 4 * 1024 * 1024,
+                max_item_count: 64,
+                operation_timeout_ms: 3_600_000,
+            },
+        },
+    )
+    .unwrap();
+    let entries = vec![];
+    let collection = workloop_core::executor::ExecutorCollection::new(
+        workloop_core::executor::ExecutorCollectionRecord {
+            request_id: fix.request_id.clone(),
+            invocation_id: fix.id.0.clone(),
+            collection_id: "col-1".into(),
+            collection_digest: workloop_core::executor::collection_digest(&entries).unwrap(),
+            stop_proof: "stop-proof".into(),
+            entries,
+            artifact_ids: vec![],
+            report_truncated: false,
+            log_truncated: false,
+        },
+        workloop_core::executor::ExecutorCollectionState::Invalid,
+        Some("nothing_produced".into()),
+        0,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    placement: None,
+                    request_id: fix.request_id.clone(),
+                    work_id: _w.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Fix,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            },
+            Effect::InsertInvocation { invocation: fix },
+            Effect::InsertExecutorBinding { binding },
+            Effect::UpsertExecutorCollection {
+                collection,
+                expected_seq: 0,
+            },
+        ],
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the invalid collection re-queues the producing role: {report:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|r| r.execution_id == e1 && r.role == InvocationRole::Fix),
+        "a fresh Fix request is durable: {pending:?}"
+    );
+}
+
+/// A produce still resolving is not the wedge: a handoff row that
+/// has not reached its terminal `Invalid` verdict keeps the lane
+/// waiting — the pending window, never a re-queue.
+#[test]
+fn an_unresolved_produce_stays_waiting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("np3"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut fix = recorded_invocation(&e1, "np3-fix");
+    fix.role = InvocationRole::Fix;
+    fix.state = InvocationState::Done;
+    fix.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: fix.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "np3-fix/artifact.json".into(),
+                    invocation_id: fix.id.clone(),
+                    request_id: fix.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::BundleWritten,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "an in-flight produce keeps waiting: {report:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().all(|r| r.role != InvocationRole::Fix),
+        "no re-queue while the produce is unsettled: {pending:?}"
+    );
+}
+
+/// #578: a bound change request the operator closed out-of-band
+/// retires the applied `open_change_request` stage — the receipt
+/// stays durable history, but satisfaction re-derives from the
+/// newest lifecycle evidence, so publication re-mints the open
+/// instead of watching a dead change forever. A reopened change
+/// reports a fresh `ChangeHead` and re-satisfies without a re-mint.
+#[test]
+fn a_closed_bound_change_retires_the_open_stage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cc1"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "cc1");
+    let open_intents = |store: &SqliteStore| -> Vec<(String, HostActionStatus)> {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .iter()
+                    .filter(|i| {
+                        i.work_id == w && matches!(i.action, HostAction::OpenChangeRequest { .. })
+                    })
+                    .map(|i| (i.action_id.clone(), i.status.clone()))
+                    .collect())
+            })
+            .unwrap()
+    };
+    // The publication effect the re-mint needs authorized.
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::CapabilityReport {
+            host: host(),
+            capabilities: vec![CapabilityEntry {
+                capability: HostCapability::ChangeRequestCreate,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            }],
+        },
+    );
+    // A close naming a different change is not this lane's evidence.
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::ChangeClosed {
+            change: ChangeRequestRef {
+                repository: repo(),
+                change_request: ChangeRequestId::trusted("cr-other"),
+                display_number: Some(99),
+            },
+        },
+    );
+    assert_eq!(
+        open_intents(&store).len(),
+        1,
+        "a foreign close never retires the stage"
+    );
+    // The bound change closes out-of-band; the refresh records it.
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::ChangeClosed { change: change() },
+    );
+    let opens = open_intents(&store);
+    assert_eq!(
+        opens.iter().map(|(_, status)| status).collect::<Vec<_>>(),
+        vec![&HostActionStatus::Applied, &HostActionStatus::Pending],
+        "the applied open stays history; a fresh open re-mints"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the lane waits on the re-minted open's receipt, not the dead change"
+    );
+
+    // The re-minted open applies, binding a fresh change request —
+    // the old close is history for `cr-1`, never evidence against it.
+    let reminted = opens[1].0.clone();
+    let fresh = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-2"),
+        display_number: Some(2),
+    };
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::HostActionResult {
+            action_id: reminted,
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: fresh.clone(),
+                head: rev("sha-2"),
+                source_branch: format!("work/{}", w.0),
+                target_branch: "main".into(),
+            }],
+        },
+    );
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::ChangeHead {
+            change: fresh,
+            head: rev("sha-2"),
+        },
+    );
+    assert_eq!(
+        open_intents(&store).len(),
+        2,
+        "the stage re-satisfies on the fresh change — no further re-mint"
+    );
+}

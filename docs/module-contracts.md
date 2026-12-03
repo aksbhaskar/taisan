@@ -266,6 +266,7 @@ type HostFact =
 	| { kind: "change_head"; change_request: ChangeRequestRef; head: CommitRevision }
 	| { kind: "change_merged"; change_request: ChangeRequestRef; head: CommitRevision;
 	    base: CommitRevision; target_branch: string }
+	| { kind: "change_closed"; change_request: ChangeRequestRef }
 	| { kind: "merge_check"; change_request: ChangeRequestRef; head: CommitRevision }
 	| { kind: "mergeability"; change_request: ChangeRequestRef; head: CommitRevision;
 	    base?: CommitRevision; target_revision?: CommitRevision;

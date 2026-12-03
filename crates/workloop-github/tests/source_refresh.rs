@@ -844,3 +844,41 @@ fn a_scoped_outbox_never_touches_another_works_intent() {
         "the out-of-scope intent stayed pending for an unscoped pass"
     );
 }
+
+/// #578: a bound change the remote closed without merge is recorded
+/// as `ChangeClosed` on the bound-change refresh — one durable close
+/// fact per open→closed transition, never one per pass — and no
+/// live-head read lands for the dead change.
+#[test]
+fn a_closed_bound_change_records_the_close_once() {
+    let (store, mut gh, w1, _) = two_changes();
+    gh.set_closed(&change_ref("cr-1"));
+
+    let report = gh
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(report.ingested, 1);
+    let closed = |store: &SqliteStore| -> usize {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .observations_for_work(&w1)?
+                    .iter()
+                    .filter(|o| matches!(o.fact, ObservationFact::ChangeClosed { .. }))
+                    .count())
+            })
+            .unwrap()
+    };
+    assert_eq!(closed(&store), 1);
+    // The close retires the lane's watch in place of another head
+    // read — the opening head stays the only recorded one.
+    assert_eq!(change_head_observations(&store, &w1).len(), 1);
+
+    // A steady close re-reads as unchanged: the lifecycle dedupe
+    // records the close once, on the open→closed transition.
+    let again = gh
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(again.ingested, 0);
+    assert_eq!(closed(&store), 1);
+}

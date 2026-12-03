@@ -217,6 +217,9 @@ pub struct FixtureGithub {
     change_meta: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Change ids the remote reports merged.
     merged_changes: std::collections::BTreeSet<String>,
+    /// Change ids the remote reports closed without merge — the
+    /// operator-side close the bound-change refresh records (#578).
+    closed_changes: std::collections::BTreeSet<String>,
     /// `change_request_id` → the mergeability verdict the remote reports
     /// for that change's current head against its base.
     change_mergeability: BTreeMap<String, (MergeabilityState, Vec<String>)>,
@@ -915,6 +918,20 @@ impl FixtureGithub {
     /// Alias for [`Self::set_merged`].
     pub fn mark_merged(&mut self, change: &ChangeRequestRef) {
         self.set_merged(change);
+    }
+
+    /// Test control: mark a change closed without merge on the
+    /// remote — the operator-side close the bound-change refresh
+    /// reports as `ChangeClosed` (#578).
+    pub fn set_closed(&mut self, change: &ChangeRequestRef) {
+        self.closed_changes
+            .insert(change.change_request.as_str().to_string());
+        self.bump_change(change.change_request.as_str());
+    }
+
+    /// Alias for [`Self::set_closed`].
+    pub fn mark_closed(&mut self, change: &ChangeRequestRef) {
+        self.set_closed(change);
     }
 
     /// Alias for [`Self::set_change_mergeability`].
@@ -2399,6 +2416,38 @@ impl FixtureGithub {
                     continue;
                 }
             }
+            // A closed-without-merge change is dead history for the
+            // lane: the close observation retires the bound open stage
+            // in place of another live-head read (#578), deduped on the
+            // same lifecycle ordering the production poll applies.
+            if self.closed_changes.contains(change_id) {
+                if change_currently_closed(store, work_id, change)? {
+                    report.unchanged += 1;
+                    continue;
+                }
+                let execution = store.transact(|tx| {
+                    Ok(tx
+                        .executions_for_work(work_id)?
+                        .into_iter()
+                        .max_by_key(|e| e.ordinal))
+                })?;
+                self.emit(
+                    store,
+                    config,
+                    Observation {
+                        delivery: None,
+                        subject_work_id: Some(work_id.clone()),
+                        subject_execution_id: execution.map(|e| e.id),
+                        fact: ObservationFact::ChangeClosed {
+                            change: change.clone(),
+                        },
+                        observed_unix_seconds: now,
+                    },
+                    now,
+                )?;
+                report.ingested += 1;
+                continue;
+            }
             let latest = latest_recorded_head(store, work_id, change)?;
             if latest.as_deref() == Some(head.as_str()) {
                 report.unchanged += 1;
@@ -2485,6 +2534,27 @@ impl FixtureGithub {
                 }
                 detections += 1;
                 report.merge_detections += 1;
+                // A closed-unmerged change reports the close the same
+                // way the production merge-detection read does (#578);
+                // the service cursor below still records the check.
+                if self.closed_changes.contains(change_id)
+                    && !change_currently_closed(store, &owner_work, &change)?
+                {
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(owner_work.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangeClosed {
+                                change: change.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                }
                 // The same fallback the production adapter applies: a head
                 // that cannot build a revision still consumed the check,
                 // so the ordering record binds the last recorded head —
@@ -3874,6 +3944,37 @@ pub(crate) fn latest_recorded_issue(
         })
         .max_by_key(|(t, i, _)| (*t, *i))
         .map(|(_, _, v)| v))
+}
+
+/// Whether the newest lifecycle evidence for one change is a
+/// host-reported close: a `ChangeClosed` recorded after the latest
+/// `ChangeHead` or `ChangeMerged` retires the live state; a fresh
+/// `ChangeHead` after the close is a reopen. Ordered by
+/// `(observed_unix_seconds, index)` — the same latest-wins rule the
+/// recorded-fact lookups and the core stage gate share (#578).
+pub(crate) fn change_currently_closed(
+    store: &impl Store,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    let observations = store.transact(|tx| tx.observations_for_work(work_id))?;
+    let mut live: Option<(i64, usize)> = None;
+    let mut closed: Option<(i64, usize)> = None;
+    for (index, o) in observations.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. }
+            | ObservationFact::ChangeMerged { change: c, .. }
+                if c == change =>
+            {
+                live = Some((o.observed_unix_seconds, index));
+            }
+            ObservationFact::ChangeClosed { change: c } if c == change => {
+                closed = Some((o.observed_unix_seconds, index));
+            }
+            _ => {}
+        }
+    }
+    Ok(closed.is_some_and(|closed| live.is_none_or(|live| live < closed)))
 }
 
 /// The latest recorded `change_head` for one change, ordered by
