@@ -208,11 +208,29 @@ session handle.
   (bound-legal requests can exceed the OS per-argument limit, and a
   prompt on argv is visible in process listings) — writers get
   `acceptEdits` plus an enumerated `--allowedTools` list of
-  local-only `Bash(git <sub>:*)` subcommands (commits, branches,
-  merges and the like; `push`/`fetch`/`pull`/`remote`/`clone`/
-  `config` are not granted, so publication is denied at the tool
-  layer rather than relying on absent credentials); a configured
-  `model` is forwarded as `--model`.
+  read-only `Bash(git <sub>:*)` plumbing (`status`, `diff`, `log`,
+  `show`, `rev-parse`, `ls-files`, `cat-file`, `describe`,
+  `for-each-ref`, `grep`, `blame`, `ls-tree`, `shortlog`) and the
+  `produce-commit` helper; `push`/`fetch`/`pull`/`remote`/`clone`/
+  `config` are not granted, and neither are `commit`/`add`/`merge`
+  or any other write-capable git argv — publication is denied at
+  the tool layer rather than relying on absent credentials, and
+  the helper is the only way a produced commit comes to exist; a
+  configured `model` is forwarded as `--model`.
+- **The `produce-commit` helper.** The writer stages and commits
+  its work by running `<shim-executable> produce-commit [-m
+  <message>]` — the adapter's own binary re-invoked by absolute
+  path, so the helper is covered by the same read-only mount the
+  launch binds the worker executable under and a runtime cannot
+  rewrite it to carry a denied command. The helper runs `git add
+  -A` + `git commit` for the enclosing worktree under a fixed
+  `taisan-worker` identity with hooks suppressed; `produce-commit
+  merge <40-lowerhex revision | --abort>` starts or aborts the one
+  merge a conflict repair needs, and `produce-commit rm <path>…` /
+  `produce-commit mv <src> <dst>` cover file removal and rename
+  (the edit tools cannot delete). A staged script would sit in a
+  runtime-writable mount — the helper is a fixed subcommand
+  instead.
 - **Prompt construction.** The shim translates the request's retained
   inputs into one bounded prompt: the goal body, the ordered Issue
   snapshots, constraints, and declared `verification_argv` for

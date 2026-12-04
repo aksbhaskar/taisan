@@ -103,7 +103,7 @@ const KILL_GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
 
 const USAGE: &str = "taisan-worker-claude [--runtime <argv0>] [--runtime-arg <arg>]... \
-[--runtime-auth <path>] [--provider-config <path>] <describe | run --request <path> --out <dir> | --version>";
+[--runtime-auth <path>] [--provider-config <path>] <describe | run --request <path> --out <dir> | --version | produce-commit ...>";
 
 /// The closed, fail-closed invocation flags. Everything not listed is
 /// rejected — a mistyped flag must never silently reshape the launch.
@@ -168,6 +168,10 @@ fn main() {
             Some("describe") if tail.len() == 1 => cmd_describe(&cfg),
             Some("--version") if tail.len() == 1 => cmd_version(&cfg),
             Some("run") => cmd_run(&cfg, &tail[1..]),
+            // The writer runtime's only git write path — bound to the
+            // shim binary itself so the mounted read-only worker
+            // executable *is* the helper.
+            Some("produce-commit") => cmd_produce_commit(&tail[1..]),
             _ => {
                 eprintln!("{USAGE}");
                 2
@@ -392,7 +396,16 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("input");
-    let prompt = match build_prompt(&request, &input_dir) {
+    // The commit helper the writer is told to call: this binary's own
+    // `produce-commit` subcommand spelled by absolute path. The worker
+    // executable is the only file guaranteed read-only inside every
+    // mount plan (the launch's worker bind) — a helper staged into a
+    // runtime-writable mount could be rewritten to hold a denied
+    // command's costume, and the tool allowlist would bound nothing.
+    let produce_commit = env::current_exe()
+        .map(|exe| format!("{} produce-commit", exe.to_string_lossy()))
+        .unwrap_or_else(|_| "produce-commit".to_string());
+    let prompt = match build_prompt(&request, &input_dir, &produce_commit) {
         Ok(p) => p,
         Err(reason) => {
             write_simple_report(&request, out_dir, &workspace, "unavailable", &reason)?;
@@ -432,41 +445,33 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         if read_only { "plan" } else { "acceptEdits" }.into(),
     ]);
     if !read_only {
-        // Enumerated local-only git subcommands: `Bash(git *)` would
+        // The only git write the tool layer admits is the helper:
+        // enumerated per-subcommand `Bash(git ...)` rules match on
+        // argv prefix, so `git -C <dir> commit` and `cd <dir> && git
+        // commit` forms were denied and writers burned paid turns
+        // failing to produce a commit (#590). The remaining grants
+        // are read-only plumbing for inspection; `Bash(git *)` would
         // also admit push/fetch/remote/config, and the "local commits"
         // promise must hold at the tool layer, not on credentials
         // being absent.
         let git_tools = [
-            "add",
-            "apply",
             "blame",
-            "branch",
             "cat-file",
-            "checkout",
-            "cherry-pick",
-            "commit",
             "describe",
             "diff",
+            "for-each-ref",
             "grep",
             "log",
             "ls-files",
             "ls-tree",
-            "merge",
-            "mv",
-            "rebase",
-            "reset",
-            "restore",
             "rev-parse",
-            "revert",
-            "rm",
             "shortlog",
             "show",
-            "stash",
             "status",
-            "switch",
-            "tag",
         ];
         argv.push("--allowedTools".into());
+        argv.push(format!("Bash({produce_commit})"));
+        argv.push(format!("Bash({produce_commit}:*)"));
         for sub in git_tools {
             argv.push(format!("Bash(git {sub}:*)"));
         }
@@ -616,6 +621,160 @@ fn runtime_environment(cfg: &Config, provider: &ProviderConfig) -> Vec<(String, 
 }
 
 // ----------------------------------------------------------------------
+// produce-commit
+// ----------------------------------------------------------------------
+
+/// `produce-commit` — the only write-capable git surface the writer
+/// runtime's tool allowlist admits. It is a subcommand of this binary
+/// rather than a staged script: every contained launch binds the
+/// resolved worker executable read-only at its own path, so the
+/// helper is immutable to the runtime — a script written into a
+/// writable mount (the workspace, `out/`, tmpfs) could be rewritten
+/// to hold a denied command, and the allowlist would then name an
+/// allowed argv whose body is anything at all. Fixed behavior only:
+/// stage-and-commit the whole worktree, start or abort a merge
+/// against one request-pinned revision, remove or move paths — never
+/// arbitrary git argv.
+const PRODUCE_COMMIT_USAGE: &str = "produce-commit [-m <message>] | produce-commit merge \
+<40-lowerhex revision | --abort> | produce-commit rm <path>... | produce-commit mv \
+<source> <destination>";
+/// The commit message when the writer does not name one.
+const DEFAULT_COMMIT_MESSAGE: &str = "workloop produced changes";
+/// Bound on the `-m` message — bounded like every other string the
+/// boundary accepts; a message larger than this is refused, not cut.
+const MAX_COMMIT_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// The enclosing worktree's root, or `None` outside any worktree —
+/// the helper's working surface is the tree that contains the
+/// runtime's cwd, so an invocation from a subdirectory still
+/// produces a complete commit.
+fn helper_worktree_top(cwd: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!top.is_empty()).then_some(PathBuf::from(top))
+}
+
+/// One helper git invocation: the shim's own `-c` identity (the
+/// generated gitconfig and repository-local config carry none, and a
+/// workspace's `.git/config` user is never honored), hooks suppressed
+/// (`core.hooksPath=/dev/null` refuses a hook planted in the
+/// worktree's `.git/hooks` a run before), stdin closed. The process's
+/// stdout/stderr pass through to the runtime so the refusal text is
+/// git's own.
+fn helper_git(dir: &Path, args: &[&str]) -> Result<i32, String> {
+    Command::new("git")
+        .args([
+            "-c",
+            "user.name=taisan-worker",
+            "-c",
+            "user.email=taisan-worker@localhost",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .status()
+        .map(|status| status.code().unwrap_or(1))
+        .map_err(|e| format!("spawn git: {e}"))
+}
+
+/// A 40-lowerhex object id — the only revision spelling `merge`
+/// accepts. Request-pinned revisions are already validated in this
+/// shape; bounding the operand keeps an option-shaped token (`-s`,
+/// `--strategy`, `-m`) from ever reaching the git argv.
+fn is_lower_hex_sha(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn cmd_produce_commit(argv: &[String]) -> i32 {
+    let cwd = match env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("produce-commit: current dir: {e}");
+            return 1;
+        }
+    };
+    let Some(top) = helper_worktree_top(&cwd) else {
+        eprintln!("produce-commit: not inside a git worktree");
+        return 1;
+    };
+    let run = |dir: &Path, args: &[&str]| -> i32 {
+        match helper_git(dir, args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("produce-commit: {e}");
+                1
+            }
+        }
+    };
+    let usage = || -> i32 {
+        eprintln!("{PRODUCE_COMMIT_USAGE}");
+        2
+    };
+    match argv.first().map(String::as_str) {
+        None | Some("-m") | Some("--message") => {
+            let message = match argv.len() {
+                0 => DEFAULT_COMMIT_MESSAGE,
+                2 => argv[1].as_str(),
+                _ => return usage(),
+            };
+            if message.is_empty() || message.len() > MAX_COMMIT_MESSAGE_BYTES {
+                eprintln!("produce-commit: message is empty or exceeds the bound");
+                return 1;
+            }
+            if run(&top, &["add", "-A"]) != 0 {
+                eprintln!("produce-commit: git add -A failed");
+                return 1;
+            }
+            // `--quiet` reports index-against-HEAD only — an open merge
+            // (MERGE_HEAD) may legitimately commit a tree identical to
+            // HEAD, so the empty-commit refusal must not cover it.
+            let merging = run(&top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]) == 0;
+            if !merging && run(&top, &["diff", "--cached", "--quiet"]) == 0 {
+                eprintln!("produce-commit: nothing to commit");
+                return 1;
+            }
+            run(&top, &["commit", "-m", message])
+        }
+        Some("merge") => match argv[1..] {
+            [ref rev] if rev == "--abort" => run(&top, &["merge", "--abort"]),
+            [ref rev] if is_lower_hex_sha(rev) => run(&top, &["merge", "--no-edit", rev]),
+            _ => usage(),
+        },
+        Some("rm") if argv.len() >= 2 => {
+            if argv[1..].iter().any(|p| p.starts_with('-')) {
+                return usage();
+            }
+            let mut args = vec!["rm", "-q", "-f", "--"];
+            args.extend(argv[1..].iter().map(String::as_str));
+            // cwd-relative pathspecs, so an invocation from a
+            // subdirectory names the paths the runtime sees.
+            run(&cwd, &args)
+        }
+        Some("mv") => match argv[1..] {
+            [ref src, ref dst] if !src.starts_with('-') && !dst.starts_with('-') => {
+                run(&cwd, &["mv", "--", src, dst])
+            }
+            _ => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+// ----------------------------------------------------------------------
 // prompts
 // ----------------------------------------------------------------------
 
@@ -669,7 +828,11 @@ fn output_tail(output: &str) -> &str {
     &output[start..]
 }
 
-fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, String> {
+fn build_prompt(
+    request: &WorkerRequestV2,
+    input_dir: &Path,
+    produce_commit: &str,
+) -> Result<String, String> {
     match &request.task {
         TaskBody::Coding {
             issues,
@@ -679,7 +842,7 @@ fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, S
         } => {
             let goal = read_input(input_dir, "goal.md")?;
             let mut p = String::from(
-                "You are a coding agent inside a managed workspace. Implement the goal below by editing files and committing your work locally with git.\n\n## Goal\n",
+                "You are a coding agent inside a managed workspace. Implement the goal below by editing files and committing your work locally.\n\n## Goal\n",
             );
             p.push_str(&goal);
             push_issues(&mut p, input_dir, issues.len())?;
@@ -692,7 +855,7 @@ fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, S
                     p.push_str(&format!("- `{}`\n", argv.join(" ")));
                 }
             }
-            p.push_str(WRITER_FOOTER);
+            p.push_str(&writer_footer(produce_commit));
             Ok(p)
         }
         TaskBody::Fix {
@@ -705,7 +868,7 @@ fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, S
         } => {
             let goal = read_input(input_dir, "goal.md")?;
             let mut p = String::from(
-                "You are a coding agent inside a managed workspace. Repair the existing work described below: edit files and commit locally with git. Do not rewrite unrelated history.\n\n## Repair goal\n",
+                "You are a coding agent inside a managed workspace. Repair the existing work described below: edit files and commit locally. Do not rewrite unrelated history.\n\n## Repair goal\n",
             );
             p.push_str(&goal);
             p.push_str(&format!(
@@ -737,7 +900,7 @@ fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, S
                     paths,
                 } => {
                     p.push_str(&format!(
-                        "\n## Merge conflict to repair\nchange: {change}\nsource revision: {source_revision}\ntarget revision: {target_revision}\n\nMerge the target revision into the source branch and resolve the conflict, preserving the intent of both changes.\n"
+                        "\n## Merge conflict to repair\nchange: {change}\nsource revision: {source_revision}\ntarget revision: {target_revision}\n\nMerge the target revision into the source branch and resolve the conflict, preserving the intent of both changes. Start the merge with `{produce_commit} merge {target_revision}` (`git merge` itself is denied); resolve conflicting files by editing them, then conclude the merge with `{produce_commit} -m \"<message>\"`.\n"
                     ));
                     if !paths.is_empty() {
                         p.push_str("conflicting paths:\n");
@@ -784,7 +947,7 @@ fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, S
                     p.push_str(&format!("- `{}`\n", argv.join(" ")));
                 }
             }
-            p.push_str(WRITER_FOOTER);
+            p.push_str(&writer_footer(produce_commit));
             Ok(p)
         }
         TaskBody::InvariantCheck {
@@ -885,7 +1048,11 @@ fn build_prompt(request: &WorkerRequestV2, input_dir: &Path) -> Result<String, S
     }
 }
 
-const WRITER_FOOTER: &str = "\n## Output contract\nWork directly in this workspace. Commit your changes with git before you finish (local commits only — never push). Optionally end your reply with one fenced block:\n\n```taisan-result\n{\"notes\":\"<short summary of what you did>\"}\n```\n";
+fn writer_footer(produce_commit: &str) -> String {
+    format!(
+        "\n## Output contract\nWork directly in this workspace. Commit your changes with `{produce_commit} -m \"<message>\"` before you finish — it is the ONLY way to commit: `git commit`, `git add`, `git -C`, `cd` chains, subshells, and heredoc tricks are all denied. Local commits only — never push. Remove files with `{produce_commit} rm <path>` and rename them with `{produce_commit} mv <src> <dst>`.\nOptionally end your reply with one fenced block:\n\n```{RESULT_BLOCK_TAG}\n{{\"notes\":\"<short summary of what you did>\"}}\n```\n"
+    )
+}
 
 fn read_input(input_dir: &Path, name: &str) -> Result<String, String> {
     let path = input_dir.join(name);
