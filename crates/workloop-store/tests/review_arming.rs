@@ -2087,6 +2087,252 @@ fn an_adopted_work_without_a_sealed_round_stays_waiting() {
     );
 }
 
+/// The judgment-driven half of INV-003 on the arm-bound flavor: an
+/// all-dismiss release on a complete round covering the bound change's
+/// head authorizes no further mint — a recorded `Coding` role has no
+/// Done writer whose produce could be owed (the judged head came from
+/// outside this lane), and the unarmed `Review` default is already
+/// discharged by the judged round. The terminal judgment routes the
+/// Execution to the settle lane, which completes the Work on the
+/// reviewed head alone — never re-covering it.
+#[test]
+fn all_dismiss_judgment_release_settles_a_review_arm_work() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let work_id = arm.bound_work_id.clone().unwrap();
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+    assert_eq!(
+        work.change_binding, None,
+        "the arm-bound flavor carries its binding in the ledger"
+    );
+    let execution = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .expect("the adopted Work has a live Execution");
+    let request_id = arm
+        .armed_request_id
+        .clone()
+        .expect("the armed review minted a request");
+
+    // The armed review vehicle resolves: request consumed, Review
+    // Invocation done, Execution waiting on evidence.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+
+    // The review delivers a finding on the bound change's current
+    // target — the undispositioned-findings gate pauses for judgment.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("aaa"),
+                    base: None,
+                    target_revision: Some(rev("main-tip")),
+                },
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![OccurrenceInput {
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: None,
+                    position: None,
+                    thread_id: None,
+                    summary: None,
+                }],
+            },
+            observed_unix_seconds: NOW + 500,
+        },
+        NOW + 500,
+    )
+    .unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.state, ExecutionState::Paused);
+
+    // All-dismiss judgment on the sealed round, then release requeues.
+    let version = store
+        .transact(|tx| Ok(tx.work(&work_id)?.unwrap().version))
+        .unwrap();
+    let judge = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "jdg-1",
+            CommandBody::JudgeFindings {
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                expected_head: rev("aaa"),
+                decisions: store
+                    .transact(|tx| {
+                        let round = tx.latest_round(&work_id)?.expect("sealed round");
+                        Ok(tx
+                            .occurrences(&round.id)?
+                            .into_iter()
+                            .map(|o| FindingDecision {
+                                occurrence_id: o.id,
+                                choice: FindingChoice::Dismiss,
+                                rationale: Some("accepted".into()),
+                            })
+                            .collect::<Vec<_>>())
+                    })
+                    .unwrap(),
+            },
+        ),
+        NOW + 600,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "{judge:?}"
+    );
+    let version = store
+        .transact(|tx| Ok(tx.work(&work_id)?.unwrap().version))
+        .unwrap();
+    let release = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "rel-1",
+            CommandBody::ReleaseJudgment {
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                expected_head: rev("aaa"),
+            },
+        ),
+        NOW + 700,
+    )
+    .unwrap();
+    assert!(
+        matches!(release, CommandDecision::Accepted { .. }),
+        "{release:?}"
+    );
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.state, ExecutionState::Queued);
+
+    // Even recorded as `Coding`, admission mints nothing: with no Done
+    // writer the produce obligation is absent, and the terminal
+    // judgment routes the Execution to the settle lane.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&execution.id)?.unwrap();
+            e.next_role = Some(InvocationRole::Coding);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &execution.id, NOW + 800)?
+                    .is_none(),
+                "no Done writer is not an owed produce"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.state, ExecutionState::Waiting);
+    assert_eq!(e.next_role, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Coding request is minted"
+    );
+
+    // The unarmed default — `Review` for an adopted Work — is likewise
+    // discharged: re-covering the judged head mints nothing.
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Waiting,
+        ExecutionState::Queued,
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &execution.id, NOW + 810)?
+                    .is_none(),
+                "the judged round already discharges the review lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review request is re-minted"
+    );
+
+    // The settle lane completes the Work on the reviewed head alone.
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 900).unwrap();
+    let e = store
+        .transact(|tx| tx.execution(&execution.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "an adopted Work settles on the judged head: {e:?} {report:?}"
+    );
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("succeeded")
+    );
+}
+
 /// The unbound ack replays the same recorded decision under its
 /// idempotency key — `Some(T)` serializes as `T`, so the Option-shaped
 /// body keeps the work-scoped canonical payload byte-identical.
@@ -2128,4 +2374,86 @@ fn an_unbound_acknowledgement_replays_the_same_decision() {
         matches!(first, CommandDecision::Accepted { .. }),
         "{first:?}"
     );
+}
+
+/// The positive half of the widened unarmed default: an arm-bound Work —
+/// `provenance: Adopted`, `change_binding: NULL` — requeued with no
+/// recorded role resolves `Review`, not `Coding`, so a non-judgment
+/// requeue mints a reviewer for the adopted lane.
+#[test]
+fn an_arm_bound_works_unarmed_requeue_mints_review() {
+    let store = store();
+    let mut req = request(Some("contributor/feature"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    let work_id = arm.bound_work_id.clone().unwrap();
+    let execution = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // The armed vehicle resolves; the Execution requeues with no
+    // recorded role — the state a non-judgment requeue leaves.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Ready,
+        ExecutionState::Waiting,
+    );
+    set_execution_state(
+        &store,
+        &execution.id,
+        ExecutionState::Waiting,
+        ExecutionState::Queued,
+    );
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&execution.id)?.unwrap();
+            e.next_role = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    // The widened default resolves `Review` — and mints it.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &execution.id, NOW + 800)?
+                    .is_some(),
+                "an adopted Work's unarmed requeue resolves the review lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].role, InvocationRole::Review);
 }

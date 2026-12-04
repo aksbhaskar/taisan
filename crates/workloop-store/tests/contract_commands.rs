@@ -2827,6 +2827,732 @@ fn an_armed_review_admission_survives_a_judgment_for_a_moved_head() {
     assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
 }
 
+/// The current sealed round's latest judgment, used to set the
+/// `expected_work_version` of the command that follows it without
+/// hardcoding the version counter.
+fn work_version(store: &SqliteStore, work_id: &WorkId) -> WorkVersion {
+    store
+        .transact(|tx| Ok(tx.work(work_id)?.expect("work exists").version))
+        .unwrap()
+}
+
+/// r5-D1: an all-dismiss judgment must NOT relaunch a writer. Releasing
+/// the human gate requeues the Execution, but admission routes it to the
+/// settle lane — `waiting`, no request minted — and the sweep confirms
+/// `succeeded` on the same reviewed head the publish receipt recorded.
+#[test]
+fn all_dismiss_judgment_release_settles_on_the_reviewed_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ad1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    // The producing writer that delivered h1 with its declared artifact
+    // proven, plus the invariant lane's own completed check Invocation.
+    let mut writer = recorded_invocation(&e1, "ad1-coding");
+    writer.state = InvocationState::Done;
+    writer.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    let mut check = recorded_invocation(&e1, "ad1-check");
+    check.role = InvocationRole::InvariantCheck;
+    check.state = InvocationState::Done;
+    check.request_id = format!("{}:inv:1", e1.0);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: writer },
+            Effect::InsertInvocation { invocation: check },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "ad1-check"),
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(e1.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("ad1-coding".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "artifact-digest".into(),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            },
+            // The applied push whose receipt recorded h1 as the
+            // published head — the durable record `succeeded` binds.
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-ad1-push".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", work_id.0),
+                        produced: rev("h1"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: Some(publisher()),
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", work_id.0),
+                        produced: rev("h1"),
+                        observed: rev("h1"),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+    emit_work_fact(
+        &store,
+        &work_id,
+        ObservationFact::Check {
+            change: change(),
+            head: rev("h1"),
+            check_id: "ci".into(),
+            producer: publisher(),
+            conclusion: CheckConclusion::Success,
+        },
+    );
+    emit_work_fact(&store, &work_id, positive_assessment("h1"));
+
+    // The findings round seals over h1 and pauses for human disposition.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // All-dismiss judgment, then release — E1 requeues under it.
+    let v = work_version(&store, &work_id);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "ad2", &work_id, v, "h1", FindingChoice::Dismiss),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("ad3", &work_id, v + 1, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // Admission mints NO writer: the terminal judgment routes the
+    // Execution to the settle lane.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 10)?.is_none(),
+                "an all-dismiss judgment authorizes no writer"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting);
+    assert_eq!(e.next_role, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Coding/Fix request is minted"
+    );
+
+    // The settle lane confirms the reviewed head — the same head the
+    // publish receipt delivered — and records `succeeded`.
+    let report = sweep(&store, &config(), NOW + 20).unwrap();
+    assert_eq!(report.completed, 1, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Succeeded);
+    let outcome = e.outcome.expect("completion records an outcome");
+    assert!(
+        outcome.detail.as_deref().is_some_and(|d| d.contains("h1")),
+        "the verified head is the reviewed, published head: {:?}",
+        outcome.detail
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&e1))
+            .unwrap()
+            .iter()
+            .all(|i| !i.state.is_unresolved_writer()),
+        "no writer was launched past the judgment"
+    );
+}
+
+/// The inverse half of the same gate (#577): the terminal judgment
+/// suppresses a re-cover, but it never forgives an owed produce — a
+/// writer whose durable produce record settled `invalid:nothing_produced`
+/// delivered no revision at all, so admission still mints the
+/// producing role.
+#[test]
+fn all_dismiss_judgment_release_still_admits_an_owed_empty_produce() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("oe1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    let mut writer = recorded_invocation(&e1, "oe1-coding");
+    writer.state = InvocationState::Done;
+    writer.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    let mut check = recorded_invocation(&e1, "oe1-check");
+    check.role = InvocationRole::InvariantCheck;
+    check.state = InvocationState::Done;
+    check.request_id = format!("{}:inv:1", e1.0);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: writer },
+            Effect::InsertInvocation { invocation: check },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "oe1-check"),
+            },
+            // The terminal produce verdict: the writer exited cleanly
+            // having produced no revision (#577).
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "oe1-coding/artifact.json".into(),
+                    invocation_id: InvocationId("oe1-coding".into()),
+                    request_id: format!("{}:inv:0", e1.0),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::Invalid,
+                    invalid_reason: Some("nothing_produced".into()),
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    let v = work_version(&store, &work_id);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "oe2", &work_id, v, "h1", FindingChoice::Dismiss),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("oe3", &work_id, v + 1, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The owed produce is not suppressed: admission mints the writer.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 10)?.is_some(),
+                "a terminally empty produce is still owed past the judgment"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].role, InvocationRole::Coding);
+}
+
+/// The suppression gate requires a `complete` judged round: a partial
+/// round still owes a covering pass, so an all-dismiss judgment over it
+/// authorizes the re-cover — admission must mint, never park the
+/// Execution in the settle lane waiting for a discharge that cannot
+/// arrive.
+#[test]
+fn all_dismiss_judgment_still_mints_when_the_judged_round_is_incomplete() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pi1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    let mut writer = recorded_invocation(&e1, "pi1-coding");
+    writer.state = InvocationState::Done;
+    apply_effects(&store, &[Effect::InsertInvocation { invocation: writer }]);
+
+    // A `partial:` round over the current target — the read never
+    // covered the whole source — judged all-dismiss. Sealed directly:
+    // the `Review` observation path only seals `complete` rounds.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-pi1".into(),
+                    work_id: work_id.clone(),
+                    target: target("h1"),
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "partial:bounded".into(),
+                    set_digest: "digest-pi1".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![FindingOccurrence {
+                    id: "round-pi1-occ-0".into(),
+                    round_id: "round-pi1".into(),
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: None,
+                    position: None,
+                    thread_id: None,
+                    summary: None,
+                }],
+            })?;
+            tx.apply(&Effect::InsertRoundJudgment {
+                judgment: RoundJudgment {
+                    id: "judgment-pi1".into(),
+                    work_id: work_id.clone(),
+                    round_id: "round-pi1".into(),
+                    set_digest: "digest-pi1".into(),
+                    decisions: vec![FindingDecision {
+                        occurrence_id: "round-pi1-occ-0".into(),
+                        choice: FindingChoice::Dismiss,
+                        rationale: Some("accepted".into()),
+                    }],
+                    actor_id: "operator".into(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    // Queued under the terminal judgment — but the judged round is
+    // partial, so suppression does not fire and the writer mints.
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 10)?.is_some(),
+                "a partial judged round still owes a covering pass"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].role, InvocationRole::Coding);
+}
+
+/// A retry/recovery successor is not the judgment's requeue: it is a
+/// fresh Execution whose produce scan is empty because its writer has
+/// not run yet. Under a complete all-dismiss judgment on the Work,
+/// suppressing its mint would park the successor in `waiting` — the
+/// settle lane requires a Done writer on the SAME Execution
+/// (`assess_completion`), which can never arrive — so admission must
+/// mint the producing role.
+#[test]
+fn all_dismiss_judgment_still_admits_a_retry_successors_owed_produce() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rt1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    // E1 produced h1, was reviewed, and was judged all-dismiss; it then
+    // failed past the judgment (e.g. the settle lane's evidence never
+    // arrived inside the runtime bound).
+    let mut writer = recorded_invocation(&e1, "rt1-coding");
+    writer.state = InvocationState::Done;
+    apply_effects(&store, &[Effect::InsertInvocation { invocation: writer }]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-rt1".into(),
+                    work_id: work_id.clone(),
+                    target: target("h1"),
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "digest-rt1".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![FindingOccurrence {
+                    id: "round-rt1-occ-0".into(),
+                    round_id: "round-rt1".into(),
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: None,
+                    position: None,
+                    thread_id: None,
+                    summary: None,
+                }],
+            })?;
+            tx.apply(&Effect::InsertRoundJudgment {
+                judgment: RoundJudgment {
+                    id: "judgment-rt1".into(),
+                    work_id: work_id.clone(),
+                    round_id: "round-rt1".into(),
+                    set_digest: "digest-rt1".into(),
+                    decisions: vec![FindingDecision {
+                        occurrence_id: "round-rt1-occ-0".into(),
+                        choice: FindingChoice::Dismiss,
+                        rationale: Some("accepted".into()),
+                    }],
+                    actor_id: "operator".into(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Failed);
+
+    // The operator retries: E2 is a fresh Queued Execution owning no
+    // invocations at all.
+    let v = work_version(&store, &work_id);
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "rt2",
+            CommandBody::Retry {
+                work_id: work_id.clone(),
+                expected_work_version: v,
+                expected_execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // Admission mints the writer — the successor's empty scan is an
+    // owed produce, not a discharged one.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e2, NOW + 10)?.is_some(),
+                "a successor owes its own produce — the judgment discharged E1's, not E2's"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].role, InvocationRole::Coding);
+}
+
+/// r5-D1/r5-D3: an applied `push_ref` whose receipt delivered a head
+/// past the verified target holds `succeeded` — the Execution waits for
+/// the moved head's own verify+review evidence; it can never settle on
+/// the stale reviewed target. Once the moved head's evidence lands,
+/// completion confirms THAT head.
+#[test]
+fn settle_holds_when_the_published_head_moved_past_the_verified_target() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("mv1"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "mv1");
+    // A re-run pushed h2: the receipt is applied and recorded BEFORE the
+    // settle pass while the `ChangeHead` observation still lags —
+    // `current_target` is still sha-1. The r5 window.
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-mv1-push-h2".into(),
+                work_id: w.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", w.0),
+                    produced: rev("h2"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Applied,
+                authenticated_actor: Some(publisher()),
+                effects: vec![NormalizedEffectFact::RefPublished {
+                    repository: repo(),
+                    branch: format!("work/{}", w.0),
+                    produced: rev("h2"),
+                    observed: rev("h2"),
+                    relation: RefRelation::Equal,
+                }],
+                created_seq: 1,
+            },
+        }],
+    );
+    // The last lane fact for the OLD target lands off-path — everything
+    // sha-1 needs is now present, but the published head already moved.
+    record_unassessed_observation(&store, &w, positive_assessment("sha-1"));
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        report.completed, 0,
+        "no settle while the published head is past the verified target: {report:?}"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the run waits for the moved head's own evidence"
+    );
+
+    // The head observation lands and re-binds the target; h2 still owes
+    // its own check + review + assessment, so the run keeps waiting —
+    // it cannot borrow h1's evidence.
+    seed_head(&store, &w, "h2", NOW + 10);
+    let report = sweep(&store, &config(), NOW + 20).unwrap();
+    assert_eq!(report.completed, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+
+    // Once h2's own evidence lands, completion confirms THAT head —
+    // published == verified == reviewed.
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::Check {
+            change: change(),
+            head: rev("h2"),
+            check_id: "ci".into(),
+            producer: publisher(),
+            conclusion: CheckConclusion::Success,
+        },
+    );
+    seal_review(&store, &w, "h2", &[]);
+    emit_work_fact(&store, &w, positive_assessment("h2"));
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Succeeded);
+    let outcome = e.outcome.expect("completion records an outcome");
+    assert!(
+        outcome.detail.as_deref().is_some_and(|d| d.contains("h2")),
+        "the confirmed head is the published one: {:?}",
+        outcome.detail
+    );
+}
+
+/// `seal_review` over an explicit diff target — adopted bindings carry
+/// a `ChangeRequestRef` rendered differently than `target()`'s fixture
+/// default (`display_number: None`), and the judgment gate compares
+/// targets exactly.
+fn seal_review_for_target(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work_id: &WorkId,
+    target: &DiffTarget,
+    source_keys: &[&str],
+) {
+    workloop_core::work::handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target.clone(),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: source_keys
+                    .iter()
+                    .map(|key| OccurrenceInput {
+                        source_key: key.to_string(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// The adopted (review-only) flavor of the same judgment: the release's
+/// unarmed default is `Review` (`change_binding`), but the complete
+/// judged round already discharges the review lane — re-covering the
+/// same head seals a fresh round, re-pauses on a recurring finding set,
+/// and burns `review_rounds_used` until the bound fails. The terminal
+/// judgment routes the Execution to the settle lane instead.
+#[test]
+fn all_dismiss_judgment_release_settles_an_adopted_review_work() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        lanes: LanePolicy {
+            invariant_check: false,
+            code_review: true,
+        },
+        ..config()
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &adopt("adp1", 'c', "cr-1"), NOW).unwrap(),
+    );
+    // The binding-derived diff target: the adopted change's recorded
+    // head; no target-revision observation exists.
+    let adopted_target = DiffTarget {
+        change: ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: None,
+        },
+        head: rev(&hex40('c')),
+        base: None,
+        target_revision: None,
+    };
+    // The converge lane's first pass mints and discharges its review.
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config, &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let review_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the adopted Work's recorded Review role mints a request");
+    assert_eq!(review_request.role, InvocationRole::Review);
+    let mut review = recorded_invocation(&e1, "adp1-review");
+    review.role = InvocationRole::Review;
+    review.request_id = review_request.request_id.clone();
+    review.state = InvocationState::Done;
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: review_request.request_id,
+            },
+            Effect::InsertInvocation { invocation: review },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    // The review delivers a complete round over the bound head carrying
+    // one finding → the #574 pause for human disposition.
+    seal_review_for_target(&store, &config, &work_id, &adopted_target, &["f1"]);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // The settle lane's remaining evidence: the required check on the
+    // bound head.
+    emit_work_fact(
+        &store,
+        &work_id,
+        ObservationFact::Check {
+            change: adopted_target.change.clone(),
+            head: adopted_target.head.clone(),
+            check_id: "ci".into(),
+            producer: publisher(),
+            conclusion: CheckConclusion::Success,
+        },
+    );
+
+    // All-dismiss judgment, then release — E1 requeues under it.
+    let v = work_version(&store, &work_id);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(
+                &store,
+                "adp2",
+                &work_id,
+                v,
+                &hex40('c'),
+                FindingChoice::Dismiss,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &release_request("adp3", &work_id, v + 1, &hex40('c')),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The requeued default is the adopted Work's Review — and the
+    // terminal judgment suppresses it: no new round, no burned round
+    // account, the Execution waits on the settle lane.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 10)?.is_none(),
+                "an all-dismiss judgment authorizes no re-review"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting);
+    assert_eq!(e.next_role, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review request is minted"
+    );
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the discharged round is not re-covered"
+    );
+
+    // The settle lane confirms the reviewed head — the adopted Work
+    // completes on the review lane's discharge alone.
+    let report = sweep(&store, &config, NOW + 20).unwrap();
+    assert_eq!(report.completed, 1, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Succeeded);
+    let outcome = e.outcome.expect("completion records an outcome");
+    assert!(
+        outcome
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(&hex40('c'))),
+        "the verified head is the reviewed one: {:?}",
+        outcome.detail
+    );
+}
+
 /// #574/G25: findings that land while a writer still runs reach the
 /// human-decision gate when the Execution settles into `waiting` — the
 /// gate is level-triggered on the sealed record, not edge-triggered on

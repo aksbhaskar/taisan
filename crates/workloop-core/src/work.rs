@@ -2990,15 +2990,20 @@ pub fn admit_queued(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
+    let work = tx.work(&execution.work_id)?;
+    // Both review-only flavors count as adopted — the `adopt` binding
+    // (`change_binding`) and the review-arm Work (`provenance == Adopted`,
+    // whose `change_binding` column is NULL, arm.rs D2).
+    let adopted = work
+        .as_ref()
+        .is_some_and(|w| w.change_binding.is_some() || w.provenance == WorkProvenance::Adopted);
     let role = match &execution.next_role {
         Some(role) => role.clone(),
         // An adopted Work's unarmed default is Review, never Coding:
         // the change's head is produced outside this Work and only
-        // converges (#382).
+        // converges (#382). A Coding default on either flavor mints a
+        // produce the lane never asked for.
         None => {
-            let adopted = tx
-                .work(&execution.work_id)?
-                .is_some_and(|w| w.change_binding.is_some());
             if adopted {
                 InvocationRole::Review
             } else {
@@ -3006,6 +3011,78 @@ pub fn admit_queued(
             }
         }
     };
+    // The judged round still binds the current target, is complete,
+    // and every decision in it resolved accept/dismiss: the judgment's
+    // own continuation is completion over the reviewed head — the
+    // settle lane — never a re-produce and never another covering pass.
+    // r5-D1: an all-dismiss `release-judgment` left `next_role` unset,
+    // defaulted the requeue to `Coding`, and delivered an unreviewed
+    // head to the change; the same release on an adopted (review-only)
+    // Work re-mints a Review — the default or the arm-recorded role —
+    // that re-covers the judged head, re-pauses on a recurring finding
+    // set, and burns the round account until the bound fails
+    // (review.rs `repair_gate`: decided non-fix findings settle
+    // WITHOUT a pass). `complete` is required because a partial judged
+    // round still owes the lane a covering pass — suppressing that mint
+    // would park the Execution in `waiting` with no way to complete.
+    // The suppression binds THIS seam only — the requeue's resolved
+    // role. Explicit mints (`admit_queued_role`) are deliberate
+    // requests: the arming gate's re-cover — same-head finding growth
+    // seals a new round (evidence-gates.md) — `requeue_empty_produce`'s
+    // owed re-drive (#577), conflict-repair's Fix, and the pre-publish
+    // check all mint under their own authority. A stale judgment
+    // suppresses nothing (#573), and `fix`/`wait` decisions keep their
+    // semantics: the demanded re-produce or held continuation still
+    // resolves.
+    if execution.state == ExecutionState::Queued
+        && matches!(role, InvocationRole::Coding | InvocationRole::Review)
+        && let Some(judgment) = tx.latest_judgment(&execution.work_id)?
+        && let Some(target) = current_target(tx, &execution.work_id)?
+        && latest_round_for_target(tx, &execution.work_id, &target)?
+            .is_some_and(|round| round.id == judgment.round_id && round.completeness == "complete")
+        && judgment
+            .decisions
+            .iter()
+            .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss))
+    {
+        let produce_owed = match role {
+            // …unless the Execution owes a produced revision: the latest
+            // Done writer's produce settled terminally empty — #577's
+            // `requeue_empty_produce` drives exactly that re-queue, and
+            // suppressing it would loop the lane `waiting` → `queued` →
+            // `waiting` forever.
+            InvocationRole::Coding => {
+                let invocations = tx.invocations_for_execution(&execution.id)?;
+                match invocations.iter().rposition(|i| {
+                    matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                        && i.state == InvocationState::Done
+                }) {
+                    Some(index) => settled_empty_produce(tx, &invocations[index])?,
+                    // No Done writer on an adopted Work is NOT an owed
+                    // produce: the judged head came from outside this
+                    // lane (#311/#382). On a non-adopted Execution it
+                    // still is — a retry/recovery successor's scan is
+                    // empty because its writer has not run yet, and
+                    // `assess_completion` requires a Done writer on the
+                    // same Execution, so suppressing the mint would park
+                    // it in the settle lane until the runtime bound.
+                    None => !adopted,
+                }
+            }
+            _ => false,
+        };
+        if !produce_owed {
+            let mut next = execution.clone();
+            next.state = ExecutionState::Waiting;
+            next.waiting_reason = Some(WaitingReason::Reconciliation);
+            next.next_role = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: execution.state.clone(),
+            })?;
+            return Ok(None);
+        }
+    }
     admit_queued_role(tx, config, execution_id, role, now_unix_seconds)
 }
 
@@ -3174,7 +3251,9 @@ pub fn admit_queued_role(
     // Only the writer roles consume that authorization: a Review or
     // InvariantCheck admission produces the evidence the next judgment
     // binds — gating it would deadlock the lane on the stale judgment it
-    // exists to supersede (#573).
+    // exists to supersede (#573). The terminal-judgment suppression of a
+    // requeue's resolved role lives in `admit_queued` — this seam's mints
+    // are all explicit requests.
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix)
         && let Some(judgment) = tx.latest_judgment(&work.id)?
         && let Some(target) = current_target(tx, &work.id)?
@@ -7104,6 +7183,37 @@ fn assess_completion(
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
     };
+    // `succeeded` binds only the head the newest applied `push_ref`
+    // actually delivered: the receipt's `RefPublished` read-back is the
+    // durable published-head record. A recorded position naming a
+    // different revision proves the change's head moved past the
+    // verified and reviewed target — the r5-D1 ordering hole, where a
+    // post-judgment produce re-run's push applied while the `ChangeHead`
+    // observation still lagged a source read, and `succeeded` recorded
+    // "verified target b6e645c" beside a PR head that was already
+    // `2a82301`. Hold success here: the move arrives as `ChangeHead`,
+    // re-binds `current_target`, and every lane gate below re-evaluates
+    // on the new head before it can confirm.
+    if intents
+        .iter()
+        .filter(|i| {
+            i.work_id == work.id
+                && i.status == HostActionStatus::Applied
+                && matches!(i.action, HostAction::PushRef { .. })
+        })
+        .max_by_key(|i| i.created_seq)
+        .is_some_and(|push| {
+            push.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    NormalizedEffectFact::RefPublished { observed, .. }
+                        if observed != &target.head
+                )
+            })
+        })
+    {
+        return Ok(());
+    }
     let observations = tx.observations_for_work(&work.id)?;
     // Declared checks: latest conclusion per named check on the current
     // head must be `success`.
