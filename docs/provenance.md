@@ -246,4 +246,6 @@ audit document.
   `runtime_limit_seconds`, claim TTLs) are re-modeled from operational
   limits that were previously implicit.
 - **Open questions.** Whether capacity should be per-host, per-repository,
-  or global is unresolved until multi-host scope is considered.
+  or global is settled for the current model: it stays one flat global slot
+  count, with per-repo caps left unserved pending evidence
+  ([ADR-003](capacity-model-decision.md)). Multi-host scope remains open.
