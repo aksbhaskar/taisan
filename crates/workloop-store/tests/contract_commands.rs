@@ -881,6 +881,19 @@ fn cancel_noop_reports_the_current_version() {
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("n1"), NOW).unwrap());
     force_state(&store, &e1, ExecutionState::Stopping);
+    // A failure stop already in flight retains its recorded cause: the
+    // contract's idempotent no-op covers only this and the repeat
+    // `desired=cancel` case — a repair-pause desire is overridden
+    // instead (see cancel_during_repair_stop_* below).
+    let mut stopping = read_execution(&store, &e1);
+    stopping.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: stopping,
+            expected_state: ExecutionState::Stopping,
+        }],
+    );
     let d = handle_command(
         &store,
         &config(),
@@ -4183,6 +4196,482 @@ fn cancel_noop_reports_the_stored_version() {
     }
     let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
     assert_eq!(stored.version, 2, "a no-op produced no version bump");
+}
+/// Regression (#576, v0.4 acceptance r4): a cancel accepted while the
+/// Execution is `stopping` under a recorded repair-pause desire is not
+/// a no-op — the contract's idempotent no-op covers only the
+/// desired=cancel/fail stops already in flight. The operator's kill
+/// overrides the in-flight stop: the decision records `desired=cancel`
+/// and retires the Work's `pending` host intents in the same
+/// transaction, so the writer-gone settle lands `cancelled` — never
+/// `paused` with live writes a later drain (post-restart included)
+/// fires under the Execution's identity.
+#[test]
+fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rs1"), NOW).unwrap());
+    // Admission reserves workspace + branch and takes the slot — the
+    // holdings the cancelled settle must release.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "admission reserves workspace + branch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    // Park the Execution mid-stop on a repair desire — what
+    // `pause_for_repair` records while writer-stop proof is pending.
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Pause);
+    parked.pause_reason = Some("fix_budget_exhausted".into());
+    parked.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    // A `pending` write minted before the stop — the republish push a
+    // repair hold parks on — plus the pause's own requeue schedule.
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rs-pending".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", work_id.0),
+                        produced: rev("produced-d04"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+            Effect::InsertRecoveryIntent {
+                intent: RecoveryIntent {
+                    intent_id: "ri-rs".into(),
+                    work_id: work_id.clone(),
+                    execution_id: Some(e1.clone()),
+                    kind: "requeue".into(),
+                    due_at_unix_seconds: 0,
+                    generation: 0,
+                    evidence_basis: "fix_budget_exhausted".into(),
+                    state: RecoveryIntentState::Pending,
+                    retirement_reason: None,
+                    retirement_generation: None,
+                    scheduled_seq: 0,
+                },
+            },
+        ],
+    );
+    // The operator cancels while the stop is still in flight — a real
+    // transition, not a swallowed no-op: `desired=cancel` records with
+    // a version bump and the unattempted write tombstones with the
+    // decision, never waiting for the terminal record.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "rs2",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(*work_version, Some(2), "the override commits a new version");
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(
+        e.desired_action,
+        Some(DesiredAction::Cancel),
+        "the operator's kill overrides the in-flight repair stop"
+    );
+    let status_of = |action_id: &str| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .find(|i| i.action_id == action_id)
+                    .map(|i| i.status))
+            })
+            .unwrap()
+            .expect("intent exists")
+    };
+    assert_eq!(
+        status_of("act-rs-pending"),
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the unattempted write is tombstoned with the cancel decision"
+    );
+    // The window the override creates: between the recorded cancel and
+    // writer-stop proof the Execution is still `stopping`. A due
+    // recovery pass must hold the pause's requeue schedule — firing it
+    // mid-stop would be the same leak class this fix closes.
+    fire_due_recovery(&store, NOW);
+    let held = store
+        .transact(|tx| {
+            Ok(tx
+                .recovery_intents()?
+                .into_iter()
+                .find(|i| i.intent_id == "ri-rs")
+                .map(|i| i.state))
+        })
+        .unwrap()
+        .expect("recovery intent exists");
+    assert_eq!(
+        held,
+        RecoveryIntentState::Pending,
+        "the stopping window holds the requeue intent"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Stopping,
+        "a held recovery pass does not disturb the in-flight stop"
+    );
+    // Writer-stop proof lands the recorded desire — `cancelled`, never
+    // `paused` holding live writes.
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rs".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Cancelled);
+    assert_eq!(e.terminal_code.as_deref(), Some("cancelled"));
+    // The cancelled settle releases what admission reserved and held.
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "the cancelled settle releases the retained reservations"
+    );
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the cancelled settle frees the held slot"
+    );
+    // Post-restart drain safety: the retired write resolves at the
+    // gate — it can never fire under the dead Execution's identity.
+    assert_eq!(
+        gate_intent_write(&store, &work_id, "act-rs-pending", true).unwrap(),
+        IntentWriteGate::Resolve
+    );
+    // The pause's own requeue schedule is tombstoned terminal — it can
+    // never requeue the cancelled Execution.
+    fire_due_recovery(&store, NOW);
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .recovery_intents()?
+                .into_iter()
+                .find(|i| i.intent_id == "ri-rs"))
+        })
+        .unwrap()
+        .expect("recovery intent exists");
+    assert_eq!(intent.state, RecoveryIntentState::Retired);
+}
+/// Contract: a cancel accepted while the Execution is `stopping` under
+/// a recorded `fail` desire is an idempotent no-op — the failure cause
+/// is retained and the stop continues (lifecycle.md). `pending` writes
+/// stay live: the terminal settle drains outstanding effects before
+/// the terminal record — that drain is contractual, not the leak #576
+/// names.
+#[test]
+fn cancel_during_fail_stop_is_idempotent_noop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-fs-pending".into(),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("produced-f00"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Pending,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "fs2",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                *work_version,
+                Some(1),
+                "an idempotent no-op reports the stored version"
+            );
+        }
+        other => panic!("expected accepted no-op, got {other:?}"),
+    }
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.desired_action,
+        Some(DesiredAction::Fail),
+        "the recorded failure cause is retained"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .unwrap()
+            .version,
+        1,
+        "a no-op produced no version bump"
+    );
+    let status = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == "act-fs-pending")
+                .map(|i| i.status))
+        })
+        .unwrap()
+        .expect("intent exists");
+    assert_eq!(
+        status,
+        HostActionStatus::Pending,
+        "outstanding effects drain before the terminal record under desired=fail"
+    );
+}
+/// A repeat cancel while the first cancel's stop is still resolving is
+/// the same contractual idempotent no-op as `desired=fail`: no version
+/// bump, and the recorded `cancel` desire is retained (lifecycle.md).
+#[test]
+fn cancel_during_cancel_stop_is_idempotent_noop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cs1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Cancel);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "cs2",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                *work_version,
+                Some(1),
+                "a repeat cancel is an idempotent no-op"
+            );
+        }
+        other => panic!("expected accepted no-op, got {other:?}"),
+    }
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.desired_action,
+        Some(DesiredAction::Cancel),
+        "the in-flight cancel's desire is retained"
+    );
+}
+/// An `unknown{attempt_started}` intent — an effect that may already
+/// have landed — is never tombstoned by the cancel: it stays
+/// reconcilable and keeps the terminal settle deferred until its
+/// receipt lands (lifecycle.md rule 6).
+#[test]
+fn cancel_during_repair_stop_keeps_unknown_reconcilable() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("uk1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Pause);
+    parked.pause_reason = Some("fix_budget_exhausted".into());
+    parked.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-uk-inflight".into(),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("produced-a1"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Unknown {
+                    reason: "attempt_started".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "uk2",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.desired_action, Some(DesiredAction::Cancel));
+    let status_of = |action_id: &str| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .find(|i| i.action_id == action_id)
+                    .map(|i| i.status))
+            })
+            .unwrap()
+            .expect("intent exists")
+    };
+    assert_eq!(
+        status_of("act-uk-inflight"),
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "a possibly-landed effect stays reconcilable — never retired"
+    );
+    let exit = || Observation {
+        delivery: None,
+        subject_work_id: None,
+        subject_execution_id: Some(e1.clone()),
+        fact: ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-uk".into()),
+            process_identity: "1@1".into(),
+            state: ProcessStateFact::Exited,
+            exit_code: Some(0),
+        },
+        observed_unix_seconds: NOW,
+    };
+    // Writer-stop proof arrives, but the outstanding effect defers the
+    // terminal settle — a cancellation is not recorded while a write
+    // may still be reconciled.
+    workloop_core::work::handle_observation(&store, &config(), &exit(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Stopping,
+        "the terminal record waits on the outstanding effect"
+    );
+    apply_effects(
+        &store,
+        &[Effect::UpdateHostActionIntent {
+            action_id: "act-uk-inflight".into(),
+            status: HostActionStatus::Applied,
+            authenticated_actor: Some(publisher()),
+            effects: vec![],
+        }],
+    );
+    workloop_core::work::handle_observation(&store, &config(), &exit(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Cancelled,
+        "the reconciled effect lets the recorded cancel settle"
+    );
 }
 #[test]
 fn cancel_queued_releases_the_resumed_executions_reservations() {

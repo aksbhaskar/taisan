@@ -2467,7 +2467,36 @@ fn decide_cancel(
                 Ok(accept(effects, next_work.version))
             }
         }
-        ExecutionState::Stopping => Ok(accept(vec![], work.version)),
+        ExecutionState::Stopping => {
+            if matches!(
+                execution.desired_action,
+                Some(DesiredAction::Cancel) | Some(DesiredAction::Fail)
+            ) {
+                // A cancel/fail stop already recorded keeps its cause:
+                // the contract's idempotent no-op (lifecycle.md).
+                Ok(accept(vec![], work.version))
+            } else {
+                // A repair-pause or continue stop in flight loses to
+                // the operator's cancel — that desire only reaches
+                // `paused`, and a `paused` Execution's `pending` writes
+                // stay live for the next drain (post-restart included).
+                // Recording `cancel` makes the writer-gone settle land
+                // `cancelled`, and the unattempted writes tombstone
+                // with the decision rather than the terminal record
+                // (#576).
+                let mut next = execution.clone();
+                next.desired_action = Some(DesiredAction::Cancel);
+                let mut effects = vec![
+                    bump,
+                    Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: ExecutionState::Stopping,
+                    },
+                ];
+                effects.extend(retire);
+                Ok(accept(effects, next_work.version))
+            }
+        }
         ExecutionState::Succeeded | ExecutionState::Failed | ExecutionState::Cancelled => {
             Ok(accept(vec![], work.version))
         }
