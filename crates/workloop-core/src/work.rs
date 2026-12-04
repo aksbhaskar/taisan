@@ -6167,8 +6167,18 @@ fn maybe_publish(
         // `waiting → ready` request path (#382). The gate's verdict is
         // irrelevant here — there is no publication chain to fall
         // through to.
-        if work.change_binding.is_some() && spec.payload.lanes.invariant_check {
-            invariant_lane_gate(tx, config, &work, execution, &invocations, now_unix_seconds)?;
+        if work.change_binding.is_some() {
+            // Undispositioned findings reach the human gate ahead of
+            // the check mint: the recorded judgment decides whether
+            // the lane owes any further evidence at all, and a mint
+            // that outran it would spend a bounded Invocation on a
+            // target the judgment may stale (#574).
+            if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
+                return Ok(());
+            }
+            if spec.payload.lanes.invariant_check {
+                invariant_lane_gate(tx, config, &work, execution, &invocations, now_unix_seconds)?;
+            }
         }
         return Ok(());
     };
@@ -6864,6 +6874,48 @@ fn assessment_unproven_items(
         .flatten())
 }
 
+/// The human-judgment gate is level-triggered: a sealed complete
+/// round on the current target whose occurrences carry no recorded
+/// judgment pauses the Execution for human disposition. Findings
+/// that landed while a writer still ran reach the gate here — this
+/// pass runs on every observation tail and every timed sweep, so
+/// the trigger is the durable record, never the review event (#574).
+/// A round carrying any recorded judgment is dispositioned: its
+/// continuation belongs to `release_judgment`, not to a second
+/// pause. Returns `true` when the gate paused the Execution.
+fn pause_for_undispositioned_findings(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    if let Some(target) = current_target(tx, &execution.work_id)?
+        && let Some(round) = latest_round_for_target(tx, &execution.work_id, &target)?
+        && round.completeness == "complete"
+        && !tx.occurrences(&round.id)?.is_empty()
+        && tx.judgment_for_round(&round.id)?.is_none()
+    {
+        pause_for_repair(
+            tx,
+            execution,
+            "review_findings",
+            "review findings require human disposition",
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        // Every writer is already resolved (the check at the top of
+        // this pass), so the recorded pause settles immediately — the
+        // same writer-stop proof the invariant lane gates apply.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// `succeeded` requires the required stage effects applied, the declared
 /// checks passing on the current target, the enabled lanes satisfied by
 /// their exact evidence, and no unresolved writer, gate, or outgoing
@@ -6935,37 +6987,7 @@ fn assess_completion(
         }
         return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
     }
-    // The human-judgment gate is level-triggered: a sealed complete
-    // round on the current target whose occurrences carry no recorded
-    // judgment pauses the Execution for human disposition. Findings
-    // that landed while a writer still ran reach the gate here — this
-    // pass runs on every observation tail and every timed sweep, so
-    // the trigger is the durable record, never the review event (#574).
-    // A round carrying any recorded judgment is dispositioned: its
-    // continuation belongs to `release_judgment`, not to a second
-    // pause.
-    if let Some(target) = current_target(tx, &execution.work_id)?
-        && let Some(round) = latest_round_for_target(tx, &execution.work_id, &target)?
-        && round.completeness == "complete"
-        && !tx.occurrences(&round.id)?.is_empty()
-        && tx.judgment_for_round(&round.id)?.is_none()
-    {
-        pause_for_repair(
-            tx,
-            execution,
-            "review_findings",
-            "review findings require human disposition",
-            vec![RepairPrerequisite::OperatorDecision],
-            now_unix_seconds,
-        )?;
-        // Every writer is already resolved (the check at the top of
-        // this pass), so the recorded pause settles immediately — the
-        // same writer-stop proof the invariant lane gates apply.
-        if let Some(current) = tx.execution(&execution.id)?
-            && current.state == ExecutionState::Stopping
-        {
-            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-        }
+    if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
         return Ok(());
     }
     let work = tx

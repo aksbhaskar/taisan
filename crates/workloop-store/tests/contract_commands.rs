@@ -2654,6 +2654,42 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
 
 // ---- Judgment-gate reachability (issues #573, #574) ----
 
+/// A 40-hex commit object spelling — the adopt binding pins exact
+/// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;
+/// distinct tags give distinct objects.
+fn hex40(tag: char) -> String {
+    tag.to_string().repeat(40)
+}
+
+/// An `adopt` command over `change_id`: the binding carries the
+/// durable change id and exact 40-hex head/base, like the CLI mints
+/// after its boundary resolution. The adopted Work owes no open
+/// receipt — its recorded binding is the diff-target authority
+/// (review-arming.md §4.1, D2). One live adoption per change: tests
+/// adopting twice must name distinct change ids.
+fn adopt(key: &str, head: char, change_id: &str) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Adopt {
+            intent: "converge the existing change".into(),
+            sources: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+            binding: Box::new(AdoptBinding {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted(change_id),
+                    display_number: None,
+                },
+                source_branch: "feat-adopted".into(),
+                target_branch: "main".into(),
+                head: rev(&hex40(head)),
+                base: rev(&hex40('b')),
+            }),
+        },
+    )
+}
+
 /// #573/G19: the judgment gate binds writers only. A judgment recorded
 /// for a superseded target keeps refusing writer admissions — but the
 /// armed Review is read-only evidence collection: it must still admit,
@@ -3472,6 +3508,251 @@ fn sweep_pauses_a_waiting_execution_with_undispositioned_findings() {
     assert_eq!(
         e.repair_prerequisites,
         vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
+/// #574/G25 on the shape CV-1 hit it: the adopted Work's diff target
+/// resolves through its recorded binding — `applied_opened_change`
+/// returns the binding pair without an open receipt, and the head
+/// falls back to the admission anchor — so the level-triggered
+/// findings gate must reach it through that fallback, not the lane's
+/// observation chain.
+#[test]
+fn sweep_pauses_a_waiting_adopted_execution_with_undispositioned_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &adopt("ad-sweep", 'a', "cr-1"), NOW).unwrap(),
+    );
+    seal_review(&store, &work_id, &hex40('a'), &["f1"]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
+/// The findings gate is lane-independent: an adopted Work whose frozen
+/// spec disabled `invariant_check` owes no check mint at all, yet
+/// undispositioned findings still pause it — the gate runs ahead of
+/// the lane flag, not inside it (#574, manifest-matching FIND-001).
+#[test]
+fn sweep_pauses_a_waiting_adopted_execution_without_invariant_lane() {
+    let lane_off = WorkloopConfig {
+        lanes: LanePolicy {
+            invariant_check: false,
+            ..LanePolicy::default()
+        },
+        ..config()
+    };
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &lane_off, &adopt("ad-sweep-off", 'e', "cr-1"), NOW).unwrap(),
+    );
+    seal_review(&store, &work_id, &hex40('e'), &["f1"]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    sweep(&store, &lane_off, NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
+/// The unresolved-writer hold applies before the adopted branch's
+/// gate: a live writer keeps both the findings pause and
+/// `release_judgment` ineligible on the adopted shape (#574,
+/// manifest-matching FIND-002).
+#[test]
+fn an_unresolved_writer_holds_the_adopted_findings_gate_and_release() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &adopt("ad-hold", 'f', "cr-1"), NOW).unwrap(),
+    );
+    seal_review(&store, &work_id, &hex40('f'), &["f1"]);
+    let mut live = recorded_invocation(&e1, "inv-ad-hold1");
+    live.role = InvocationRole::Fix;
+    apply_effects(&store, &[Effect::InsertInvocation { invocation: live }]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    // Undispositioned findings plus a live writer: the gate must hold
+    // — pausing mid-write would strand the writer's own evidence.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "a live writer holds the findings gate open"
+    );
+
+    // The judgment records fine over a live writer (`decide_judge`
+    // gates on the round, not on writers), but the release it arms
+    // stays ineligible until the writer resolves.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(
+                &store,
+                "ad-hold2",
+                &work_id,
+                2,
+                &hex40('f'),
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &release_request("ad-hold3", &work_id, 3, &hex40('f')),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+}
+
+/// The `waiting` release reaches the adopted Work the same way: a
+/// round sealed on the binding-derived target carries the judgment
+/// `release_judgment` binds, and the judged `fix` outranks the
+/// adopted Execution's arm-recorded `Review` (#574).
+#[test]
+fn release_judgment_requeues_a_waiting_adopted_execution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &adopt("ad-rel", 'c', "cr-1"), NOW).unwrap(),
+    );
+    seal_review(&store, &work_id, &hex40('c'), &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(
+                &store,
+                "ad-rel2",
+                &work_id,
+                2,
+                &hex40('c'),
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &release_request("ad-rel3", &work_id, 3, &hex40('c')),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    assert_eq!(e.waiting_reason, None);
+}
+
+/// CV-1's starvation shape exactly: the adopted Execution's recorded
+/// role is `Review` — admitting a review first would seal a round the
+/// `fix` judgment never bound — so a bare `resume` must requeue the
+/// judged `fix`, and only while that judgment binds the current
+/// target (#574).
+#[test]
+fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &adopt("ad-resume", 'd', "cr-1"), NOW).unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e1).next_role,
+        Some(InvocationRole::Review),
+        "the adopted Work's recorded role is the review arm's"
+    );
+    seal_review(&store, &work_id, &hex40('d'), &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(
+                &store,
+                "ad-resume2",
+                &work_id,
+                2,
+                &hex40('d'),
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Paused);
+
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ad-resume3",
+                CommandBody::Resume {
+                    work_id: work_id.clone(),
+                    expected_work_version: 3,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the judged fix outranks the adopted Work's recorded Review"
+    );
+
+    // With no judgment on the current round the recorded role
+    // survives: the wiring is a disposition lookup, never an
+    // overwrite.
+    let (work_id2, e2) = accepted_with_execution(
+        &handle_command(&store, &config(), &adopt("ad-resume4", 'e', "cr-2"), NOW).unwrap(),
+    );
+    force_state(&store, &e2, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ad-resume5",
+                CommandBody::Resume {
+                    work_id: work_id2,
+                    expected_work_version: 1,
+                    execution_id: e2.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e2).next_role,
+        Some(InvocationRole::Review)
     );
 }
 
