@@ -28,6 +28,13 @@
 
 - PR titles and descriptions are written in English.
 
+## Releases
+
+- Plan and execute release acceptance according to `docs/release-policy.md`.
+  Record the acceptance class, scope, evidence reuse, and owner sign-off in
+  the release tracking issue and version-specific acceptance record.
+- Release preparation does not authorize live external effects or publication.
+
 ## Verification
 
 ```bash
