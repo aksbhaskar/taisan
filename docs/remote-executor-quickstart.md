@@ -89,7 +89,7 @@ mid-bootstrap abort.
 
 | Check | Command / condition |
 | --- | --- |
-| Coordinator: `taisan` built or installed | `taisan --version` |
+| Coordinator: `taisan` built or installed | `"$TAISAN" --help` (set in §4.2) exits 0 and prints usage — there is no `--version` flag on this revision |
 | Coordinator: ssh client | `ssh -V` (OpenSSH; `BatchMode` required) |
 | Coordinator: python3 (digest derivation) | `python3 --version` |
 | macOS coordinator: Lima installed | `limactl --version` (`brew install lima`) |
@@ -137,6 +137,15 @@ cargo build --release -p workloop-cli --bin taisan
 cargo build --release -p workloop-fixture-worker
 # real recipe only:
 cargo build --release -p taisan-worker-claude
+```
+
+Pin the freshly-built coordinator binary for the rest of this run —
+later commands must exercise *this* revision, not whatever `taisan`
+may already sit on `PATH` (e.g. a package-manager install):
+
+```bash
+export TAISAN="$PWD/target/release/taisan"
+"$TAISAN" --help    # preflight: usage prints, exit 0
 ```
 
 Endpoint binaries — build for the endpoint's architecture
@@ -322,7 +331,7 @@ the incarnation. There is no standalone ping — the real check is the
 first remote dispatch's handshake, which surfaces typed refusals on
 failure (`endpoint_mismatch`, `configuration_mismatch`, …).
 
-**Check** (coordinator side): `taisan --db <db> --config <record>
+**Check** (coordinator side): `"$TAISAN" --db <db> --config <record>
 work-list` validates the record parses; the first `run` pass exercises
 the session.
 
@@ -346,17 +355,22 @@ containment primitive is needed.
    (`roles.coding = "remote"`).
 2. Endpoint: `endpoint.toml` as shipped — fixture `worker_argv`,
    `taisan-reference-v0.1`.
-3. `git init /abs/path/to/local-checkout && git -C <it> commit
-   --allow-empty -m init` — `source_path` must resolve a base
-   revision, or dispatch refuses `request.base_unavailable` before any
-   session is attempted.
-4. `taisan --db smoke.db --config workloop.config.json submit
+3. `git init /abs/path/to/local-checkout` then give the scratch repo a
+   committer identity *inside that repo* and commit:
+   `git -C <it> config user.name smoke && git -C <it> config
+   user.email smoke@localhost && git -C <it> commit --allow-empty
+   -m init` — `source_path` must resolve a base revision, or dispatch
+   refuses `request.base_unavailable` before any session is attempted.
+   The repo-local `git config` calls are required on a clean machine:
+   `git commit` fails without an identity and you should not rely on a
+   global one existing.
+4. `"$TAISAN" --db smoke.db --config workloop.config.json submit
    --intent "remote smoke"` → a `work_id`.
-5. `taisan --db smoke.db --config workloop.config.json run --ticks 4
+5. `"$TAISAN" --db smoke.db --config workloop.config.json run --ticks 4
    --interval 5` — one pass dispatches remote Coding (session open →
    `prepare` → `start`), later passes collect the report and artifacts
    (`observe`/`collect`/`acknowledge`).
-6. Observe: `taisan ... work-detail --work <id>` shows the request's
+6. Observe: `"$TAISAN" ... work-detail --work <id>` shows the request's
    `executor`, endpoint binding, and liveness — `refused` rows carry
    the typed refusal class (coordinator-side `request.*` classes, or
    the endpoint's typed reason such as `configuration_mismatch` /
@@ -375,7 +389,7 @@ rows to probe deliberately:
 - stop `serve` or point `host` at nothing → `placement_unavailable`
   (session open fails before any operation).
 
-Selector composition, deterministic: `taisan ... propose --snapshot
+Selector composition, deterministic: `"$TAISAN" ... propose --snapshot
 docs/examples/v0.4/selector-snapshot.json` admits the snapshot's
 proposal through the same `submit` path (the `selector` section must be
 present). The admitted Work then waits on the fixture adapter's
@@ -407,7 +421,7 @@ already claimed. Keep every smoke db inside its own directory:
 
 ```bash
 mkdir -p /tmp/smoke-2
-taisan --db /tmp/smoke-2/smoke.db --config workloop.config.json run
+"$TAISAN" --db /tmp/smoke-2/smoke.db --config workloop.config.json run
 ```
 
 **Archive endpoint request records between fresh databases.** A fresh
@@ -423,9 +437,17 @@ mkdir -p ~/taisan/state/requests-archived-$(date +%Y%m%d)
 mv ~/taisan/state/requests/* ~/taisan/state/requests-archived-$(date +%Y%m%d)/
 
 # on the coordinator
-taisan --db <db> --config <config> resume \
+"$TAISAN" --db <db> --config <config> resume \
   --work <w> --execution <e> --expected-version <v>
 ```
+
+Only archive records whose owning runs have settled — every record in
+`requests/` is an acknowledged/terminal leftover from a finished
+coordinator db. Never move a record that could still be in flight
+(uncollected work, a live `--interval` run on another db): archiving an
+in-flight record orphans its durable receipt and the collection replay
+loses its binding. When in doubt, leave it — a stale record only costs
+one `conflicting_replay` pause.
 
 The same collision fires between two *live* databases dispatching to
 one endpoint — a second concurrent coordinator re-mints the same
@@ -581,7 +603,7 @@ in its own `state_root`.
 Never destroy the endpoint while it might hold uncollected work. The
 order is load-bearing:
 
-1. **Drain the coordinator**: run `taisan ... run` passes until
+1. **Drain the coordinator**: run `"$TAISAN" ... run` passes until
    `work-list`/`attention` show no remote-bound Work pending
    collection, and `work-detail` shows remote executor rows at
    terminal state (collected + acknowledged). Acknowledgement tombstones
