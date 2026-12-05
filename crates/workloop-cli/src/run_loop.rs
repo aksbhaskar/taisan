@@ -5519,20 +5519,31 @@ mod tests {
         );
     }
 
-    /// Regression (#453): a cancelled execution's pending `push_ref`
-    /// never reaches the drain — the cancel decision tombstones the
-    /// unattempted write, the first unscoped run pass after the cancel
-    /// attempts nothing, and no new `push_ref` intent is minted
-    /// between the cancel and the terminal settle.
+    /// The cancel side of the tombstone window, locked end-to-end:
+    /// the cancel decision retires the unattempted `push_ref` in its
+    /// own commit (#576), so a live `pending` write under a
+    /// `stopping`-for-cancel Execution is a shape commands cannot
+    /// produce — the #453 drain gate is never what keeps this write
+    /// from firing. What this pins is that the decision-side
+    /// tombstone holds across the whole cancel→settle window: the
+    /// first unscoped run pass after the cancel fires nothing and
+    /// mints no replacement intent, the remote stays untouched, and
+    /// the settle lands the Execution `Cancelled` once the stop
+    /// proof arrives. The gate-side coverage for a live `pending`
+    /// under a non-live parent is
+    /// `a_stopping_executions_pending_push_is_skipped_by_the_drain`,
+    /// and the settle-side retire under a fail desire is the
+    /// `fail_stop_settles_and_retires_an_unattemptable_pending_intent`
+    /// contract test.
     #[test]
-    fn a_cancelled_executions_pending_push_never_reaches_the_drain() {
+    fn a_cancelled_executions_tombstoned_pending_push_never_fires() {
         let store = SqliteStore::in_memory(2).unwrap();
         let (w, e) = submit(&store, "k-cancel-push");
         let settings = settings();
         let mut adapter = production_adapter(FakeGitHub::new());
         run_production(&store, &settings, &mut adapter, &mut || NOW);
         // A live writer exists so the cancel parks `stopping` on the
-        // stop proof — the exact cancel→settle window #453 names.
+        // stop proof — the cancel→settle window this test walks.
         let request = store
             .transact(|tx| {
                 Ok(tx
@@ -5605,9 +5616,10 @@ mod tests {
             "the cancel's commit tombstones the unattempted write"
         );
 
-        // The reproduction: an unscoped pass on the leftover state.
-        // The remote is resolvable (branch absent) — pre-fix this
-        // would have fired the write.
+        // An unscoped pass on the leftover state: the remote is
+        // resolvable (branch absent), but the tombstoned row is the
+        // durable record — the drain must find nothing live to fire
+        // and mint no replacement.
         adapter
             .client_mut()
             .branches
@@ -5634,15 +5646,14 @@ mod tests {
                     .action_intents()?
                     .into_iter()
                     .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
-                    .map(|i| i.status)
+                    .map(|i| i.action_id)
                     .collect::<Vec<_>>())
             })
             .unwrap();
-        assert!(
-            pushes
-                .iter()
-                .all(|s| !matches!(s, HostActionStatus::Pending | HostActionStatus::Applied)),
-            "no new push_ref intent started between the cancel and the settle: {pushes:?}"
+        assert_eq!(
+            pushes,
+            [push_id.as_str()],
+            "no replacement push_ref intent was minted between the cancel and the settle"
         );
 
         // Settle completes on the stop proof; the remote stays
@@ -5681,13 +5692,7 @@ mod tests {
     /// is `stopping` — the cancel→settle or repair-stop window — is
     /// non-live and must be skipped, never fired. The drain's
     /// admission gate is the only belt under the decision-side retire.
-    ///
-    /// REPRODUCES the #453 defect today: the gate refuses only a
-    /// *terminal* latest Execution, so the write fires. Ignored until
-    /// the apply-side non-live-parent gate lands; kept as the
-    /// deterministic reproduction.
     #[test]
-    #[ignore = "#453 defect reproduced: drain fires under a stopping parent"]
     fn a_stopping_executions_pending_push_is_skipped_by_the_drain() {
         let store = SqliteStore::in_memory(2).unwrap();
         let (w, e) = submit(&store, "k-stopping-push");

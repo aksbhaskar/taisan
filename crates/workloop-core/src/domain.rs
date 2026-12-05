@@ -241,6 +241,16 @@ impl ExecutionState {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
+
+    /// Write-admission liveness: the Execution may still stand behind a
+    /// `pending` host write. `stopping`/`uncertain` (stop in flight)
+    /// and terminal states are non-live — the drain's admission gate
+    /// refuses under them, so a `pending` intent there can never be
+    /// attempted (`gate_intent_write`, `settlement_blocking_actions`).
+    /// `paused` is live: a resumed parent still fires its writes.
+    pub fn is_live(&self) -> bool {
+        !self.is_terminal() && !matches!(self, Self::Stopping | Self::Uncertain)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

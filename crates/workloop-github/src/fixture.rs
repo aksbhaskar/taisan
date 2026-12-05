@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
-use workloop_core::domain::{ExecutionId, WorkId, new_id};
+use workloop_core::domain::{ExecutionId, ExecutionState, WorkId, new_id};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget, HostActorRef,
     IssueRef, RepositoryRef, SourceSnapshot,
@@ -2870,6 +2870,17 @@ impl FixtureGithub {
         let Some(execution) = execution else {
             return Ok(AttemptOutcome::Skipped("missing_execution"));
         };
+        // A `pending` intent whose owning Execution is `stopping` or
+        // `uncertain` is stranded in the cancel→settle or repair-stop
+        // window — the parent is non-live and can no longer stand
+        // behind the write, so the pass records a skip and holds the
+        // row `pending` rather than firing it (#453).
+        if matches!(
+            execution.state,
+            ExecutionState::Stopping | ExecutionState::Uncertain
+        ) {
+            return Ok(AttemptOutcome::Skipped("execution_not_live"));
+        }
         // A `pending` intent whose owning Execution is already terminal
         // is a dead letter: the drain's grant keys the Work's latest
         // Execution, so firing it would land a dead Execution's write
