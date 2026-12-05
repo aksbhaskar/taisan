@@ -98,9 +98,12 @@ fn config() -> WorkloopConfig {
 }
 
 /// The scan enumerates, classifies, and records coverage — and the
-/// durable surface it writes is exactly the arm ledger plus the
-/// coverage rows: no Observations, no intents, nothing that could
-/// stand in for a host write.
+/// durable surface it writes is exactly the arm ledger, the coverage
+/// rows, and one `ChangeHead` observation per emitted uncovered head:
+/// the enumeration's own fresh read recorded as verified evidence so
+/// the dispatch side's target derivation sees the live head the arm
+/// resolves to. No intents, nothing that could stand in for a host
+/// write.
 #[test]
 fn a_scan_arms_uncovered_heads_and_stays_read_only() {
     let store = SqliteStore::in_memory(2).unwrap();
@@ -140,13 +143,23 @@ fn a_scan_arms_uncovered_heads_and_stays_read_only() {
         coverage.iter().all(|c| c.decision.starts_with("arm:")),
         "each uncovered head recorded its arm decision: {coverage:?}"
     );
-    assert!(
-        store
-            .transact(|tx| tx.all_observations())
-            .unwrap()
-            .is_empty(),
-        "the enumeration records no Observation facts"
+    let observations = store.transact(|tx| tx.all_observations()).unwrap();
+    assert_eq!(
+        observations.len(),
+        2,
+        "each emitted head is recorded once as verified evidence: {observations:?}"
     );
+    for pull in &pulls {
+        assert!(
+            observations.iter().any(|o| matches!(
+                &o.fact,
+                workloop_core::observation::ObservationFact::ChangeHead { change, head }
+                    if change == &pull.change && head == &pull.head
+            )),
+            "the enumeration records the head it emitted: {:?}",
+            pull.change
+        );
+    }
 }
 
 /// INV-007: a failed enumeration records nothing — no coverage rows,

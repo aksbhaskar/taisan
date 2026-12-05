@@ -18,9 +18,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::coverage::resolve_change_work;
 use crate::domain::*;
 use crate::identity::*;
-use crate::observation::{DeliveryId, HostActionStatus, NormalizedEffectFact, ObservationFact};
+use crate::observation::{
+    DeliveryId, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact,
+};
 use crate::stage::Reviewer;
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
 use crate::work::{WorkloopConfig, admit_queued_role, new_execution};
@@ -154,8 +157,11 @@ pub struct ReviewArm {
     pub change: ChangeRequestRef,
     /// The head the triggering event named.
     pub event_head: CommitRevision,
-    /// The verified-live head at dispatch — the latest `ChangeHead`
-    /// observation when present, else the recorded `event_head`.
+    /// The verified-live head the arm resolved to — the newest head
+    /// evidence: the latest `ChangeHead` observation when its stamp is
+    /// at least as fresh as the arm's own head claim
+    /// (`last_head_update_unix_seconds`), else the recorded
+    /// `event_head`.
     pub resolved_head: Option<CommitRevision>,
     pub source: ArmSource,
     /// Host-reported head author. Recorded for telemetry; never a
@@ -351,6 +357,62 @@ pub(crate) fn arm_review_tx(
         return Ok(ArmOutcome::Duplicate {
             arm_id: existing.arm_id,
         });
+    }
+    // The producer's head claim is host-attested evidence: record it
+    // at its claim time so the dispatch side's `current_target` (the
+    // newest `ChangeHead` observation) derives the same head this arm
+    // resolves to — an unrecorded claim leaves the minted review bound
+    // to older evidence while the arm names the claimed one (a dead
+    // lane with only a stale observation pays a second review on the
+    // covered revision). The record stamps the same ingest-clamped
+    // emit time the arm's `last_head_update` anchor uses, so a delayed
+    // delivery cannot outrank fresher evidence.
+    //
+    // Dedup writes nothing only when a same-(head, subject) record at
+    // least as fresh as this claim already attests it — a redelivery
+    // of a superseded delivery re-asserts nothing. Every fresher
+    // claim writes, even when the newest observation already names
+    // (head, subject): suppressing a fresh claim would leave the
+    // ledger behind the arm's head-claim anchor, and a delayed write
+    // for a different head stamped inside that gap would become the
+    // newest observation while the arm keeps resolving its own head —
+    // the same arm-vs-dispatch divergence this record exists to
+    // close. Subject stays part of the key: an unattributed or
+    // differently-bound record of the same head is re-recorded so the
+    // resolved work's subject-bound read sees it.
+    let head_claim_unix_seconds = req
+        .emitted_at_unix_seconds
+        .map(|t| t.min(now_unix_seconds))
+        .unwrap_or(now_unix_seconds);
+    let claim_work = resolve_change_work(tx, &req.change)?;
+    let claim_seen_at = tx
+        .all_observations()?
+        .iter()
+        .filter(|o| {
+            matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
+                if c.change_request == req.change.change_request
+                    && c.repository == req.change.repository
+                    && *head == req.event_head)
+                && o.subject_work_id == claim_work
+        })
+        .map(|o| o.observed_unix_seconds)
+        .max();
+    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
+        tx.apply(&Effect::InsertObservation {
+            observation: Observation {
+                // No delivery linkage: replay dedup already runs at
+                // the arm level, and `observations` keys a delivery to
+                // at most one row — the arm record carries it instead.
+                delivery: None,
+                subject_work_id: claim_work,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: req.change.clone(),
+                    head: req.event_head.clone(),
+                },
+                observed_unix_seconds: head_claim_unix_seconds,
+            },
+        })?;
     }
     // Open-arm supersession: a re-emit for the same pair never mints a
     // second open arm — the open arm re-targets the newer head and its
@@ -872,11 +934,38 @@ fn gate(
     arm: &mut ReviewArm,
     now_unix_seconds: i64,
 ) -> Result<Eval, StoreError> {
-    // The verified-live head the dispatch binds: the latest ChangeHead
-    // observation for the change when present, else the recorded event
-    // head.
-    arm.resolved_head =
-        Some(latest_observed_head(tx, &arm.change)?.unwrap_or_else(|| arm.event_head.clone()));
+    // The verified-live head the arm names: the newest head evidence
+    // the system holds. `last_head_update_unix_seconds` is the arm's
+    // head-claim time — the same anchor the supersede stale-guard and
+    // the quiet window compare against — so a ChangeHead observation
+    // wins only when it is at least as fresh as the claim itself; an
+    // older observation is evidence for a superseded revision and must
+    // not re-anchor the arm: on a dead lane no live Execution polls
+    // the moved head into an observation, and a coverage-enumerated
+    // head would resolve back onto the stale observation and close
+    // `covered` on the wrong revision. This orders *evidence*, not
+    // revisions — the head a dispatch actually binds is `current_target`'s
+    // independent derivation from the newest observation.
+    arm.resolved_head = Some(match latest_observed_head(tx, &arm.change)? {
+        Some((observed_at, head, _)) if observed_at >= arm.last_head_update_unix_seconds => head,
+        _ => arm.event_head.clone(),
+    });
+
+    // Decision-time coverage re-check (#626): the record-time dedup in
+    // `arm_review_tx` sees only what existed when the event landed.
+    // Coverage that lands while the arm holds open — a sibling
+    // review's sealed complete round, or another arm's still-
+    // outstanding review — closes the arm covered rather than minting
+    // a second review on the same head. The check runs before binding
+    // resolution so a covered head never resolves (or adopts) a
+    // vehicle it will not use.
+    if let Some(head) = &arm.resolved_head
+        && head_covered(tx, &arm.change, head)?
+    {
+        return Ok(Eval::Skipped {
+            reason: "covered".into(),
+        });
+    }
 
     // Binding resolution (§4): the durable change_binding, the
     // attribute_change fallback over intents/receipts/observations, or —
@@ -1130,6 +1219,49 @@ fn dispatch(
     }
 }
 
+/// The producing Execution a `kind: review_arm` vehicle ultimately
+/// carried the outcome of: resolves the vehicle's `arm_id` through the
+/// arm ledger's `bound_execution_id`, following the chain past any
+/// discharged vehicles — a fresh arm binds `executions.last()`, which
+/// is a discharged vehicle whenever no producing Execution is active
+/// (`current_bound_execution`). The first non-`review_discharged`
+/// bound ancestor is the retryable producing attempt. `None` when the
+/// chain leaves the ledger — an unknown `arm_id`, an unbound arm, a
+/// bound row naming no live execution record, or a discharged cycle —
+/// a vehicle without a ledger-resolved producer has no retryable
+/// producing attempt.
+pub(crate) fn bound_producer_id<V: ReadView + ?Sized>(
+    tx: &V,
+    work_id: &WorkId,
+    vehicle: &Execution,
+) -> Result<Option<ExecutionId>, StoreError> {
+    let mut hop = vehicle.clone();
+    let mut seen = std::collections::HashSet::from([hop.id.clone()]);
+    loop {
+        let Some(arm_id) = hop.input.input.get("arm_id").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Some(bound) = tx
+            .arms_for_work(work_id)?
+            .into_iter()
+            .find(|a| a.arm_id == arm_id)
+            .and_then(|a| a.bound_execution_id)
+        else {
+            return Ok(None);
+        };
+        let Some(bound_exec) = tx.execution(&bound)? else {
+            return Ok(None);
+        };
+        if bound_exec.terminal_code.as_deref() != Some("review_discharged") {
+            return Ok(Some(bound_exec.id));
+        }
+        if !seen.insert(bound_exec.id.clone()) {
+            return Ok(None);
+        }
+        hop = bound_exec;
+    }
+}
+
 fn admit_review(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -1364,10 +1496,16 @@ fn current_bound_execution(
     Ok(tx.executions_for_work(work_id)?.into_iter().last())
 }
 
-fn latest_observed_head(
+/// The newest `ChangeHead` observation for the change, as `(observed
+/// stamp, head, subject_work_id)` — insertion order breaks stamp ties
+/// the same way `current_target`'s newest-observation read does. The
+/// subject rides along so callers recording a head can tell an
+/// unattributed observation of the same head from one already bound
+/// to the work that needs it.
+pub(crate) fn latest_observed_head(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
-) -> Result<Option<CommitRevision>, StoreError> {
+) -> Result<Option<(i64, CommitRevision, Option<WorkId>)>, StoreError> {
     Ok(tx
         .all_observations()?
         .iter()
@@ -1377,13 +1515,13 @@ fn latest_observed_head(
                 && c.change_request == change.change_request
                 && c.repository == change.repository
             {
-                Some((o.observed_unix_seconds, index, head))
+                Some((o.observed_unix_seconds, index, head, &o.subject_work_id))
             } else {
                 None
             }
         })
-        .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(_, _, h)| h.clone()))
+        .max_by_key(|(t, i, _, _)| (*t, *i))
+        .map(|(t, _, h, s)| (t, h.clone(), s.clone())))
 }
 
 /// A sealed complete round or an armed arm whose review is still

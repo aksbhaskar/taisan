@@ -325,7 +325,9 @@ pub fn order_repositories_by_service(
 /// deadline leave the tail as `deferred` for a later pass.
 ///
 /// The scan is read-only toward the host: enumeration happened before
-/// the call; the only writes are arm-ledger Effects and coverage rows.
+/// the call; the only writes are arm-ledger Effects and coverage rows
+/// (the arm emit itself records the enumerated head's `ChangeHead`
+/// observation — the fresh-read evidence it claims).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_repository_coverage(
     tx: &mut dyn TxView,
@@ -422,10 +424,9 @@ pub fn scan_repository_coverage(
             | CoverageClass::InFlight
             | CoverageClass::Failed
             | CoverageClass::Incomplete => {
-                // The enumeration just observed this head live — the
-                // same `arm_review` entry every producer uses, shared
-                // inside this transaction so the arm writes and the
-                // coverage row commit together.
+                // The same `arm_review` entry every producer uses,
+                // shared inside this transaction so the arm writes
+                // and the coverage row commit together.
                 let outcome = arm_review_tx(
                     tx,
                     config,

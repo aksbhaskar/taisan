@@ -1731,23 +1731,81 @@ fn decide_retry(
         }
     };
     let executions = tx.executions_for_work(work_id)?;
-    let current = executions.last();
-    match current {
-        Some(e) if &e.id == expected_execution_id => {}
-        _ => {
-            return Ok((
-                rejected_now(
-                    tx,
-                    RejectionCode::Ineligible,
-                    Some(work_id.clone()),
-                    vec!["expected_execution_id is not the current Execution".into()],
-                ),
-                vec![],
-            ));
+    let Some(latest) = executions.last() else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["expected_execution_id is not the current Execution".into()],
+            ),
+            vec![],
+        ));
+    };
+    // The retry source is normally the current Execution. When the
+    // current Execution is a discharged review vehicle, the command
+    // may instead name the producing attempt its discharge carried —
+    // resolved through the arm ledger past any discharged vehicles a
+    // later arm bound (a fresh arm binds the last Execution, which is
+    // a vehicle when no producing attempt is active). Retrying the
+    // producer mints a producing successor: a fresh head earns a fresh
+    // arm. The vehicle itself stays terminal (#622), and while it is
+    // live the producer is not reachable at all.
+    let source = if &latest.id == expected_execution_id {
+        latest
+    } else if latest.terminal_code.as_deref() == Some("review_discharged") {
+        let bound = crate::arm::bound_producer_id(tx, work_id, latest)?;
+        match executions
+            .iter()
+            .find(|e| &e.id == expected_execution_id && bound.as_ref() == Some(&e.id))
+        {
+            Some(e) => e,
+            None => {
+                return Ok((
+                    rejected_now(
+                        tx,
+                        RejectionCode::Ineligible,
+                        Some(work_id.clone()),
+                        vec!["expected_execution_id is not the current Execution".into()],
+                    ),
+                    vec![],
+                ));
+            }
         }
+    } else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["expected_execution_id is not the current Execution".into()],
+            ),
+            vec![],
+        ));
+    };
+    // A `review_discharged` settle is terminal for the arm's
+    // obligation, not a retryable failure: the class only carries the
+    // bound ship's outcome, and a successor minted here can only
+    // re-dispatch, re-discharge on the still-sealed round, and feed the
+    // next retry — the r7-D1 churn (#622). The arm's ledger row is
+    // already `armed` (terminal, never re-evaluated) and the sealed
+    // round still covers the head, so nothing owes another vehicle.
+    // This admission precedes the confirmed-failed one so the refusal
+    // names the discharge regardless of the settle class — a discharge
+    // over a succeeded ship settles `Succeeded`/`review_discharged`
+    // and is just as terminal for the obligation.
+    if source.terminal_code.as_deref() == Some("review_discharged") {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["a review_discharged Execution is terminal for the arm's obligation".into()],
+            ),
+            vec![],
+        ));
     }
-    let current = current.expect("checked above");
-    if current.state != ExecutionState::Failed {
+    if source.state != ExecutionState::Failed {
         return Ok((
             rejected_now(
                 tx,
@@ -1805,13 +1863,13 @@ fn decide_retry(
         config,
         &work,
         &spec.payload,
-        current.ordinal + 1,
+        latest.ordinal + 1,
         seq,
         InvocationInput {
-            input: current.input.input.clone(),
+            input: source.input.input.clone(),
             resume: false,
-            next_execution_input: current.input.next_execution_input.clone(),
-            previous_execution_outcome: current.outcome.clone(),
+            next_execution_input: source.input.next_execution_input.clone(),
+            previous_execution_outcome: source.outcome.clone(),
         },
     )?;
     let mut next_work = work.clone();
@@ -2197,7 +2255,9 @@ pub enum IntentWriteGate {
     /// `unknown`, for a reconciled re-attempt).
     Proceed,
     /// No remote write may run: the intent is settled, tombstoned, or
-    /// owned by a terminal Execution — the drain is done with it.
+    /// owned by a terminal or non-live (`stopping`/`uncertain`)
+    /// Execution — the drain is done with it for this pass; a held row
+    /// stays `pending` for a later one.
     Resolve,
 }
 
@@ -2221,14 +2281,20 @@ pub enum IntentWriteGate {
 ///   landed (lifecycle.md rule 6).
 ///
 /// `unknown` intents are never tombstoned here — an effect that may
-/// have landed stays reconcilable; a terminal Execution merely refuses
+/// have landed stays reconcilable; a non-live Execution merely refuses
 /// the re-attempt.
 ///
-/// The gate resolves silently in two shapes production drains never
-/// reach: an intent row absent from the store (drains only ever pass
-/// intents they just read from `action_intents`), and any settled
-/// status (`applied`/`failed`/`unsupported`/`retired`, or `unknown`
-/// under a terminal Execution) — the row's owner already resolved it.
+/// A non-live latest Execution — `stopping` or `uncertain`, the
+/// cancel-request→terminal-settle or repair-stop window — refuses the
+/// attempt without tombstoning: the row holds `pending` for the
+/// settle-side retire (#586) or a resumed parent (#453).
+///
+/// The gate resolves silently in three shapes: an intent row absent
+/// from the store (drains only ever pass intents they just read from
+/// `action_intents`), a `pending` or `unknown` row under a non-live
+/// latest Execution (held, never fired), and any settled status
+/// (`applied`/`failed`/`unsupported`/`retired`, or `unknown` under a
+/// terminal Execution) — the row's owner already resolved it.
 pub fn gate_intent_write(
     store: &impl Store,
     work_id: &WorkId,
@@ -2243,11 +2309,16 @@ pub fn gate_intent_write(
         else {
             return Ok(IntentWriteGate::Resolve);
         };
-        let terminal = tx
+        let latest = tx
             .executions_for_work(work_id)?
             .into_iter()
-            .max_by_key(|execution| execution.ordinal)
+            .max_by_key(|execution| execution.ordinal);
+        let terminal = latest
+            .as_ref()
             .is_some_and(|execution| execution.state.is_terminal());
+        let live = latest
+            .as_ref()
+            .is_none_or(|execution| execution.state.is_live());
         match intent.status {
             HostActionStatus::Pending => {
                 if terminal {
@@ -2259,6 +2330,8 @@ pub fn gate_intent_write(
                         authenticated_actor: None,
                         effects: vec![],
                     })?;
+                    Ok(IntentWriteGate::Resolve)
+                } else if !live {
                     Ok(IntentWriteGate::Resolve)
                 } else {
                     if mark_attempt_started {
@@ -2274,7 +2347,7 @@ pub fn gate_intent_write(
                     Ok(IntentWriteGate::Proceed)
                 }
             }
-            HostActionStatus::Unknown { .. } if !terminal => Ok(IntentWriteGate::Proceed),
+            HostActionStatus::Unknown { .. } if live => Ok(IntentWriteGate::Proceed),
             _ => Ok(IntentWriteGate::Resolve),
         }
     })
@@ -3002,9 +3075,16 @@ pub fn admit_queued(
         // An adopted Work's unarmed default is Review, never Coding:
         // the change's head is produced outside this Work and only
         // converges (#382). A Coding default on either flavor mints a
-        // produce the lane never asked for.
+        // produce the lane never asked for. A lane `kind: review_arm`
+        // successor is in the same class — by Execution, not by Work:
+        // the head it reviews was produced by the bound ship, so a
+        // Coding default mints a writer it can never own, and a
+        // judgment release would slip past the all-accept/dismiss
+        // suppression below through `produce_owed = !adopted` (#618).
         None => {
-            if adopted {
+            if adopted
+                || execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
+            {
                 InvocationRole::Review
             } else {
                 InvocationRole::Coding
@@ -5892,10 +5972,11 @@ fn settle_after_writer_gone(
     // reconcile (lifecycle.md): a pending or unknown host write must
     // not be drained after a recorded cancellation/failure. A pending
     // intent counts only while the Work's latest Execution could still
-    // attempt it — under a denied `host_write` grant it can never
-    // deliver an effect, so deferring on it stalls the outcome
-    // forever. The `host_action_result` observation re-drives this
-    // settle once the intent is resolved.
+    // attempt it — under a denied `host_write` grant or a non-live
+    // (`stopping`/`uncertain`) parent it can never deliver an effect,
+    // so deferring on it stalls the outcome forever. The
+    // `host_action_result` observation re-drives this settle once the
+    // intent is resolved.
     if matches!(desired, DesiredAction::Cancel | DesiredAction::Fail)
         && !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
     {
@@ -7110,12 +7191,16 @@ fn assess_completion(
     // (provenance-Adopted) Work never mints write-scoped stage intents:
     // its completion is the review lane's discharge alone (#311).
     let adopted = work.change_binding.is_some() || work.provenance == WorkProvenance::Adopted;
-    if !adopted
-        && !invocations.iter().any(|i| {
-            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
-                && i.state == InvocationState::Done
-        })
-    {
+    if !adopted && producing_done.is_none() {
+        // A `kind: review_arm` successor never owns a producing
+        // writer either: it was minted on a terminal bound Execution
+        // to collect the arm's review evidence, and that evidence —
+        // a sealed complete round on the current target — is its
+        // completion (#618). Holding it to a `Coding|Fix` `Done` it
+        // can never record parks it `waiting` forever.
+        if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
+            return assess_review_arm_discharge(tx, &work, execution);
+        }
         return Ok(());
     }
     // Only the latest resolved writer's declared set gates: a
@@ -7348,6 +7433,159 @@ fn assess_completion(
     // explanation recorded against it would otherwise keep surfacing
     // on the `capacity` Query after settlement — the same rule
     // `fail_terminal` applies.
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
+    })?;
+    Ok(())
+}
+
+/// The `kind: review_arm` successor's completion rule (#618): minted
+/// to collect review evidence for the arm's claimed head, it owns no
+/// producing writer, so the lane gates `assess_completion` applies —
+/// producing `Done`, stage effects, declared checks, invariants — can
+/// never fire in its own scope. Its discharge is the review lane's
+/// evidence alone: a sealed complete round on the Work's *current*
+/// target, judgment-waited the same way the lane requires — a round
+/// with undispositioned occurrences already paused the Execution in
+/// `pause_for_undispositioned_findings`; a recorded judgment must be
+/// entirely accept/dismiss, the lane's own continuation rule. Exact
+/// head-matching does the stale-head work for free: `current_target`
+/// re-binds to the moved head, so a round sealed on a superseded head
+/// satisfies nothing and the successor waits for the new head's own
+/// review — which a fresh arm admits under the same waiting vehicle.
+///
+/// The settle carries the bound ship's own terminal class under the
+/// shared `review_discharged` code: the arm's obligation is
+/// discharged, but the Work's own ship outcome stays with the
+/// producing Execution — recording `succeeded` over a failed ship
+/// would mark the lane's failed ship `Completed`, while recording
+/// `failed` over a succeeded or cancelled ship would flip the Work's
+/// phase and mint a `confirmed_failure` Attention nobody owes. The
+/// class comes from the arm ledger's durable binding — a retried
+/// review vehicle's input names its failed attempt, not the bound
+/// ship — and an absent prior outcome stays conservative: `failed`.
+/// The release tail mirrors `fail_terminal` — retires unattempted
+/// intents, frees slot, reservations, and issue claims — but records
+/// no `budget` RecoveryDecision: nothing here spent a bound.
+fn assess_review_arm_discharge(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+) -> Result<(), StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(());
+    };
+    let Some(round) = latest_round_for_target(tx, &work.id, &target)? else {
+        return Ok(());
+    };
+    if round.completeness != "complete" {
+        return Ok(());
+    }
+    if !tx.occurrences(&round.id)?.is_empty() {
+        let Some(judgment) = tx.judgment_for_round(&round.id)? else {
+            return Ok(());
+        };
+        let all_resolved = judgment
+            .decisions
+            .iter()
+            .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss));
+        if !all_resolved {
+            return Ok(());
+        }
+    }
+    // The terminal-settle rule every other failure path applies: a
+    // pending or unknown delivery-bound intent may still be drained,
+    // and it must not land under an already-recorded discharge. The
+    // reconciling `host_action_result` — or the sweep's
+    // level-triggered re-assessment — re-runs this check once the
+    // outbox settles.
+    if defer_terminal_while_outstanding(tx, &work.id, &execution.id, "review_discharged")? {
+        return Ok(());
+    }
+    let spec = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "work without spec".into(),
+        })?;
+    let seq = tx.alloc_seq()?;
+    let arm_id = execution
+        .input
+        .input
+        .get("arm_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    // The discharge closes the arm's evidence obligation only — it
+    // never manufactures a new lane verdict, so it settles in the
+    // bound ship's own terminal class. The class resolves from the
+    // arm ledger, not the execution's input: the arm record's
+    // `bound_execution_id` names the producing ship and is frozen at
+    // dispatch (an armed arm never re-evaluates), while a retried
+    // review vehicle's `previous_execution_outcome` names its own
+    // failed attempt — `decide_retry` copies `current.outcome` — so
+    // the input snapshot is only a fallback when the arm ledger names
+    // no terminal class. A prior that yields no terminal class from
+    // either source settles `failed`: a surfaced Attention beats a
+    // hidden one.
+    let bound_ship_outcome = match tx
+        .arms_for_work(&work.id)?
+        .into_iter()
+        .find(|a| a.arm_id == arm_id)
+        .and_then(|a| a.bound_execution_id)
+    {
+        // The sealed outcome is the primary source; a terminal row
+        // with no outcome still names its class from `state`.
+        Some(id) => tx.execution(&id)?.and_then(|e| {
+            e.outcome
+                .map(|o| o.state)
+                .or_else(|| e.state.is_terminal().then(|| e.state.clone()))
+        }),
+        None => None,
+    };
+    let discharged = bound_ship_outcome
+        .filter(|s| s.is_terminal())
+        .or_else(|| {
+            execution
+                .input
+                .previous_execution_outcome
+                .as_ref()
+                .map(|o| o.state.clone())
+                .filter(|s| s.is_terminal())
+        })
+        .unwrap_or(ExecutionState::Failed);
+    let mut next = execution.clone();
+    next.state = discharged.clone();
+    next.waiting_reason = None;
+    next.terminal_code = Some("review_discharged".into());
+    next.outcome = Some(Outcome {
+        state: discharged,
+        code: Some("review_discharged".into()),
+        detail: Some(format!(
+            "review arm {arm_id} discharged on sealed round {} for {}",
+            round.id, target.head
+        )),
+        evidence_refs: completion_evidence(tx, work, &spec, execution, &target)?,
+        recorded_seq: seq,
+    });
+    // A terminal commit retires the Work's unattempted intents in the
+    // same transaction: a dead Execution owns no live write — the
+    // `fail_terminal` rule.
+    retire_pending_intents(tx, &work.id)?;
+    tx.apply(&Effect::UpdateExecution {
+        execution: next,
+        expected_state: execution.state.clone(),
+    })?;
+    tx.apply(&Effect::ReleaseSlot {
+        execution_id: execution.id.clone(),
+    })?;
+    tx.apply(&Effect::DeleteReservations {
+        resource_keys: resources_keys_of(tx, execution)?,
+        holder: ReservationHolder::Execution {
+            execution_id: execution.id.clone(),
+        },
+    })?;
+    tx.apply(&Effect::ReleaseIssueClaims {
+        work_id: work.id.clone(),
+    })?;
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;

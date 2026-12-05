@@ -394,18 +394,59 @@ fn attention_views(
             );
         }
         ExecutionState::Failed => {
-            let anchor = execution
-                .outcome
-                .as_ref()
-                .map(|o| o.recorded_seq.to_string())
-                .unwrap_or_else(|| execution.id.0.clone());
-            push(
-                "confirmed_failure",
-                anchor,
-                None,
-                "decide retry or repair for the failed Execution",
-                outcome_evidence.clone(),
-            );
+            // A `review_discharged` settle only carries the bound
+            // ship's class — the arm's obligation is already closed on
+            // the sealed round and retry on the vehicle is always
+            // `Ineligible` (#622). The failure that still owes a
+            // decision is the producing attempt's at the end of the
+            // arm-ledger bound chain — a fresh arm can bind a
+            // discharged vehicle, so the chain is followed past
+            // discharged hops to the first non-discharged ancestor.
+            // `decide_retry` admits a retry naming that producer, so
+            // when it is `failed` the derivation contract's "eligible
+            // retry" holds and the confirmed_failure anchors on it —
+            // the retry's target. An unresolvable or non-failed
+            // producer owes no decision and mints nothing.
+            if execution.terminal_code.as_deref() == Some("review_discharged") {
+                if let Some(bound) = crate::arm::bound_producer_id(tx, work_id, execution)?
+                    && let Some(ship) = tx.execution(&bound)?
+                    && ship.state == ExecutionState::Failed
+                {
+                    let anchor = ship
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.recorded_seq.to_string())
+                        .unwrap_or_else(|| ship.id.0.clone());
+                    let evidence = ship
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.evidence_refs.iter().map(|r| r.id.clone()).collect())
+                        .unwrap_or_default();
+                    push(
+                        "confirmed_failure",
+                        anchor,
+                        None,
+                        &format!(
+                            "decide retry or repair for the failed bound ship {}",
+                            ship.id.0
+                        ),
+                        evidence,
+                    );
+                }
+            } else {
+                let anchor = execution
+                    .outcome
+                    .as_ref()
+                    .map(|o| o.recorded_seq.to_string())
+                    .unwrap_or_else(|| execution.id.0.clone());
+                push(
+                    "confirmed_failure",
+                    anchor,
+                    None,
+                    "decide retry or repair for the failed Execution",
+                    outcome_evidence.clone(),
+                );
+            }
         }
         ExecutionState::Uncertain => {
             let threshold = execution.budget.uncertain_threshold_seconds;
@@ -1312,27 +1353,30 @@ pub fn outstanding_actions(tx: &dyn ReadView, work_id: &WorkId) -> Result<Vec<St
 /// Outstanding effects that still justify deferring a terminal
 /// outcome: `unknown` intents always — the write may already have
 /// landed and only reconciliation settles it — and `pending` intents
-/// only while the Work's latest Execution still grants `host_write`.
-/// Under a denied grant the write drain can never attempt a pending
-/// intent, so deferring on it stalls the terminal outcome forever
-/// with no effect to wait for (the intent record itself stays
-/// `pending` — a denied permission is a deferral, not a verdict).
+/// only while the Work's latest Execution could still attempt them:
+/// a live state (not terminal, `stopping`, or `uncertain`) that
+/// still grants `host_write`. The write drain can never attempt a
+/// pending intent under a denied grant or a non-live parent — the
+/// admission gate refuses it there (`gate_intent_write`) — so
+/// deferring on it stalls the terminal outcome forever with no
+/// effect to wait for; the terminal commit retires the row instead
+/// (lifecycle.md rule 6).
 pub fn settlement_blocking_actions(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<Vec<String>, StoreError> {
-    let host_write = tx
+    let attemptable = tx
         .executions_for_work(work_id)?
         .into_iter()
         .max_by_key(|execution| execution.ordinal)
-        .is_some_and(|execution| execution.allowed_effects.host_write);
+        .is_some_and(|execution| execution.allowed_effects.host_write && execution.state.is_live());
     Ok(tx
         .action_intents()?
         .into_iter()
         .filter(|i| {
             &i.work_id == work_id
                 && match i.status {
-                    HostActionStatus::Pending => host_write,
+                    HostActionStatus::Pending => attemptable,
                     HostActionStatus::Unknown { .. } => true,
                     _ => false,
                 }

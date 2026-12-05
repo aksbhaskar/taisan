@@ -791,9 +791,11 @@ fn reconcile_push(
     };
     let Some(remote_sha) = remote_sha else {
         // The branch is provably absent — the recorded effect did not
-        // land — so the guarded write re-attempts instead of recording
-        // another `unknown` and burning the bound.
-        return reattempt(ctx, intent, key);
+        // land — so the guarded write re-attempts while the parent can
+        // still take it; under a non-live or terminal parent the gate
+        // refuses every re-attempt and the proven absence settles
+        // `failed` instead of burning the bound (#453).
+        return reattempt_or_fail_absent(ctx, intent, key, "reconciled: the branch is absent");
     };
     let pushed = repo_dir
         .join(".git")
@@ -889,7 +891,17 @@ fn reconcile_push(
             );
             return Ok(());
         }
+        // `behind` proved the remote a strict ancestor of the pushed
+        // commit — the same definite no-effect as an absent branch.
+        return reattempt_or_fail_absent(
+            ctx,
+            intent,
+            key,
+            "reconciled: the branch does not contain the produced revision",
+        );
     }
+    // Without a local HEAD the remote fact is undecidable: re-attempt
+    // or hold like any other unverifiable pass.
     reattempt(ctx, intent, key)
 }
 
@@ -1031,6 +1043,40 @@ fn reconcile_open(
             Ok(())
         }
     }
+}
+
+/// Re-attempt through the guarded write path while the parent
+/// Execution can still take the write. When the admission gate
+/// refuses — a `stopping`/`uncertain` or terminal parent — the
+/// provable no-effect settles `failed` instead: the remote read has
+/// already shown the recorded effect never landed, and no re-attempt
+/// can ever run, so holding the row `unknown` would only burn the
+/// reconcile bound toward an operator hold and wedge the parent's
+/// terminal settle on a resolved fact (#453). The verdict mirrors the
+/// GitHub adapter's `reconcile_outstanding`, which settles the same
+/// remote facts `failed` unconditionally.
+fn reattempt_or_fail_absent(
+    ctx: &Ctx,
+    intent: &HostActionIntent,
+    key: &str,
+    reason: &str,
+) -> Result<(), String> {
+    if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, false)
+        .map_err(|e| e.to_string())?
+        == IntentWriteGate::Proceed
+    {
+        return reattempt(ctx, intent, key);
+    }
+    emit_result_keyed(
+        ctx,
+        intent,
+        key,
+        HostActionStatus::Failed {
+            reason: reason.into(),
+        },
+        vec![],
+    );
+    Ok(())
 }
 
 /// Re-attempt through the ordinary guarded write path. When the

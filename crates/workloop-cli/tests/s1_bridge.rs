@@ -247,6 +247,25 @@ impl Fixture {
             .unwrap()
     }
 
+    fn settlement_blocking(&self, work_id: &WorkId) -> Vec<String> {
+        self.store()
+            .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, work_id))
+            .unwrap()
+    }
+
+    fn execution_state(&self, work_id: &WorkId) -> ExecutionState {
+        self.store()
+            .transact(|tx| {
+                Ok(tx
+                    .executions_for_work(work_id)?
+                    .into_iter()
+                    .max_by_key(|e| e.ordinal)
+                    .map(|e| e.state))
+            })
+            .unwrap()
+            .expect("one execution")
+    }
+
     /// Recorded `host_action_result` receipts for one action.
     fn result_receipts(&self, action_id: &str) -> usize {
         self.store()
@@ -297,6 +316,54 @@ fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, E
         panic!("submit: {d:?}")
     };
     (work_id.unwrap(), execution_id)
+}
+
+/// Cancel the Execution — `decide_cancel` parks it `stopping` until
+/// the stop proof, a non-live parent the admission gate refuses
+/// writes for. A queued Execution cancels straight to `cancelled`, so
+/// the Execution is first moved to `ready` as dispatch would have.
+/// The state move alone is sufficient here: the admission gate reads
+/// only liveness (`attemptable`'s `host_write` grant is a
+/// settle-deferral question, not at issue in these tests).
+fn cancel(fx: &Fixture, work_id: &WorkId, execution_id: &ExecutionId) {
+    let store = fx.store();
+    store
+        .transact(|tx| {
+            let execution = tx
+                .executions_for_work(work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .expect("one execution");
+            let mut next = execution.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: execution.state,
+            })
+        })
+        .unwrap();
+    let version = store
+        .transact(|tx| Ok(tx.work(work_id)?.unwrap().version))
+        .unwrap();
+    handle_command(
+        &store,
+        &fx.config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("test".into()),
+            idempotency_key: format!("cancel-{}", work_id.0),
+            body: CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: Some(execution_id.clone()),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
 }
 
 /// Insert one outbox intent bound to the Work's publication actor,
@@ -506,6 +573,132 @@ fn unknown_push_reattempts_the_guarded_write_when_remote_behind() {
     assert_eq!(fx.intent_status(&action_id), HostActionStatus::Applied);
     assert_eq!(fx.pushes().len(), 1, "exactly one re-attempted write");
     assert!(fx.outstanding(&work_id).is_empty());
+}
+
+/// #453: an `unknown` push under a `stopping` parent can never be
+/// re-attempted — the admission gate refuses it. When the remote read
+/// proves the effect absent, reconcile settles `failed` (the verdict
+/// the GitHub adapter records for the same fact) instead of burning
+/// the bound toward an operator hold that wedges the Execution's
+/// terminal settle on a resolved fact.
+#[test]
+fn unknown_push_settles_failed_when_absent_under_a_stopping_parent() {
+    let fx = Fixture::new("stopping-absent");
+    let (work_id, execution_id) = submit(&fx.store(), &fx.config(), "k-stopping-absent");
+    fx.seed_workspace(&work_id);
+    // The remote provably lacks the ref — `ls-remote` empty — and the
+    // scripted push would land if the gate let it run.
+    fx.write_fake("prior_ref", "");
+    fx.mark_push_lands();
+    let action_id = insert_intent(
+        &fx.store(),
+        &work_id,
+        push_action(),
+        HostActionStatus::Unknown {
+            reason: "push response lost".into(),
+        },
+        vec![],
+    );
+    cancel(&fx, &work_id, &execution_id);
+    assert_eq!(fx.execution_state(&work_id), ExecutionState::Stopping);
+    fx.tick(&[]);
+    assert_eq!(
+        fx.intent_status(&action_id),
+        HostActionStatus::Failed {
+            reason: "reconciled: the branch is absent".into()
+        }
+    );
+    assert!(
+        fx.pushes().is_empty(),
+        "the gate refuses the re-attempt — the write never fires"
+    );
+    assert!(
+        fx.settlement_blocking(&work_id).is_empty(),
+        "nothing keeps deferring the Execution's terminal settle"
+    );
+    // The downstream settle-on-stop-proof path is covered by the
+    // workloop-store contract tests, not re-asserted here.
+}
+
+/// Same wedge through the second provable no-effect: `compare`
+/// answering `behind` proves the remote a strict ancestor of the
+/// pushed commit — under a `stopping` parent the re-attempt can never
+/// run, so the definite no-effect settles `failed`.
+#[test]
+fn unknown_push_settles_failed_when_remote_behind_under_a_stopping_parent() {
+    let fx = Fixture::new("stopping-behind");
+    let (work_id, execution_id) = submit(&fx.store(), &fx.config(), "k-stopping-behind");
+    fx.seed_workspace(&work_id);
+    fx.write_fake("compare_status", "behind\n");
+    fx.mark_push_lands();
+    let action_id = insert_intent(
+        &fx.store(),
+        &work_id,
+        push_action(),
+        HostActionStatus::Unknown {
+            reason: "push response lost".into(),
+        },
+        vec![],
+    );
+    cancel(&fx, &work_id, &execution_id);
+    assert_eq!(fx.execution_state(&work_id), ExecutionState::Stopping);
+    fx.tick(&[]);
+    assert_eq!(
+        fx.intent_status(&action_id),
+        HostActionStatus::Failed {
+            reason: "reconciled: the branch does not contain the produced revision".into()
+        }
+    );
+    assert!(
+        fx.pushes().is_empty(),
+        "the gate refuses the re-attempt — the write never fires"
+    );
+    assert!(
+        fx.settlement_blocking(&work_id).is_empty(),
+        "nothing keeps deferring the Execution's terminal settle"
+    );
+    // The downstream settle-on-stop-proof path is covered by the
+    // workloop-store contract tests, not re-asserted here.
+}
+
+/// The boundary the same gate draws: with no local clone the remote
+/// read is undecidable — the remote head may be the pushed revision —
+/// so even under a `stopping` parent the intent holds `unknown` and
+/// the bound keeps guarding it. Only a *proven* no-effect settles
+/// `failed`.
+#[test]
+fn unknown_push_holds_unknown_when_undecidable_under_a_stopping_parent() {
+    let fx = Fixture::new("stopping-undecidable");
+    let (work_id, execution_id) = submit(&fx.store(), &fx.config(), "k-stopping-undecidable");
+    // No seeded workspace: the local HEAD cannot be read, so the
+    // present remote is undecidable — even though the scripted push
+    // would land if the gate let it run.
+    fx.mark_push_lands();
+    let action_id = insert_intent(
+        &fx.store(),
+        &work_id,
+        push_action(),
+        HostActionStatus::Unknown {
+            reason: "push response lost".into(),
+        },
+        vec![],
+    );
+    cancel(&fx, &work_id, &execution_id);
+    assert_eq!(fx.execution_state(&work_id), ExecutionState::Stopping);
+    fx.tick(&[]);
+    let HostActionStatus::Unknown { reason } = fx.intent_status(&action_id) else {
+        panic!("expected unknown, got {:?}", fx.intent_status(&action_id));
+    };
+    assert!(
+        reason.contains("could not run"),
+        "an unproven effect still holds for the bound: {reason}"
+    );
+    assert!(fx.pushes().is_empty(), "the gate refuses the re-attempt");
+    assert_eq!(
+        fx.settlement_blocking(&work_id),
+        vec![action_id],
+        "an unverified effect still defers the terminal settle — by design"
+    );
 }
 
 /// `compare` answering `diverged` proves the remote has commits the

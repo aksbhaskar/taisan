@@ -5135,9 +5135,9 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
 /// Contract: a cancel accepted while the Execution is `stopping` under
 /// a recorded `fail` desire is an idempotent no-op — the failure cause
 /// is retained and the stop continues (lifecycle.md). `pending` writes
-/// stay live: the terminal settle drains outstanding effects before
-/// the terminal record — that drain is contractual, not the leak #576
-/// names.
+/// stay live until the terminal record: the drain's gate refuses them
+/// under the non-live parent, so the writer-gone settle retires them
+/// in the same commit rather than draining them (#453).
 #[test]
 fn cancel_during_fail_stop_is_idempotent_noop() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -5229,6 +5229,132 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         status,
         HostActionStatus::Pending,
         "outstanding effects drain before the terminal record under desired=fail"
+    );
+}
+/// Regression (#453 verdict): a `pending` intent under a `stopping`
+/// Execution with a recorded `fail` desire can never be attempted —
+/// the drain's admission gate refuses it under the non-live parent —
+/// so it must not defer the writer-gone settle. The terminal commit
+/// lands `failed`, retires the unattempted intent in the same
+/// transaction, and releases the slot/reservations/claims
+/// (lifecycle.md rule 6); deferring on it would wedge the Execution
+/// in `stopping` forever.
+#[test]
+fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fw1"), NOW).unwrap());
+    // Admission reserves workspace + branch and takes the slot — the
+    // holdings the failed settle must release.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "admission reserves workspace + branch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    // The exhaustion-stop shape: `stopping` + `desired=fail` as the
+    // runtime-limit/automatic-time sweep records it — unlike a cancel
+    // decision, that transition does not retire `pending` intents.
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-fw-pending".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", work_id.0),
+                        produced: rev("produced-f0w"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+            // An active issue claim the failed settle must release.
+            Effect::InsertIssueClaims {
+                work_id: work_id.clone(),
+                issues: vec![issue(453)],
+            },
+        ],
+    );
+    // Writer-stop proof: the only outstanding intent is a `pending`
+    // write the drain can never attempt under the non-live parent —
+    // nothing defers the recorded failure.
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-fw".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "an unattemptable pending intent never wedges the settle"
+    );
+    assert_eq!(e.terminal_code.as_deref(), Some("stopped"));
+    let status = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == "act-fw-pending")
+                .map(|i| i.status))
+        })
+        .unwrap();
+    assert_eq!(
+        status,
+        Some(HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        }),
+        "the terminal commit retires the unattempted write (rule 6)"
+    );
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "the failed settle releases the retained reservations"
+    );
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the failed settle frees the held slot"
+    );
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(453))).unwrap(),
+        None,
+        "the failed settle releases the Work's issue claims"
     );
 }
 /// A repeat cancel while the first cancel's stop is still resolving is
