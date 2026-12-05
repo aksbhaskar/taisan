@@ -388,6 +388,64 @@ containment — pair `workloop.config-all-remote.json` with
 InvariantCheck launch read-only under real containment, still
 deterministic (the fixture Worker emits its report, no model call).
 
+### 6.1 A second smoke: fresh-db placement rules
+
+Two operational rules apply whenever a new coordinator database runs
+against an installation or endpoint that already served a run. Both
+were hit live during the v0.4 acceptance runs; neither is a defect,
+but the published procedure must name them.
+
+**One database per directory (the custody root is the db's parent).**
+The coordinator's store-backed state root — workspaces, artifact
+custody, collected bodies — always resolves to the db file's parent
+directory. `--state-dir` does not relocate it; it steers only
+intake/init/check path resolution. Placing a second `--db` beside an
+earlier one (e.g. `--db /tmp/p1.db` next to `/tmp/acc-b.db`) makes the
+two runs share custody: the second run's first artifact collection
+fails `invalid/ref_conflict` because the produced artifact ref is
+already claimed. Keep every smoke db inside its own directory:
+
+```bash
+mkdir -p /tmp/smoke-2
+taisan --db /tmp/smoke-2/smoke.db --config workloop.config.json run
+```
+
+**Archive endpoint request records between fresh databases.** A fresh
+coordinator db re-mints request ids from `e-1:inv:0`. The endpoint's
+durable `requests/` records from earlier runs survive, so the first
+remote `prepare` is refused `conflicting_replay` and the execution
+parks `paused` on `request.placement_unavailable` pending an operator
+decision. Move the stale records aside on the endpoint, then resume:
+
+```bash
+# on the endpoint host — records are sealed evidence, archive, don't delete
+mkdir -p ~/taisan/state/requests-archived-$(date +%Y%m%d)
+mv ~/taisan/state/requests/* ~/taisan/state/requests-archived-$(date +%Y%m%d)/
+
+# on the coordinator
+taisan --db <db> --config <config> resume \
+  --work <w> --execution <e> --expected-version <v>
+```
+
+The same collision fires between two *live* databases dispatching to
+one endpoint — a second concurrent coordinator re-mints the same
+request ids. Run concurrent live arcs against separate endpoints, or
+accept the `conflicting_replay` pause and resume after archiving.
+
+**Related operational notes** (also observed live; `resume` recovers
+each):
+
+- A remote `start` can be refused `input_invalid` or `limit_exceeded`
+  on first dispatch — the endpoint's describe-probe has a ~5 s bound
+  and the endpoint holds a single execution slot whose release can lag
+  the collection acknowledgement. `resume` redispatches cleanly.
+- The coordinator's local git mirror must observe a produced head
+  before review mints; a `placement_unavailable`/`stale` pause on the
+  review mint is cured by `git -C <mirror> fetch origin` + `resume`.
+- On Endpoint A (the Lima guest) the executor is a manual process —
+  restart `taisan-executor serve` on the staged binary before any
+  guest-bound dispatch and note the fresh incarnation id.
+
 ## 7. Placement profiles
 
 `placement.roles` maps `coding | fix | invariant_check | review` to

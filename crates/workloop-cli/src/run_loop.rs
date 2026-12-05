@@ -5519,6 +5519,219 @@ mod tests {
         );
     }
 
+    /// Regression (#453): a cancelled execution's pending `push_ref`
+    /// never reaches the drain — the cancel decision tombstones the
+    /// unattempted write, the first unscoped run pass after the cancel
+    /// attempts nothing, and no new `push_ref` intent is minted
+    /// between the cancel and the terminal settle.
+    #[test]
+    fn a_cancelled_executions_pending_push_never_reaches_the_drain() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, e) = submit(&store, "k-cancel-push");
+        let settings = settings();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        run_production(&store, &settings, &mut adapter, &mut || NOW);
+        // A live writer exists so the cancel parks `stopping` on the
+        // stop proof — the exact cancel→settle window #453 names.
+        let request = store
+            .transact(|tx| {
+                Ok(tx
+                    .pending_requests()?
+                    .into_iter()
+                    .next()
+                    .expect("one request"))
+            })
+            .unwrap();
+        let invocation_id = store
+            .transact(|tx| {
+                let inv_id = tx.alloc_id("inv")?;
+                tx.apply(&Effect::InsertInvocation {
+                    invocation: Invocation {
+                        id: InvocationId(inv_id.clone()),
+                        request_id: request.request_id.clone(),
+                        execution_id: e.clone(),
+                        role: InvocationRole::Coding,
+                        state: InvocationState::Prepared,
+                        process_identity: Some(ProcessIdentity {
+                            pid: 5150,
+                            started_at: "boot".into(),
+                            pgid: None,
+                        }),
+                        descendants: vec![],
+                        required_artifacts: vec![],
+                        evidence_refs: vec![],
+                    },
+                })?;
+                Ok(InvocationId(inv_id))
+            })
+            .unwrap();
+        let branch = format!("work/{}", w.0);
+        let push_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent(&branch, "prod-head-cancel"),
+            HostActionStatus::Pending,
+        );
+        // Cancel while the write is still pending and the writer
+        // unproven — the run-4 leftover shape.
+        let version = store
+            .transact(|tx| Ok(tx.work(&w)?.unwrap().version))
+            .unwrap();
+        handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "k-cancel-push-cancel".into(),
+                body: CommandBody::Cancel {
+                    work_id: w.clone(),
+                    expected_work_version: version,
+                    execution_id: Some(e.clone()),
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(execution(&store, &e).state, ExecutionState::Stopping);
+        assert_eq!(
+            intent_status(&store, &push_id),
+            HostActionStatus::Retired {
+                reason: "execution_terminal".into()
+            },
+            "the cancel's commit tombstones the unattempted write"
+        );
+
+        // The reproduction: an unscoped pass on the leftover state.
+        // The remote is resolvable (branch absent) — pre-fix this
+        // would have fired the write.
+        adapter
+            .client_mut()
+            .branches
+            .insert(cfg_key(&branch), Ok(None));
+        run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(
+            adapter
+                .client()
+                .branch_head(&config().host.repository, &branch),
+            None,
+            "no write landed for the cancelled execution"
+        );
+        assert!(
+            matches!(
+                intent_status(&store, &push_id),
+                HostActionStatus::Retired { .. }
+            ),
+            "the tombstone survives the pass: {:?}",
+            intent_status(&store, &push_id)
+        );
+        let pushes = store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .map(|i| i.status)
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+        assert!(
+            pushes
+                .iter()
+                .all(|s| !matches!(s, HostActionStatus::Pending | HostActionStatus::Applied)),
+            "no new push_ref intent started between the cancel and the settle: {pushes:?}"
+        );
+
+        // Settle completes on the stop proof; the remote stays
+        // untouched across later passes.
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e.clone()),
+                fact: ObservationFact::ProcessState {
+                    invocation_id,
+                    process_identity: "5150@boot".into(),
+                    state: ProcessStateFact::Exited,
+                    exit_code: Some(0),
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(execution(&store, &e).state, ExecutionState::Cancelled);
+        run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(
+            adapter
+                .client()
+                .branch_head(&config().host.repository, &branch),
+            None,
+            "the remote is never touched after the terminal settle"
+        );
+    }
+
+    /// #453 admission gate: a `pending` intent whose owning Execution
+    /// is `stopping` — the cancel→settle or repair-stop window — is
+    /// non-live and must be skipped, never fired. The drain's
+    /// admission gate is the only belt under the decision-side retire.
+    ///
+    /// REPRODUCES the #453 defect today: the gate refuses only a
+    /// *terminal* latest Execution, so the write fires. Ignored until
+    /// the apply-side non-live-parent gate lands; kept as the
+    /// deterministic reproduction.
+    #[test]
+    #[ignore = "#453 defect reproduced: drain fires under a stopping parent"]
+    fn a_stopping_executions_pending_push_is_skipped_by_the_drain() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, e) = submit(&store, "k-stopping-push");
+        let branch = format!("work/{}", w.0);
+        let push_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent(&branch, "prod-head-stopping"),
+            HostActionStatus::Pending,
+        );
+        // The repair-stop shape a parked republish actually takes:
+        // `stopping` with a pause desire and no stop proof yet.
+        store
+            .transact(|tx| {
+                let mut execution = tx.execution(&e)?.unwrap();
+                let expected = execution.state.clone();
+                execution.state = ExecutionState::Stopping;
+                execution.desired_action = Some(DesiredAction::Pause);
+                tx.apply(&Effect::UpdateExecution {
+                    execution,
+                    expected_state: expected,
+                })
+            })
+            .unwrap();
+        let mut fake = FakeGitHub::new();
+        fake.branches.insert(cfg_key(&branch), Ok(None));
+        let mut adapter = production_adapter(fake);
+        let report = adapter
+            .apply_outbox_bounded(&store, &config(), &mut || NOW, None, None, 8)
+            .unwrap();
+        assert_eq!(
+            adapter
+                .client()
+                .branch_head(&config().host.repository, &branch),
+            None,
+            "a stopping execution's write never lands"
+        );
+        assert!(
+            !matches!(intent_status(&store, &push_id), HostActionStatus::Applied),
+            "the non-live parent's intent is not fired: {:?} (report {report:?})",
+            intent_status(&store, &push_id)
+        );
+    }
+
     // ---- adopt: admitting an existing change request (#382) ----------
 
     /// An exact commit revision in the installation's bound repository.
