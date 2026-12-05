@@ -1130,6 +1130,49 @@ fn dispatch(
     }
 }
 
+/// The producing Execution a `kind: review_arm` vehicle ultimately
+/// carried the outcome of: resolves the vehicle's `arm_id` through the
+/// arm ledger's `bound_execution_id`, following the chain past any
+/// discharged vehicles — a fresh arm binds `executions.last()`, which
+/// is a discharged vehicle whenever no producing Execution is active
+/// (`current_bound_execution`). The first non-`review_discharged`
+/// bound ancestor is the retryable producing attempt. `None` when the
+/// chain leaves the ledger — an unknown `arm_id`, an unbound arm, a
+/// bound row naming no live execution record, or a discharged cycle —
+/// a vehicle without a ledger-resolved producer has no retryable
+/// producing attempt.
+pub(crate) fn bound_producer_id<V: ReadView + ?Sized>(
+    tx: &V,
+    work_id: &WorkId,
+    vehicle: &Execution,
+) -> Result<Option<ExecutionId>, StoreError> {
+    let mut hop = vehicle.clone();
+    let mut seen = std::collections::HashSet::from([hop.id.clone()]);
+    loop {
+        let Some(arm_id) = hop.input.input.get("arm_id").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Some(bound) = tx
+            .arms_for_work(work_id)?
+            .into_iter()
+            .find(|a| a.arm_id == arm_id)
+            .and_then(|a| a.bound_execution_id)
+        else {
+            return Ok(None);
+        };
+        let Some(bound_exec) = tx.execution(&bound)? else {
+            return Ok(None);
+        };
+        if bound_exec.terminal_code.as_deref() != Some("review_discharged") {
+            return Ok(Some(bound_exec.id));
+        }
+        if !seen.insert(bound_exec.id.clone()) {
+            return Ok(None);
+        }
+        hop = bound_exec;
+    }
+}
+
 fn admit_review(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,

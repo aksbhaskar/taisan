@@ -394,18 +394,59 @@ fn attention_views(
             );
         }
         ExecutionState::Failed => {
-            let anchor = execution
-                .outcome
-                .as_ref()
-                .map(|o| o.recorded_seq.to_string())
-                .unwrap_or_else(|| execution.id.0.clone());
-            push(
-                "confirmed_failure",
-                anchor,
-                None,
-                "decide retry or repair for the failed Execution",
-                outcome_evidence.clone(),
-            );
+            // A `review_discharged` settle only carries the bound
+            // ship's class — the arm's obligation is already closed on
+            // the sealed round and retry on the vehicle is always
+            // `Ineligible` (#622). The failure that still owes a
+            // decision is the producing attempt's at the end of the
+            // arm-ledger bound chain — a fresh arm can bind a
+            // discharged vehicle, so the chain is followed past
+            // discharged hops to the first non-discharged ancestor.
+            // `decide_retry` admits a retry naming that producer, so
+            // when it is `failed` the derivation contract's "eligible
+            // retry" holds and the confirmed_failure anchors on it —
+            // the retry's target. An unresolvable or non-failed
+            // producer owes no decision and mints nothing.
+            if execution.terminal_code.as_deref() == Some("review_discharged") {
+                if let Some(bound) = crate::arm::bound_producer_id(tx, work_id, execution)?
+                    && let Some(ship) = tx.execution(&bound)?
+                    && ship.state == ExecutionState::Failed
+                {
+                    let anchor = ship
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.recorded_seq.to_string())
+                        .unwrap_or_else(|| ship.id.0.clone());
+                    let evidence = ship
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.evidence_refs.iter().map(|r| r.id.clone()).collect())
+                        .unwrap_or_default();
+                    push(
+                        "confirmed_failure",
+                        anchor,
+                        None,
+                        &format!(
+                            "decide retry or repair for the failed bound ship {}",
+                            ship.id.0
+                        ),
+                        evidence,
+                    );
+                }
+            } else {
+                let anchor = execution
+                    .outcome
+                    .as_ref()
+                    .map(|o| o.recorded_seq.to_string())
+                    .unwrap_or_else(|| execution.id.0.clone());
+                push(
+                    "confirmed_failure",
+                    anchor,
+                    None,
+                    "decide retry or repair for the failed Execution",
+                    outcome_evidence.clone(),
+                );
+            }
         }
         ExecutionState::Uncertain => {
             let threshold = execution.budget.uncertain_threshold_seconds;
