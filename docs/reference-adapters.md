@@ -162,10 +162,16 @@ transport.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--runtime <argv0>` | `claude` | The runtime executable to spawn |
+| `--adapter <name>` | `claude` | The runtime adapter — the closed registry behind the [runtime adapter contract](runtime-adapter-contract.md) |
+| `--runtime <argv0>` | `claude` | The runtime executable to spawn (the selected adapter's default) |
 | `--runtime-arg <arg>` | — | Extra leading runtime argv (repeatable; e.g. a wrapper's flags) |
 | `--runtime-auth <path>` | `/taisan/runtime-auth` | File containing the runtime credential |
 | `--provider-config <path>` | `/taisan/provider-config` | Supervisor-validated `taisan.worker.bindings/1` provider config |
+
+The shim is runtime-neutral: flag spelling, the credential
+environment mapping, and the output dialect are owned by the
+selected runtime adapter — `claude` below — per the
+[runtime adapter contract](runtime-adapter-contract.md).
 
 ### Declaration
 

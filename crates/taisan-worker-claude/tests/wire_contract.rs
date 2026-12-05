@@ -338,6 +338,42 @@ fn describe_emits_valid_declaration() {
 }
 
 #[test]
+fn adapter_flag_selects_the_same_claude_adapter() {
+    // `--adapter claude` spelled explicitly must produce the identical
+    // declaration the default selection produces — the flag selects a
+    // registry entry, it does not reshape behavior.
+    let dir = tmp("adapter-claude");
+    let fake = fake_runtime(&dir);
+    let out = Command::new(shim())
+        .args(["--adapter", "claude", "--runtime"])
+        .arg(&fake)
+        .arg("describe")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "describe failed: {:?}", out.stderr);
+    let decl = WorkerDeclarationV1::parse(&out.stdout).expect("declaration must parse");
+    assert_eq!(decl.adapter, "taisan-worker-claude");
+    assert_eq!(decl.runtime.product, "claude-code");
+    assert_eq!(decl.runtime.version, "fake-claude 9.9.9");
+}
+
+#[test]
+fn unknown_adapter_is_refused_at_flag_parse() {
+    // The adapter registry is closed like every other invocation
+    // flag: a mistyped name exits non-zero before any probe or launch.
+    let dir = tmp("adapter-bogus");
+    let fake = fake_runtime(&dir);
+    let out = Command::new(shim())
+        .args(["--adapter", "bogus", "--runtime"])
+        .arg(&fake)
+        .arg("describe")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "no declaration on refusal");
+}
+
+#[test]
 fn describe_fails_without_runtime() {
     let out = Command::new(shim())
         .args(["--runtime", "/no/such/runtime-binary", "describe"])

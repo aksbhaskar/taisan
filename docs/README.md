@@ -10,6 +10,7 @@ Start with the [installation and operation guide](v0.3-installation.md) and [pub
 - [Adapter boundaries](adapter-boundaries.md) — replaceable Work Selector and Worker contracts and reference adapters.
 - [Public reference adapters](reference-adapters.md) — the packaged public Selector (`public-issue-selector`) and Worker (`taisan-worker-claude`), their configuration surfaces, limits, and the composed example.
 - [Repository host contract](repository-host-contract.md) — common semantics, required capabilities, host identity, and GitHub/GitLab validation scope.
+- [Runtime adapter contract](runtime-adapter-contract.md) — the neutral shim↔runtime boundary inside the Worker: input delivery, result shape, version probe, bounded log, and adapter selection.
 - [Implementation plan](implementation-plan.md) — named phases and v0.1 acceptance gates.
 - [Skill walkthrough](skill-walkthrough.md) — clean setup, install, submit, inspect, Attention/decision, and recovery with captured CLI output.
 - [Module contracts](module-contracts.md) — typed messages for every module connection and representative flows.
