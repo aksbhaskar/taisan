@@ -2457,3 +2457,1128 @@ fn an_arm_bound_works_unarmed_requeue_mints_review() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0].role, InvocationRole::Review);
 }
+
+// --- #618: a review-arm successor settles on the arm's review evidence ----
+//
+// The r6b wedge: a `kind: review_arm` successor minted over a terminal
+// bound Execution owns no producing writer, so the completion gate's
+// execution-scoped `Coding|Fix & Done` read could never fire and the
+// successor parked `waiting|reconciliation` after its review round
+// sealed. The discharge is the review lane's own evidence: a sealed
+// complete round on the Work's current target.
+
+/// The r6b produce lane durable state: a `Done` coding writer with its
+/// artifact evidence, the satisfied invariant check, the applied
+/// publish intents, and the opened-change receipt plus live head —
+/// everything `maybe_publish`'s `invariant_unproven` settle reads but
+/// the deciding assessment.
+fn seed_prior_ship(store: &SqliteStore, w: &WorkId, eid: &ExecutionId, head: &str) {
+    set_execution_state(store, eid, ExecutionState::Queued, ExecutionState::Waiting);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("coding-1".into()),
+                    request_id: format!("{}:inv:0", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: Some("artifact-digest".into()),
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("check-1".into()),
+                    request_id: format!("{}:inv:1", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            // The check's proven `Exited{0}` and the artifact evidence,
+            // both execution-scoped.
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(eid.clone()),
+                    fact: ObservationFact::ProcessState {
+                        invocation_id: InvocationId("check-1".into()),
+                        process_identity: String::new(),
+                        state: ProcessStateFact::Exited,
+                        exit_code: Some(0),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(eid.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("coding-1".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "artifact-digest".into(),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            // The applied publish intents and the opened-change receipt
+            // `current_target` derives from.
+            for (action_id, action) in [
+                (
+                    "act-push".to_string(),
+                    HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("artifact-digest"),
+                        expected_prior: None,
+                    },
+                ),
+                (
+                    "act-open".to_string(),
+                    HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", w.0),
+                        target_branch: "main".into(),
+                        title: w.0.clone(),
+                        body: String::new(),
+                    },
+                ),
+            ] {
+                tx.apply(&Effect::InsertHostActionIntent {
+                    intent: HostActionIntent {
+                        action_id,
+                        work_id: w.clone(),
+                        host: host(),
+                        repository: repo(),
+                        role: ActorRole::Publication,
+                        actor: publisher(),
+                        action,
+                        payload_digest: "test".into(),
+                        status: HostActionStatus::Applied,
+                        authenticated_actor: None,
+                        effects: vec![],
+                        created_seq: 0,
+                    },
+                })?;
+            }
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(w.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change(),
+                            head: rev(head),
+                            source_branch: format!("work/{}", w.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(w.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: change(),
+                        head: rev(head),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// A work-scoped fact delivery through the real ingest path — the
+/// observation tail resolves the current Execution and runs
+/// `maybe_publish` / `assess_completion` against it.
+fn emit_fact(store: &SqliteStore, w: &WorkId, fact: ObservationFact, at: i64) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact,
+            observed_unix_seconds: at,
+        },
+        at,
+    )
+    .unwrap();
+}
+
+fn lane_target(head: &str) -> DiffTarget {
+    DiffTarget {
+        change: change(),
+        head: rev(head),
+        base: None,
+        target_revision: None,
+    }
+}
+
+/// Drive the armed review vehicle to its `waiting` terminal-input
+/// state through the harness's established transition: the request
+/// consumed, the Review Invocation `Done`, the Execution back to
+/// `waiting` on evidence.
+fn resolve_armed_review(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    id: &str,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.to_string(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(id.into()),
+                    request_id: request_id.to_string(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    let current = store
+        .transact(|tx| tx.execution(execution_id))
+        .unwrap()
+        .unwrap()
+        .state;
+    set_execution_state(store, execution_id, current, ExecutionState::Waiting);
+}
+
+fn review_fact(head: &str) -> ObservationFact {
+    review_fact_with(head, vec![])
+}
+
+fn review_fact_with(head: &str, occurrences: Vec<OccurrenceInput>) -> ObservationFact {
+    ObservationFact::Review {
+        target: lane_target(head),
+        source: "reviewer".into(),
+        source_revision: None,
+        completeness: Completeness::Complete,
+        occurrences,
+    }
+}
+
+/// The wedge itself: the prior ship settles `invariant_unproven`, the
+//  arm gate mints the review-only successor on the same lane Work, its
+//  review seals a complete round on the arm's claimed head — and the
+//  successor must settle instead of parking on a producing `Done` it
+//  can never own.
+#[test]
+fn a_sealed_round_discharges_the_review_arm_successor() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+
+    // The prior ship fails the way r6b's did: a complete assessment
+    // with an inconclusive item settles `invariant_unproven`.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    // The level-triggered settle: `maybe_publish`'s invariant gate —
+    // not the ingest tail — owns the `invariant_unproven` terminal.
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    let ship = store
+        .transact(|tx| tx.execution(&e1))
+        .unwrap()
+        .expect("ship execution");
+    assert_eq!(ship.state, ExecutionState::Failed, "{ship:?}");
+    assert_eq!(ship.terminal_code.as_deref(), Some("invariant_unproven"));
+
+    // The arm gate mints the review-only successor on the same lane
+    // Work, carrying the failed ship's outcome forward.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm
+        .armed_execution_id
+        .clone()
+        .expect("the arm bound a vehicle");
+    assert_ne!(e2, e1, "the vehicle is a successor, not the dead ship");
+    let successor = store
+        .transact(|tx| tx.execution(&e2))
+        .unwrap()
+        .expect("successor execution");
+    assert_eq!(
+        successor.input.input.get("kind").and_then(|k| k.as_str()),
+        Some("review_arm")
+    );
+    assert_eq!(
+        successor
+            .input
+            .previous_execution_outcome
+            .as_ref()
+            .and_then(|o| o.code.as_deref()),
+        Some("invariant_unproven"),
+        "the successor carries the prior ship's outcome: {successor:?}"
+    );
+
+    // The review resolves and its round seals on the arm's claimed
+    // head — the r6b shape, minus the wedge.
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+
+    // The discharge: the successor settles terminally on the sealed
+    // round — never `succeeded`, which would mark the failed ship's
+    // lane complete.
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store
+        .transact(|tx| tx.execution(&e2))
+        .unwrap()
+        .expect("successor execution");
+    assert_eq!(
+        settled.state,
+        ExecutionState::Failed,
+        "the discharged successor settles terminally, not `waiting` forever: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        settled.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("review_discharged")
+    );
+    assert!(
+        settled
+            .outcome
+            .as_ref()
+            .is_some_and(|o| o.evidence_refs.iter().any(|r| r.id.starts_with("round:"))),
+        "the discharge records the sealed round as evidence: {:?}",
+        settled.outcome
+    );
+    assert!(settled.waiting_reason.is_none(), "{settled:?}");
+
+    // Requirement 2: the prior ship's outcome is untouched, and no
+    // Execution on the Work is `Succeeded`.
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(executions.len(), 2);
+    assert_eq!(
+        executions[0].terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "the prior ship's failed outcome is preserved: {executions:?}"
+    );
+    assert!(
+        executions
+            .iter()
+            .all(|e| e.state != ExecutionState::Succeeded),
+        "the Work as a whole is never marked succeeded: {executions:?}"
+    );
+    // The discharged vehicle frees the head: the arm's recorded
+    // `armed` row is ledger history — coverage no longer counts it,
+    // so a moved head arms fresh under a new successor.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 40,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 50).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the discharged arm must not cover the moved head: {outcome:?}"
+    );
+    service(&store, NOW + 50 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    let e3 = rearmed.armed_execution_id.clone().unwrap();
+    assert_ne!(e3, e2, "the moved head re-arms under a fresh vehicle");
+}
+
+/// Requirement 3: a sealed review on the stale head never satisfies
+/// the arm once the change head moved — the successor waits for the
+/// current target's own round.
+#[test]
+fn a_stale_head_round_does_not_discharge_the_review_arm_successor() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-stale");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+
+    // The head moves before the review reports: the round seals on
+    // the stale head, but the claim follows the current target.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 15,
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        parked.state,
+        ExecutionState::Waiting,
+        "a stale-head round must not discharge the moved claim: {parked:?} {report:?}"
+    );
+
+    // A fresh arm on the moved head binds the live successor — the
+    // `waiting` vehicle admits its review — and that head's round
+    // discharges the Execution.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 40).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_eq!(
+        rearmed.armed_execution_id.as_ref(),
+        Some(&e2),
+        "the waiting successor admits the moved head's review"
+    );
+    resolve_armed_review(
+        &store,
+        &e2,
+        &rearmed.armed_request_id.clone().unwrap(),
+        "review-2",
+    );
+    emit_fact(&store, &work, review_fact("sha-2"), NOW + 60);
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 70).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Failed,
+        "the current target's own round discharges: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// The unarmed default on the lane flavor: a `kind: review_arm`
+/// successor requeued with no recorded role resolves `Review`, never
+/// `Coding` — the head it reviews was produced by the bound ship, so
+/// the Execution owns no produce to mint (#618).
+#[test]
+fn a_review_arm_successors_unarmed_requeue_mints_review() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-unarmed");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+
+    // The Execution requeues with no recorded role — the state a
+    // non-judgment requeue leaves.
+    set_execution_state(&store, &e2, ExecutionState::Waiting, ExecutionState::Queued);
+
+    // The widened default resolves `Review` — and mints it.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e2, NOW + 800)?.is_some(),
+                "a review_arm successor's unarmed requeue resolves the review lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].role, InvocationRole::Review);
+}
+
+/// The negative half of the widened default: a plain lane Execution —
+/// non-adopted, no `kind` — requeued with no recorded role still
+/// resolves `Coding`. The review_arm widening never reaches it (#618).
+#[test]
+fn a_lane_executions_unarmed_requeue_mints_coding() {
+    let store = store();
+    let (_work, e1) = submit(&store, "d2-default-coding");
+
+    // The submit-armed role is spent — the Execution requeues with no
+    // recorded role, the state a non-judgment requeue leaves.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.next_role = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 800)?.is_some(),
+                "a lane execution's unarmed requeue resolves Coding"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].role, InvocationRole::Coding);
+}
+
+/// The judgment-driven half on the lane flavor: a findings-bearing
+/// round pauses the review-arm successor for human judgment, and an
+/// all-dismiss release returns it to the settle lane — the admission
+/// mints nothing on the review-only vehicle, and the discharge settles
+/// `review_discharged` on the judged round (#618).
+#[test]
+fn a_judged_findings_round_discharges_the_review_arm_successor() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-judged");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+
+    // A findings-bearing round on the arm's claimed head pauses the
+    // successor for human judgment.
+    emit_fact(
+        &store,
+        &work,
+        review_fact_with(
+            "sha-1",
+            vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: None,
+                position: None,
+                thread_id: None,
+                summary: None,
+            }],
+        ),
+        NOW + 20,
+    );
+    let e = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "undispositioned findings pause for judgment: {e:?}"
+    );
+
+    // All-dismiss judgment on the sealed round, then release requeues.
+    let version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+    let judge = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "jdg-1",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: version,
+                expected_head: rev("sha-1"),
+                decisions: store
+                    .transact(|tx| {
+                        let round = tx.latest_round(&work)?.expect("sealed round");
+                        Ok(tx
+                            .occurrences(&round.id)?
+                            .into_iter()
+                            .map(|o| FindingDecision {
+                                occurrence_id: o.id,
+                                choice: FindingChoice::Dismiss,
+                                rationale: Some("accepted".into()),
+                            })
+                            .collect::<Vec<_>>())
+                    })
+                    .unwrap(),
+            },
+        ),
+        NOW + 30,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "{judge:?}"
+    );
+    let version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+    let release = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "rel-1",
+            CommandBody::ReleaseJudgment {
+                work_id: work.clone(),
+                expected_work_version: version,
+                expected_head: rev("sha-1"),
+            },
+        ),
+        NOW + 40,
+    )
+    .unwrap();
+    assert!(
+        matches!(release, CommandDecision::Accepted { .. }),
+        "{release:?}"
+    );
+    let e = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(e.state, ExecutionState::Queued);
+
+    // Admission mints nothing: the judged round already discharges the
+    // review lane, and the review-only successor owes no produce — the
+    // release routes it back to `waiting` for the discharge.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e2, NOW + 50)?.is_none(),
+                "the judged round routes the successor to the settle lane, never a produce it cannot own"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(e.state, ExecutionState::Waiting);
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "the suppression parks the successor on the settle lane: {e:?}"
+    );
+    assert_eq!(e.next_role, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Coding request is minted"
+    );
+
+    // The settle lane discharges the successor on the judged round.
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 60).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Failed,
+        "the judged round discharges the successor: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// The bound ship's terminal class carries forward: a successor minted
+/// over a `Succeeded` ship discharges `Succeeded` under
+/// `review_discharged` — the Work stays `Completed`, and no
+/// `confirmed_failure` Attention is manufactured for a ship that did
+/// not fail (#618).
+#[test]
+fn a_discharge_over_a_succeeded_ship_preserves_the_completion() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-succeeded");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.state = ExecutionState::Succeeded;
+            e.terminal_code = Some("succeeded".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Succeeded,
+                code: Some("succeeded".into()),
+                detail: Some("ship completed".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Succeeded,
+        "the discharge preserves the succeeded ship's outcome, never a manufactured failure: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        settled.outcome.as_ref().map(|o| o.state.clone()),
+        Some(ExecutionState::Succeeded)
+    );
+    assert_eq!(
+        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::WorkPhase::Completed,
+        "the Work's phase stays Completed"
+    );
+
+    // The release tail applies under every terminal class: the
+    // successor's slot is freed and no `budget` RecoveryDecision is
+    // recorded — nothing here spent a bound.
+    let holders = store.transact(|tx| tx.slot_holders()).unwrap();
+    assert!(
+        holders.iter().all(|(id, _)| id != &e2),
+        "the discharged successor holds no slot: {holders:?}"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        decisions.iter().all(|d| d.classification != "budget"),
+        "a discharge spends no bound: {decisions:?}"
+    );
+
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a succeeded ship owes no retry/repair decision: {views:?}"
+    );
+
+    // The class propagates through a chain: a moved head arms a fresh
+    // successor bound to the discharged one — its carried outcome is
+    // `Succeeded/review_discharged`, so the second discharge preserves
+    // the same class instead of degrading to `Failed`.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 50,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 60).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 60 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    let e3 = rearmed.armed_execution_id.clone().unwrap();
+    assert_ne!(e3, e2, "the moved head arms a chained successor");
+    resolve_armed_review(
+        &store,
+        &e3,
+        &rearmed.armed_request_id.clone().unwrap(),
+        "review-2",
+    );
+    emit_fact(&store, &work, review_fact("sha-2"), NOW + 70);
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 80).unwrap();
+    let chained = store.transact(|tx| tx.execution(&e3)).unwrap().unwrap();
+    assert_eq!(
+        chained.state,
+        ExecutionState::Succeeded,
+        "the chained discharge preserves the inherited class: {chained:?} {report:?}"
+    );
+    assert_eq!(chained.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// The negative half on the stopped side: a successor minted over a
+/// `Cancelled` ship discharges `Cancelled` — the Work's stopped phase
+/// is preserved without upgrading the lane's verdict to a failure and
+/// its `confirmed_failure` Attention (#618).
+#[test]
+fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-cancelled");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.state = ExecutionState::Cancelled;
+            e.terminal_code = Some("cancelled".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Cancelled,
+                code: Some("cancelled".into()),
+                detail: Some("operator cancelled".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Cancelled,
+        "the discharge preserves the cancelled ship's outcome: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::WorkPhase::Stopped,
+        "the Work's stopped phase is preserved"
+    );
+
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a cancelled ship owes no failure decision: {views:?}"
+    );
+}
+
+/// The retry hole in mint-time capture: when the armed review vehicle
+/// itself fails before discharge (invocation/budget/automatic time),
+/// `decide_retry` mints the next Execution with
+/// `previous_execution_outcome = the failed attempt's outcome` — not
+/// the bound ship's. The discharge must still settle the retried
+/// vehicle in the bound ship's class, resolved from the arm ledger's
+/// durable binding (#618, shadow verdict c38e83ff).
+#[test]
+fn a_retried_review_arm_successor_preserves_the_bound_ships_class() {
+    let store = store();
+    let (work, e1) = submit(&store, "d3-retried");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.state = ExecutionState::Succeeded;
+            e.terminal_code = Some("succeeded".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Succeeded,
+                code: Some("succeeded".into()),
+                detail: Some("ship completed".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+
+    // The review vehicle itself fails before the round seals — the
+    // operator-visible confirmed_failure path the reviewer named. The
+    // settle mirrors `fail_terminal`: slot, reservations, and issue
+    // claims release with the terminal commit.
+    let e2_state = store
+        .transact(|tx| tx.execution(&e2))
+        .unwrap()
+        .unwrap()
+        .state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e2)?.unwrap();
+            e.state = ExecutionState::Failed;
+            e.terminal_code = Some("invocation_failed".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Failed,
+                code: Some("invocation_failed".into()),
+                detail: Some("review invocation failed".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: e2_state,
+            })?;
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: e2.clone(),
+            })?;
+            let keys = tx
+                .reservations()?
+                .iter()
+                .map(|r| r.resource_key.clone())
+                .collect::<Vec<_>>();
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: keys,
+                holder: ReservationHolder::Execution {
+                    execution_id: e2.clone(),
+                },
+            })?;
+            tx.apply(&Effect::ReleaseIssueClaims {
+                work_id: work.clone(),
+            })
+        })
+        .unwrap();
+
+    // The operator retries the Work: the successor carries the failed
+    // attempt's outcome in its input — the generic decide_retry
+    // semantic — and the widened unarmed default routes it back
+    // through Review.
+    let version = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "d3-retry".into(),
+            body: CommandBody::Retry {
+                work_id: work.clone(),
+                expected_work_version: version,
+                expected_execution_id: e2.clone(),
+            },
+        },
+        NOW + 20,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "the retry must be accepted: {decision:?}"
+    );
+    let e3 = store
+        .transact(|tx| tx.executions_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    assert_ne!(e3, e2);
+
+    // Drive the retried vehicle through admission and its review, then
+    // seal the round: the discharge must settle the bound ship's class
+    // even though the retried input names the failed attempt.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e3, NOW + 25)?.is_some(),
+                "the retried review_arm successor re-admits on the review lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    let review_request = requests
+        .iter()
+        .find(|r| r.execution_id == e3)
+        .expect("a review request for the retried successor");
+    assert_eq!(review_request.role, InvocationRole::Review);
+    resolve_armed_review(&store, &e3, &review_request.request_id, "review-2");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 30);
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 40).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e3)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Succeeded,
+        "the retried vehicle discharges in the bound ship's class, not its failed attempt's: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::WorkPhase::Completed,
+        "the Work stays Completed across the retry"
+    );
+
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 50))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a discharged retry over a succeeded ship owes no failure decision: {views:?}"
+    );
+}

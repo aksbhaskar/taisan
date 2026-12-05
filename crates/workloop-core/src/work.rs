@@ -3017,9 +3017,16 @@ pub fn admit_queued(
         // An adopted Work's unarmed default is Review, never Coding:
         // the change's head is produced outside this Work and only
         // converges (#382). A Coding default on either flavor mints a
-        // produce the lane never asked for.
+        // produce the lane never asked for. A lane `kind: review_arm`
+        // successor is in the same class — by Execution, not by Work:
+        // the head it reviews was produced by the bound ship, so a
+        // Coding default mints a writer it can never own, and a
+        // judgment release would slip past the all-accept/dismiss
+        // suppression below through `produce_owed = !adopted` (#618).
         None => {
-            if adopted {
+            if adopted
+                || execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
+            {
                 InvocationRole::Review
             } else {
                 InvocationRole::Coding
@@ -7126,12 +7133,16 @@ fn assess_completion(
     // (provenance-Adopted) Work never mints write-scoped stage intents:
     // its completion is the review lane's discharge alone (#311).
     let adopted = work.change_binding.is_some() || work.provenance == WorkProvenance::Adopted;
-    if !adopted
-        && !invocations.iter().any(|i| {
-            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
-                && i.state == InvocationState::Done
-        })
-    {
+    if !adopted && producing_done.is_none() {
+        // A `kind: review_arm` successor never owns a producing
+        // writer either: it was minted on a terminal bound Execution
+        // to collect the arm's review evidence, and that evidence —
+        // a sealed complete round on the current target — is its
+        // completion (#618). Holding it to a `Coding|Fix` `Done` it
+        // can never record parks it `waiting` forever.
+        if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
+            return assess_review_arm_discharge(tx, &work, execution);
+        }
         return Ok(());
     }
     // Only the latest resolved writer's declared set gates: a
@@ -7364,6 +7375,159 @@ fn assess_completion(
     // explanation recorded against it would otherwise keep surfacing
     // on the `capacity` Query after settlement — the same rule
     // `fail_terminal` applies.
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
+    })?;
+    Ok(())
+}
+
+/// The `kind: review_arm` successor's completion rule (#618): minted
+/// to collect review evidence for the arm's claimed head, it owns no
+/// producing writer, so the lane gates `assess_completion` applies —
+/// producing `Done`, stage effects, declared checks, invariants — can
+/// never fire in its own scope. Its discharge is the review lane's
+/// evidence alone: a sealed complete round on the Work's *current*
+/// target, judgment-waited the same way the lane requires — a round
+/// with undispositioned occurrences already paused the Execution in
+/// `pause_for_undispositioned_findings`; a recorded judgment must be
+/// entirely accept/dismiss, the lane's own continuation rule. Exact
+/// head-matching does the stale-head work for free: `current_target`
+/// re-binds to the moved head, so a round sealed on a superseded head
+/// satisfies nothing and the successor waits for the new head's own
+/// review — which a fresh arm admits under the same waiting vehicle.
+///
+/// The settle carries the bound ship's own terminal class under the
+/// shared `review_discharged` code: the arm's obligation is
+/// discharged, but the Work's own ship outcome stays with the
+/// producing Execution — recording `succeeded` over a failed ship
+/// would mark the lane's failed ship `Completed`, while recording
+/// `failed` over a succeeded or cancelled ship would flip the Work's
+/// phase and mint a `confirmed_failure` Attention nobody owes. The
+/// class comes from the arm ledger's durable binding — a retried
+/// review vehicle's input names its failed attempt, not the bound
+/// ship — and an absent prior outcome stays conservative: `failed`.
+/// The release tail mirrors `fail_terminal` — retires unattempted
+/// intents, frees slot, reservations, and issue claims — but records
+/// no `budget` RecoveryDecision: nothing here spent a bound.
+fn assess_review_arm_discharge(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+) -> Result<(), StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(());
+    };
+    let Some(round) = latest_round_for_target(tx, &work.id, &target)? else {
+        return Ok(());
+    };
+    if round.completeness != "complete" {
+        return Ok(());
+    }
+    if !tx.occurrences(&round.id)?.is_empty() {
+        let Some(judgment) = tx.judgment_for_round(&round.id)? else {
+            return Ok(());
+        };
+        let all_resolved = judgment
+            .decisions
+            .iter()
+            .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss));
+        if !all_resolved {
+            return Ok(());
+        }
+    }
+    // The terminal-settle rule every other failure path applies: a
+    // pending or unknown delivery-bound intent may still be drained,
+    // and it must not land under an already-recorded discharge. The
+    // reconciling `host_action_result` — or the sweep's
+    // level-triggered re-assessment — re-runs this check once the
+    // outbox settles.
+    if defer_terminal_while_outstanding(tx, &work.id, &execution.id, "review_discharged")? {
+        return Ok(());
+    }
+    let spec = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "work without spec".into(),
+        })?;
+    let seq = tx.alloc_seq()?;
+    let arm_id = execution
+        .input
+        .input
+        .get("arm_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    // The discharge closes the arm's evidence obligation only — it
+    // never manufactures a new lane verdict, so it settles in the
+    // bound ship's own terminal class. The class resolves from the
+    // arm ledger, not the execution's input: the arm record's
+    // `bound_execution_id` names the producing ship and is frozen at
+    // dispatch (an armed arm never re-evaluates), while a retried
+    // review vehicle's `previous_execution_outcome` names its own
+    // failed attempt — `decide_retry` copies `current.outcome` — so
+    // the input snapshot is only a fallback when the arm ledger names
+    // no terminal class. A prior that yields no terminal class from
+    // either source settles `failed`: a surfaced Attention beats a
+    // hidden one.
+    let bound_ship_outcome = match tx
+        .arms_for_work(&work.id)?
+        .into_iter()
+        .find(|a| a.arm_id == arm_id)
+        .and_then(|a| a.bound_execution_id)
+    {
+        // The sealed outcome is the primary source; a terminal row
+        // with no outcome still names its class from `state`.
+        Some(id) => tx.execution(&id)?.and_then(|e| {
+            e.outcome
+                .map(|o| o.state)
+                .or_else(|| e.state.is_terminal().then(|| e.state.clone()))
+        }),
+        None => None,
+    };
+    let discharged = bound_ship_outcome
+        .filter(|s| s.is_terminal())
+        .or_else(|| {
+            execution
+                .input
+                .previous_execution_outcome
+                .as_ref()
+                .map(|o| o.state.clone())
+                .filter(|s| s.is_terminal())
+        })
+        .unwrap_or(ExecutionState::Failed);
+    let mut next = execution.clone();
+    next.state = discharged.clone();
+    next.waiting_reason = None;
+    next.terminal_code = Some("review_discharged".into());
+    next.outcome = Some(Outcome {
+        state: discharged,
+        code: Some("review_discharged".into()),
+        detail: Some(format!(
+            "review arm {arm_id} discharged on sealed round {} for {}",
+            round.id, target.head
+        )),
+        evidence_refs: completion_evidence(tx, work, &spec, execution, &target)?,
+        recorded_seq: seq,
+    });
+    // A terminal commit retires the Work's unattempted intents in the
+    // same transaction: a dead Execution owns no live write — the
+    // `fail_terminal` rule.
+    retire_pending_intents(tx, &work.id)?;
+    tx.apply(&Effect::UpdateExecution {
+        execution: next,
+        expected_state: execution.state.clone(),
+    })?;
+    tx.apply(&Effect::ReleaseSlot {
+        execution_id: execution.id.clone(),
+    })?;
+    tx.apply(&Effect::DeleteReservations {
+        resource_keys: resources_keys_of(tx, execution)?,
+        holder: ReservationHolder::Execution {
+            execution_id: execution.id.clone(),
+        },
+    })?;
+    tx.apply(&Effect::ReleaseIssueClaims {
+        work_id: work.id.clone(),
+    })?;
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
