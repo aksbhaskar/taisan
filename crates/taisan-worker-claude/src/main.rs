@@ -270,6 +270,16 @@ fn cmd_describe(cfg: &Config) -> i32 {
     0
 }
 
+/// True once `buf` holds at least one newline-terminated line that is
+/// not blank — the contract's "first non-empty stdout line" fully
+/// received. A trailing partial line does not satisfy this (its bytes
+/// may still be in flight); stream disconnect ends collection anyway.
+fn has_non_empty_line(buf: &[u8]) -> bool {
+    let mut lines = buf.split(|b| *b == b'\n');
+    lines.next_back(); // drop the unterminated trailing segment
+    lines.any(|l| l.iter().any(|c| !c.is_ascii_whitespace()))
+}
+
 /// The bounded version probe. Spawn may fail (binary missing);
 /// the child may hang; its output may be noisy. All three collapse to
 /// one refusal — the caller never receives a partial version.
@@ -323,10 +333,13 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             }
             // Bounded post-exit grace for bytes already in flight. A
             // descendant holding the pipe open stops this at the grace
-            // or once a complete first line has arrived — never a hang.
+            // or once a complete non-empty line has arrived — never a
+            // hang. A leading blank line is not complete output: the
+            // contract's "first non-empty stdout line" may still be in
+            // flight behind it.
             let mut out = Vec::new();
             let collect_until = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < collect_until && !out.contains(&b'\n') {
+            while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),
                     Err(mpsc::TryRecvError::Empty) => thread::sleep(POLL),
@@ -2287,5 +2300,27 @@ mod tests {
             vec!["claude".to_string(), "-x".to_string()]
         );
         assert_eq!(rest, vec!["describe".to_string()]);
+    }
+
+    /// The probe's "first non-empty stdout line" contract: a leading
+    /// blank line must not end collection early, and a partial
+    /// unterminated tail does not count as a received line.
+    #[test]
+    fn has_non_empty_line_waits_past_leading_blanks() {
+        assert!(!has_non_empty_line(b""));
+        assert!(!has_non_empty_line(b"\n"));
+        assert!(!has_non_empty_line(b"\n\n"));
+        // Non-empty line seen but unterminated — bytes may still be in
+        // flight; not complete yet.
+        assert!(!has_non_empty_line(b"claude"));
+        assert!(!has_non_empty_line(b"\nclaude"));
+        // A terminated non-empty line anywhere completes collection;
+        // the *first* non-empty line is what gets reported downstream.
+        assert!(has_non_empty_line(b"claude 3.1\n"));
+        assert!(has_non_empty_line(b"\nclaude 3.1\n"));
+        assert!(has_non_empty_line(b"\n\nclaude 3.1\nextra"));
+        // Whitespace-only lines are blank.
+        assert!(!has_non_empty_line(b"  \n\t\n"));
+        assert!(has_non_empty_line(b"  \n\t\nclaude 3.1\n"));
     }
 }
