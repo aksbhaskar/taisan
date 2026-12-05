@@ -14,6 +14,7 @@ Start with the [installation and operation guide](v0.3-installation.md) and [pub
 - [Skill walkthrough](skill-walkthrough.md) — clean setup, install, submit, inspect, Attention/decision, and recovery with captured CLI output.
 - [Module contracts](module-contracts.md) — typed messages for every module connection and representative flows.
 - [Work lifecycle](lifecycle.md) — queue admission, state transitions, retry/resume/cancel, and crash recovery.
+- [Capacity model decision](capacity-model-decision.md) — ADR-003 retains one flat slot pool with FIFO admission and rejects executor pools and repo priority.
 - [Glossary](glossary.md) — Work, Execution, Invocation, commands, observations, and views.
 - [v0.1 validation](v0.1.md) — the first vertical slice and its acceptance tests.
 - [v0.2 installation and operation](v0.2.md) — clean install, one-shot and scheduled intake, configuration-only adapter swap, and the fixture/live evidence boundary.
