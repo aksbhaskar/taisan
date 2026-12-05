@@ -4974,3 +4974,388 @@ fn an_arm_resolves_to_an_observation_newer_than_its_head_claim() {
         "the newer observation resolves the arm: {arm:?}"
     );
 }
+
+// --- final pass: coordinator restart with the review lane in flight (#386) ---
+
+/// The acceptance restart case: the Work sits Review-waiting — the arm
+/// armed its vehicle, the review request is consumed, and a Review
+/// Invocation is still `running` — when the coordinator stops. A new
+/// store on the same persistent db resumes processing: the
+/// Review-waiting state persists verbatim, stale-head review evidence
+/// does not discharge the lane, the in-flight review's sealed round
+/// on the target head does, and repeated resume sweeps mint no
+/// duplicate Review request, invocation, or writer.
+#[test]
+fn a_restart_during_review_waiting_resumes_without_duplicate_review_mints() {
+    let dir = std::env::temp_dir().join(format!("workloop-arming-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+
+    let (work, e2, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, e1) = submit(&store, "restart-review");
+        bind_change(&store, &work);
+        seed_prior_ship(&store, &work, &e1, "sha-1");
+        emit_fact(
+            &store,
+            &work,
+            ObservationFact::Assessment {
+                target: lane_target("sha-1"),
+                set_digest: "invariants".into(),
+                complete: true,
+                items: vec![AssessmentItem {
+                    id: "tests-pass".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                }],
+            },
+            NOW + 1,
+        );
+        workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+        assert_eq!(
+            store
+                .transact(|tx| tx.execution(&e1))
+                .unwrap()
+                .unwrap()
+                .state,
+            ExecutionState::Failed
+        );
+
+        arm_review(
+            &store,
+            &config(),
+            &request(Some(&format!("work/{}", work.0)), "sha-1"),
+            NOW + 10,
+        )
+        .unwrap();
+        service(&store, NOW + 10 + DEBOUNCE as i64);
+        let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(arm1.state, ArmState::Armed);
+        let e2 = arm1.armed_execution_id.clone().unwrap();
+        let request_id = arm1.armed_request_id.clone().unwrap();
+
+        // The remote review is in flight at restart time: the request
+        // consumed, a Review Invocation `running`, the vehicle live.
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::MarkRequestConsumed {
+                    request_id: request_id.clone(),
+                })?;
+                tx.apply(&Effect::InsertInvocation {
+                    invocation: Invocation {
+                        id: InvocationId("review-1".into()),
+                        request_id: request_id.clone(),
+                        execution_id: e2.clone(),
+                        role: InvocationRole::Review,
+                        state: InvocationState::Running,
+                        process_identity: None,
+                        required_artifacts: vec![],
+                        evidence_refs: vec![],
+                        descendants: vec![],
+                    },
+                })
+            })
+            .unwrap();
+        set_execution_state(&store, &e2, ExecutionState::Ready, ExecutionState::Running);
+        (work, e2, request_id)
+    };
+    // The first store is dropped — the coordinator is stopped.
+
+    // A new coordinator instance opens the SAME persistent db.
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    // Pre-restart state persisted verbatim: the Work, the armed arm
+    // and its Review-waiting vehicle, the consumed request and the
+    // still-running writer, and the published target head.
+    assert!(store.transact(|tx| tx.work(&work)).unwrap().is_some());
+    let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm1.state, ArmState::Armed, "{arm1:?}");
+    assert_eq!(arm1.armed_execution_id.as_ref(), Some(&e2));
+    assert_eq!(arm1.armed_request_id.as_deref(), Some(request_id.as_str()));
+    let vehicle = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(vehicle.state, ExecutionState::Running, "{vehicle:?}");
+    let writers = store
+        .transact(|tx| tx.invocations_for_execution(&e2))
+        .unwrap();
+    assert_eq!(writers.len(), 1, "{writers:?}");
+    assert_eq!(writers[0].state, InvocationState::Running);
+    assert!(writers[0].state.is_unresolved_writer());
+    assert!(
+        store
+            .transact(|tx| Ok(tx.all_observations()?.iter().any(|o| matches!(
+                &o.fact,
+                ObservationFact::ChangeHead { head, .. } if head.object == "sha-1"
+            ))))
+            .unwrap(),
+        "the published target head persists across the restart"
+    );
+
+    // Normal resume processing mints nothing new — no duplicate
+    // request, no second writer, no fresh execution or arm.
+    let counts = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok((
+                    tx.executions_for_work(&work)?.len(),
+                    tx.pending_requests()?.len(),
+                    tx.invocations_for_execution(&e2)?.len(),
+                    tx.arms_for_change(&repo(), change().change_request.as_str())?
+                        .len(),
+                ))
+            })
+            .unwrap()
+    };
+    let before = counts(&store);
+    workloop_core::work::sweep(&store, &config(), NOW + 50).unwrap();
+    service(&store, NOW + 50);
+    assert_eq!(counts(&store), before, "resume sweeps mint nothing new");
+
+    // Stale-head review evidence must not count: a complete round on a
+    // superseded revision leaves the lane still owing its review.
+    emit_fact(&store, &work, review_fact("sha-stale"), NOW + 60);
+    workloop_core::work::sweep(&store, &config(), NOW + 70).unwrap();
+    let vehicle = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert!(
+        !vehicle.state.is_terminal(),
+        "stale-head evidence must not discharge the lane: {vehicle:?}"
+    );
+
+    // The in-flight review reports: its writer resolves, the vehicle
+    // returns to waiting on evidence, and the complete round on the
+    // target head discharges the lane.
+    store
+        .transact(|tx| {
+            let mut invocation = tx
+                .invocations_for_execution(&e2)?
+                .into_iter()
+                .next()
+                .expect("the review writer exists");
+            invocation.state = InvocationState::Done;
+            tx.apply(&Effect::UpdateInvocation {
+                invocation,
+                expected_state: InvocationState::Running,
+            })
+        })
+        .unwrap();
+    set_execution_state(
+        &store,
+        &e2,
+        ExecutionState::Running,
+        ExecutionState::Waiting,
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 80);
+    workloop_core::work::sweep(&store, &config(), NOW + 90).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("review_discharged"),
+        "the target-head round discharges the lane after restart: {settled:?}"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work)).unwrap();
+    assert!(
+        rounds
+            .iter()
+            .any(|r| r.target.head == rev("sha-1") && r.completeness == "complete"),
+        "the discharging round binds the target head: {rounds:?}"
+    );
+
+    // Extra sweeps post-settle mint nothing further.
+    let before = counts(&store);
+    workloop_core::work::sweep(&store, &config(), NOW + 100).unwrap();
+    service(&store, NOW + 100);
+    workloop_core::work::sweep(&store, &config(), NOW + 110).unwrap();
+    service(&store, NOW + 110);
+    assert_eq!(
+        counts(&store),
+        before,
+        "post-settle sweeps mint nothing new"
+    );
+    assert!(open_arm(&store).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other half of the restart case (#386): the Work sits
+/// Review-waiting — the vehicle Execution is `Waiting` with its Review
+/// request issued but not yet consumed, so no review for the head has
+/// started — when the coordinator stops. A reopened store on the same
+/// db resumes processing: exactly ONE Review request exists for the
+/// head (no re-issue), stale-head evidence does not complete the
+/// waiting transition, the target-head round discharges the lane, and
+/// repeated sweeps mint no duplicate request/invocation/writer.
+#[test]
+fn a_restart_while_waiting_for_an_unstarted_review_mints_no_duplicate_request() {
+    let dir = std::env::temp_dir().join(format!(
+        "workloop-arming-restart-waiting-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+
+    let (work, e2, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, e1) = submit(&store, "restart-waiting");
+        bind_change(&store, &work);
+        seed_prior_ship(&store, &work, &e1, "sha-1");
+        emit_fact(
+            &store,
+            &work,
+            ObservationFact::Assessment {
+                target: lane_target("sha-1"),
+                set_digest: "invariants".into(),
+                complete: true,
+                items: vec![AssessmentItem {
+                    id: "tests-pass".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                }],
+            },
+            NOW + 1,
+        );
+        workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+
+        arm_review(
+            &store,
+            &config(),
+            &request(Some(&format!("work/{}", work.0)), "sha-1"),
+            NOW + 10,
+        )
+        .unwrap();
+        service(&store, NOW + 10 + DEBOUNCE as i64);
+        let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(arm1.state, ArmState::Armed);
+        let e2 = arm1.armed_execution_id.clone().unwrap();
+        let request_id = arm1.armed_request_id.clone().unwrap();
+
+        // The vehicle sits `Waiting` on the review lane with the
+        // request issued but unconsumed — no review for the head has
+        // started or completed.
+        set_execution_state(&store, &e2, ExecutionState::Ready, ExecutionState::Waiting);
+        let vehicle = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+        assert_eq!(vehicle.state, ExecutionState::Waiting, "{vehicle:?}");
+        assert!(
+            store
+                .transact(|tx| tx.invocations_for_execution(&e2))
+                .unwrap()
+                .is_empty(),
+            "no review invocation started for the head"
+        );
+        let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].request_id, request_id);
+        assert!(
+            store
+                .transact(|tx| tx.rounds_for_work(&work))
+                .unwrap()
+                .is_empty(),
+            "no review round exists for the head"
+        );
+        (work, e2, request_id)
+    };
+    // The first store is dropped — the coordinator is stopped.
+
+    // A new coordinator instance opens the SAME persistent db.
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    // The Review-waiting state persisted: armed arm and vehicle, the
+    // `Waiting` execution, the still-pending request, no writer.
+    let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm1.state, ArmState::Armed, "{arm1:?}");
+    assert_eq!(arm1.armed_execution_id.as_ref(), Some(&e2));
+    let vehicle = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(vehicle.state, ExecutionState::Waiting, "{vehicle:?}");
+
+    // Normal resume processing: arm evaluation + sweep mint no
+    // duplicate — exactly ONE Review request exists for the head.
+    let counts = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok((
+                    tx.executions_for_work(&work)?.len(),
+                    tx.pending_requests()?.len(),
+                    tx.invocations_for_execution(&e2)?.len(),
+                    tx.arms_for_change(&repo(), change().change_request.as_str())?
+                        .len(),
+                ))
+            })
+            .unwrap()
+    };
+    let before = counts(&store);
+    service(&store, NOW + 50);
+    workloop_core::work::sweep(&store, &config(), NOW + 50).unwrap();
+    service(&store, NOW + 55);
+    workloop_core::work::sweep(&store, &config(), NOW + 55).unwrap();
+    assert_eq!(counts(&store), before, "resume sweeps mint nothing new");
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "exactly one Review request was ever issued for the head: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, request_id);
+
+    // Stale-head review evidence does not complete the waiting
+    // transition: the lane still owes the review of the target head.
+    emit_fact(&store, &work, review_fact("sha-stale"), NOW + 60);
+    workloop_core::work::sweep(&store, &config(), NOW + 70).unwrap();
+    let vehicle = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert!(
+        !vehicle.state.is_terminal(),
+        "stale-head evidence must not complete the waiting transition: {vehicle:?}"
+    );
+
+    // The issued review runs and reports: request consumed, writer
+    // done, the complete round on the target head discharges the lane.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e2.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 80);
+    workloop_core::work::sweep(&store, &config(), NOW + 90).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("review_discharged"),
+        "the target-head round completes the waiting transition: {settled:?}"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work)).unwrap();
+    assert!(
+        rounds
+            .iter()
+            .any(|r| r.target.head == rev("sha-1") && r.completeness == "complete"),
+        "the completing round binds the target head: {rounds:?}"
+    );
+
+    // Extra sweeps post-settle mint nothing further.
+    let before = counts(&store);
+    workloop_core::work::sweep(&store, &config(), NOW + 100).unwrap();
+    service(&store, NOW + 100);
+    workloop_core::work::sweep(&store, &config(), NOW + 110).unwrap();
+    service(&store, NOW + 110);
+    assert_eq!(
+        counts(&store),
+        before,
+        "post-settle sweeps mint nothing new"
+    );
+    assert!(open_arm(&store).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
