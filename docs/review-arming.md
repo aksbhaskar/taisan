@@ -200,7 +200,7 @@ detail; the contract is the record's semantics:
 | --- | --- |
 | `arm_id` | install-scoped opaque id |
 | `(repository, change_request)` | the arm's identity; at most one **open** row per pair |
-| `event_head` | the head the producer's observation asserted — evidence, never the dispatch target |
+| `event_head` | the head the producer's observation asserted — recorded as claim-stamped `ChangeHead` evidence (§4); never itself the dispatch target |
 | `resolved_head` | the verified live head at arm time (`None` until arming resolves it) |
 | `source` | `webhook` \| `lane_emit` \| `reconciler` — the producer identity, never rewritten by later transitions; propagated to the minted request so per-source latency is measurable (event `emitted_at` vs request `created_seq`) |
 | `author` | event author/sender — provenance only, never a filter input |
@@ -241,6 +241,19 @@ coverage scan ──(reconciler)───────────────┤
 
 - **Dedup/ordering** live at the entry: delivery identity dedupes
   transport; `(change, head)` dedupes semantics; `recorded_seq` orders.
+- **Every accepted emit records the head it claims**: the entry stores
+  the producer-asserted head as a `ChangeHead` observation stamped at
+  the claim's ingest-clamped emit time, subject-bound to the work
+  `attribute_change` resolves — validation refusals and delivery
+  replays/conflicts return before the record. The observation ledger —
+  not the arm's `event_head` field — is what the dispatch-side target
+  derivation reads, so the arm and the minted request resolve the same
+  live head; claim-time stamping keeps a delayed delivery from
+  outranking fresher evidence. Dedup writes nothing only when a
+  same-(head, subject) record at least as fresh as the claim already
+  attests it — every fresher claim writes, so the ledger always holds
+  the arm's claimed head at the arm's own anchor time and a delayed
+  write for an older head cannot slide between the two.
 - **The arm becomes a dispatch through the single admission seam** —
   `admit_queued_role(…, Review, …)` — so capacity, placement binding,
   review-round budget, and adapter binding behave identically for
@@ -342,8 +355,12 @@ retry/defer policy.
   coverage evidence each scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
-- **Read-only**: observes and emits arms; records no facts and writes
-  nothing to the PR or the host.
+- **Read-only toward the host**: writes nothing to the PR or the
+  host. The emit still records the enumerated head as a `ChangeHead`
+  observation through the shared arm entry (§4) — the enumeration is
+  the fresh read that verified head evidence comes from — so the
+  dispatch-side target derivation sees the same live head the arm
+  resolves to.
 - **Retry bound**: `failed`/`incomplete` coverage re-arms against the
   Work-wide arm ledger (`review_arm.max_arms_per_change`, D7); a change
   past the bound records `dropped{bound}` + Attention rather than

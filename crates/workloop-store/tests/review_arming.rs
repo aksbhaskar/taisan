@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use workloop_core::arm::*;
 use workloop_core::command::*;
+use workloop_core::coverage::{ObservedPull, ScanBounds, scan_repository_coverage};
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
@@ -4134,7 +4135,20 @@ fn a_discharged_chain_resolves_retry_and_attention_to_the_producing_ship() {
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
 
     // A fresh head re-arms while the lane is dead: the new arm binds
-    // the last execution — the discharged vehicle itself.
+    // the last execution — the discharged vehicle itself. The host's
+    // observed head moves with the event (#626: the decision-time
+    // coverage re-check binds the resolved live head — without the
+    // `sha-2` ChangeHead the dispatch would still resolve `sha-1`,
+    // which the sealed round already covers).
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 35,
+    );
     arm_review(
         &store,
         &config(),
@@ -4214,4 +4228,749 @@ fn a_discharged_chain_resolves_retry_and_attention_to_the_producing_ship() {
     );
     let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
     assert_eq!(executions.len(), 4, "{executions:?}");
+}
+
+// --- r8: coverage landing while an arm holds open closes it (#626) ---
+
+/// The r8 defect (#626): arm-1 armed a remote Review on the ship's
+/// published head; while that review was still in flight — its request
+/// consumed with no invocation row landed yet, so the head carried no
+/// coverage — the same head re-delivered and arm-2 recorded `pending`
+/// (r8 seq-299). The sibling review's complete round then sealed
+/// inside arm-2's quiet window and the vehicle discharged
+/// `review_discharged` (seq-370). Without a decision-time coverage
+/// re-check, arm-2's `armed` decision minted a second vehicle and a
+/// second remote Review on the already-covered head (seq-391).
+#[test]
+fn a_pending_arm_closes_covered_once_the_sibling_review_seals_its_head() {
+    let store = store();
+    let (work, e1) = submit(&store, "r8");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Failed
+    );
+
+    // arm-1 arms the review-only successor on the published head.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm1.state, ArmState::Armed);
+    let e2 = arm1.armed_execution_id.clone().unwrap();
+    let request_id = arm1.armed_request_id.clone().unwrap();
+
+    // The remote review is in flight: its request is consumed but no
+    // invocation row has landed, so the head carries no coverage and
+    // the same-head re-delivery legally records arm-2 pending.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 20).unwrap();
+    let ArmOutcome::Recorded { arm_id: arm2_id } = outcome else {
+        panic!("a same-head re-delivery inside the coverage gap records: {outcome:?}")
+    };
+
+    // The sibling review reports and its complete round seals inside
+    // arm-2's quiet window; the vehicle discharges on it.
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 30);
+    workloop_core::work::sweep(&store, &config(), NOW + 40).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("review_discharged"),
+        "{settled:?}"
+    );
+
+    // The decision-time re-check closes arm-2 covered: no armed
+    // decision, no successor vehicle, no second remote Review request.
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "{report:?}");
+    assert_eq!(report.skipped, 1, "{report:?}");
+    let arm2 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm2.arm_id, arm2_id);
+    assert_eq!(arm2.state, ArmState::Skipped);
+    assert_eq!(arm2.closed_reason.as_deref(), Some("covered"));
+    let ds: Vec<String> = decisions(&store, &arm2_id)
+        .iter()
+        .map(|d| d.decision.clone())
+        .collect();
+    let ds: Vec<&str> = ds.iter().map(String::as_str).collect();
+    assert!(
+        ds.contains(&"recorded") && ds.contains(&"skipped"),
+        "{ds:?}"
+    );
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(
+        executions.len(),
+        2,
+        "no second vehicle mints on the covered head: {executions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no second remote Review request mints"
+    );
+
+    // The discharged coverage still holds at record time too: a
+    // re-emitted head event is a coverage skip, and no open arm
+    // obligation remains for the sealed head.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 60).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "{outcome:?}"
+    );
+    assert!(open_arm(&store).is_none());
+}
+
+/// The deferred half of the same defect: arm-2 records while the
+/// sibling's vehicle is still live and defers `producer_live`; the
+/// sealed round and the discharge land while it holds open. A
+/// `deferred` arm re-evaluates on every event-driven and timed pass —
+/// each re-evaluation must re-check coverage, not only liveness.
+#[test]
+fn a_deferred_arm_closes_covered_once_the_sibling_review_discharges() {
+    let store = store();
+    let (work, e1) = submit(&store, "r8-deferred");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm1.state, ArmState::Armed);
+    let e2 = arm1.armed_execution_id.clone().unwrap();
+    let request_id = arm1.armed_request_id.clone().unwrap();
+
+    // The review is in flight — request consumed, no invocation row —
+    // and the vehicle is mid-run. The same-head re-delivery records
+    // arm-2 past its quiet window, so it defers `producer_live` on the
+    // live vehicle immediately.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    set_execution_state(&store, &e2, ExecutionState::Ready, ExecutionState::Running);
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 320).unwrap();
+    let ArmOutcome::Deferred {
+        arm_id: arm2_id,
+        reason: ArmHold::ProducerLive,
+    } = outcome
+    else {
+        panic!("the live vehicle defers the second arm: {outcome:?}")
+    };
+
+    // The sibling review reports, its complete round seals, and the
+    // vehicle discharges — coverage lands while arm-2 holds open.
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 330);
+    workloop_core::work::sweep(&store, &config(), NOW + 340).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("review_discharged"),
+        "{settled:?}"
+    );
+
+    // Coverage closed arm-2 the moment the round sealed; repeated
+    // service passes mint nothing further.
+    let report = service(&store, NOW + 400);
+    assert_eq!(report.armed, 0, "{report:?}");
+    let arm2 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm2.arm_id, arm2_id);
+    assert_eq!(arm2.state, ArmState::Skipped);
+    assert_eq!(arm2.closed_reason.as_deref(), Some("covered"));
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(
+        executions.len(),
+        2,
+        "no second vehicle mints on the covered head: {executions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(open_arm(&store).is_none());
+}
+
+/// The over-suppression guard: coverage binds the *resolved* head at
+/// decision time, so an arm whose head moved past the covered revision
+/// still evaluates and arms normally.
+#[test]
+fn a_pending_arm_retargeted_to_a_moved_head_still_arms() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-move");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    // The arm records on `aaa`; a complete round seals on `aaa` during
+    // its quiet window — coverage exists for the old head only.
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    emit_fact(&store, &work, review_fact("aaa"), NOW + 10);
+
+    // The head moves to `bbb`: the open arm re-targets it, and the old
+    // head's coverage must not suppress the moved head's evaluation.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("bbb"),
+        },
+        NOW + 20,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "bbb"), NOW + 30).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the moved head supersedes the open arm in place: {outcome:?}"
+    );
+
+    service(&store, NOW + DEBOUNCE as i64 + 30);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(
+        arm.resolved_head,
+        Some(rev("bbb")),
+        "the arm dispatches on the moved head — old-head coverage never suppresses it"
+    );
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.execution_id == execution),
+        "the moved head mints its Review normally: {requests:?}"
+    );
+}
+
+/// The backstop the #626 re-check must never defeat: the reconciler
+/// enumerates the live head and arms it while recording the
+/// enumeration itself as the verified `ChangeHead` — nothing else
+/// polls a lane with no live Execution — so a stale observation still
+/// naming the sealed revision can pin neither the arm's resolved head
+/// nor the dispatch-side target onto the covered revision.
+#[test]
+fn a_reconciler_arm_past_a_stale_observation_still_arms() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-backstop");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+
+    // A complete round seals `sha-1`; the lane then dies — the last
+    // ChangeHead still names `sha-1` and nothing fresher lands.
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // The coverage scan enumerates the moved head `sha-2` — the emit
+    // branch records the enumeration as the verified observation and
+    // emits the arm it owes.
+    let report = store
+        .transact(|tx| {
+            scan_repository_coverage(
+                tx,
+                &config(),
+                &repo(),
+                &[ObservedPull {
+                    change: change(),
+                    head: rev("sha-2"),
+                }],
+                &ScanBounds {
+                    max_repositories_per_tick: 4,
+                    max_pulls_per_repository: 16,
+                },
+                NOW + 30,
+                None,
+                &mut || NOW + 30,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        report.armed, 1,
+        "the uncovered head emits an arm: {report:?}"
+    );
+
+    service(&store, NOW + 30 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(
+        arm.state,
+        ArmState::Armed,
+        "the enumerated head owes its review — old-head coverage must not suppress it: {arm:?}"
+    );
+    assert_eq!(arm.resolved_head, Some(rev("sha-2")));
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests.iter().any(|r| r.role == InvocationRole::Review),
+        "the enumerated head mints its Review: {requests:?}"
+    );
+
+    // The same evidence the arm resolved to drives the dispatch side:
+    // `current_target` derives the enumerated head, so the minted
+    // review binds it — never the stale, already-sealed revision.
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+}
+
+/// The record-side companion: an emit that enumerates the head while
+/// the change is still unbound records it unattributed — a lane work's
+/// `current_target` reads only subject-bound observations, so the
+/// evidence must be re-recorded once the change gains its binding.
+/// The dedup key is therefore (head, subject), not head alone: a scan
+/// whose newest observation names the same head *for this work*
+/// records nothing.
+#[test]
+fn a_reconciler_emitted_head_is_resubjected_once_the_change_gains_a_lane_binding() {
+    let store = store();
+    let (work, _execution) = submit(&store, "r8-resubject");
+
+    let scan = |at: i64| {
+        store
+            .transact(|tx| {
+                scan_repository_coverage(
+                    tx,
+                    &config(),
+                    &repo(),
+                    &[ObservedPull {
+                        change: change(),
+                        head: rev("sha-2"),
+                    }],
+                    &ScanBounds {
+                        max_repositories_per_tick: 4,
+                        max_pulls_per_repository: 16,
+                    },
+                    at,
+                    None,
+                    &mut || at,
+                )
+            })
+            .unwrap()
+    };
+    let subject_heads = |store: &workloop_store::sqlite::SqliteStore| {
+        store
+            .transact(|tx| tx.observations_for_work(&work))
+            .unwrap()
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::ChangeHead { head, .. } => Some(head.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Unbound at emit time: the record lands unattributed and never
+    // reaches the work's subject-bound read.
+    scan(NOW + 30);
+    assert!(
+        subject_heads(&store).is_empty(),
+        "an unattributed record must not reach the work's read: {:?}",
+        subject_heads(&store)
+    );
+
+    // Still unbound past the revisit bound: the first eval stamps the
+    // deferral, the bound-elapsed pass drops the arm, and the head's
+    // coverage falls to recorded failure — the next emit for it is
+    // what re-runs the record.
+    service(&store, NOW + 30 + DEBOUNCE as i64);
+    service(&store, NOW + 30 + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    assert_eq!(
+        arms_for_change(&store).into_iter().last().unwrap().state,
+        ArmState::Dropped
+    );
+
+    // The change gains its lane binding: the applied open receipt
+    // lands — the intent carries the normalized `ChangeOpened` effect
+    // `resolve_change_work` attributes on, and the work-scoped receipt
+    // observation proves the open for `applied_opened_change`.
+    bind_change(&store, &work);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open".into(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", work.0),
+                        target_branch: "main".into(),
+                        title: work.0.clone(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::ChangeOpened {
+                        change: change(),
+                        head: rev("sha-1"),
+                        source_branch: format!("work/{}", work.0),
+                        target_branch: "main".into(),
+                    }],
+                    created_seq: 0,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change(),
+                            head: rev("sha-1"),
+                            source_branch: format!("work/{}", work.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW + 40,
+                },
+            })
+        })
+        .unwrap();
+
+    // The next emit for the same head re-records subject-bound — the
+    // earlier row's subject (None) differs from the resolved work.
+    let rescan = NOW + 30 + DEBOUNCE as i64 + REVISIT as i64 + 20;
+    scan(rescan);
+    assert_eq!(
+        subject_heads(&store),
+        vec![rev("sha-2")],
+        "the work's subject-bound read must see the enumerated head"
+    );
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+
+    // Boundedness lives in the entry's dedup: a claim at the same
+    // stamp is a replay and writes nothing — the scan path is covered
+    // here only through the open arm, so drive the entry directly.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(rescan);
+    arm_review(&store, &config(), &req, rescan + 60).unwrap();
+    assert_eq!(
+        subject_heads(&store),
+        vec![rev("sha-2")],
+        "a same-stamp replay of the claim appends nothing"
+    );
+
+    // A fresher claim of the same head is new attestation and records
+    // again — an older row must not stand in for a fresh claim, or a
+    // delayed write for another head could slide into the gap.
+    req.emitted_at_unix_seconds = Some(rescan + 60);
+    arm_review(&store, &config(), &req, rescan + 60).unwrap();
+    assert_eq!(subject_heads(&store).len(), 2);
+}
+
+/// The dedup must never suppress a *fresher* claim for the arm's own
+/// head: a same-(head, subject) observation older than the claim is
+/// stale attestation, not coverage for it. Suppressing it leaves the
+/// ledger behind the arm's head-claim anchor — a delayed delivery for
+/// a different head stamped inside the gap then becomes the newest
+/// observation while the arm keeps resolving its own head, and the
+/// minted review binds the covered revision.
+#[test]
+fn a_fresher_claim_is_never_suppressed_by_an_older_same_head_observation() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-gap");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // The head moves to sha-2 — the lane's poll records it while the
+    // Execution is still live, then the lane dies.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 20,
+    );
+
+    // A webhook emit re-asserts sha-2 at a newer claim time: the arm
+    // opens on it, and the claim must record even though the newest
+    // observation already names (sha-2, work) — that row is older.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(NOW + 30);
+    arm_review(&store, &config(), &req, NOW + 30).unwrap();
+
+    // A delayed delivery for the covered sha-1 lands, emitted between
+    // the stale observation and the fresh claim.
+    let mut req = request(None, "sha-1");
+    req.emitted_at_unix_seconds = Some(NOW + 25);
+    arm_review(&store, &config(), &req, NOW + 50).unwrap();
+
+    service(&store, NOW + 50 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(arm.resolved_head, Some(rev("sha-2")));
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(
+        target.head,
+        rev("sha-2"),
+        "the delayed sha-1 claim must not slide past the arm's recorded head"
+    );
+}
+
+/// The webhook sibling of `a_reconciler_arm_past_a_stale_observation_still_arms`:
+/// `deliver_pull_request_event` emits the arm with the delivered head but
+/// records no `ChangeHead` of its own — the shared emit entry records the
+/// claimed head at its claim time so a dead lane's stale observation can
+/// pin neither the arm's resolved head nor the dispatch-side target onto
+/// the covered revision.
+#[test]
+fn a_webhook_arm_past_a_stale_observation_still_arms_the_delivered_head() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-webhook");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+
+    // A complete round seals `sha-1`; the lane then dies — the last
+    // ChangeHead still names `sha-1` and nothing fresher lands.
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // GitHub delivers `pull_request.synchronize` for `sha-2`: the
+    // delivered head is host-attested evidence — the emit records it
+    // stamped at its claim time.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(NOW + 30);
+    arm_review(&store, &config(), &req, NOW + 30).unwrap();
+
+    service(&store, NOW + 30 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(
+        arm.state,
+        ArmState::Armed,
+        "the delivered head owes its review — old-head coverage must not suppress it: {arm:?}"
+    );
+    assert_eq!(arm.resolved_head, Some(rev("sha-2")));
+
+    // The same evidence the arm resolved to drives the dispatch side:
+    // `current_target` derives the delivered head, so the minted
+    // review binds it — never the stale, already-sealed revision.
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+}
+
+/// Claim-time stamping keeps a delayed delivery from outranking fresher
+/// evidence: a stale `synchronize` for the already-covered `sha-1`
+/// records its claim at its emit time, so the newer `sha-2` observation
+/// stays the dispatch-side target — an ingest-time stamp would regress
+/// it onto the superseded revision.
+#[test]
+fn a_delayed_event_for_an_older_head_never_regresses_the_dispatch_target() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-delayed");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+    // The lane's newer head is already observed…
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 20,
+    );
+
+    // …then a delayed delivery for the old head lands, emitted before
+    // the sha-2 observation was recorded.
+    let mut req = request(None, "sha-1");
+    req.emitted_at_unix_seconds = Some(NOW + 15);
+    let outcome = arm_review(&store, &config(), &req, NOW + 50).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { .. }),
+        "the stale claim names covered evidence: {outcome:?}"
+    );
+
+    // The stale claim is still recorded — stamped at its claim time,
+    // so it stays evidence for its own revision without outranking
+    // sha-2.
+    let sha1_stamps = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .all_observations()?
+                    .iter()
+                    .filter(|o| {
+                        matches!(&o.fact, ObservationFact::ChangeHead { head, .. } if *head == rev("sha-1"))
+                            && o.subject_work_id.as_ref() == Some(&work)
+                    })
+                    .map(|o| o.observed_unix_seconds)
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(sha1_stamps(&store), vec![NOW, NOW + 15]);
+
+    // A redelivery of the same stale claim appends nothing — an
+    // equally-fresh (head, subject) record already attests it.
+    arm_review(&store, &config(), &req, NOW + 60).unwrap();
+    assert_eq!(sha1_stamps(&store), vec![NOW, NOW + 15]);
+
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+}
+
+/// An open arm retargeted by a newer claim records the retargeted head
+/// as subject-bound evidence in the same entry — after the supersede,
+/// the dispatch side's `current_target` derives the head the arm now
+/// resolves to, not the claim it was first recorded on.
+#[test]
+fn a_superseded_arms_retargeted_head_reaches_the_dispatch_side() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-retarget");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // The arm records on `sha-2`; a newer delivery retargets it to
+    // `sha-3` in place.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(NOW + 30);
+    arm_review(&store, &config(), &req, NOW + 30).unwrap();
+    let mut req = request(None, "sha-3");
+    req.emitted_at_unix_seconds = Some(NOW + 40);
+    arm_review(&store, &config(), &req, NOW + 40).unwrap();
+
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(arm.event_head, rev("sha-3"));
+    assert_eq!(arm.resolved_head, Some(rev("sha-3")));
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(
+        target.head,
+        rev("sha-3"),
+        "the retargeted head, not the superseded claim"
+    );
+}
+
+/// The symmetric freshness case: a ChangeHead observation recorded
+/// *after* the arm's own head claim is genuinely newer evidence and
+/// resolves the arm — the event head only wins against observations
+/// that predate the claim.
+#[test]
+fn an_arm_resolves_to_an_observation_newer_than_its_head_claim() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-fresher-obs");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    let mut req = request(None, "aaa");
+    req.emitted_at_unix_seconds = Some(NOW + 10);
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+
+    // The host moves the head after the arm's claim: the observation
+    // stamped later than `last_head_update` outranks `event_head`.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("bbb"),
+        },
+        NOW + 20,
+    );
+
+    service(&store, NOW + 20 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(
+        arm.resolved_head,
+        Some(rev("bbb")),
+        "the newer observation resolves the arm: {arm:?}"
+    );
 }
