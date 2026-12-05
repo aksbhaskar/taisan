@@ -11,7 +11,7 @@ description = "taisan command-line interface"
 # dist settings for this package's release app.
 [package.metadata.dist]
 # Declares this package a shipped app — cargo-dist only builds
-# declared apps. All workspace crates inherit `0.3.0` since the #370
+# declared apps. All workspace crates inherit `0.4.0` since the #370
 # freeze alignment.
 dist = true
 # The Homebrew formula is named after the shipped CLI, not the
@@ -48,7 +48,7 @@ clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 libc = "0.2"
-workloop-evidence-protocol = { version = "0.3.0", path = "../workloop-evidence-protocol" }
+workloop-evidence-protocol = { version = "0.4.0", path = "../workloop-evidence-protocol" }
 
 [dev-dependencies]
 # The propose suite installs a deterministic mid-batch store fault
