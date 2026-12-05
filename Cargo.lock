@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "taisan-worker-claude"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -737,7 +737,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "workloop-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "libc",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-contract-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-evidence-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "schemars",
  "serde",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-exec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "rusqlite",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-executor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-fixture-selector"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-fixture-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "workloop-core",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-github"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-intake"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -870,11 +870,11 @@ dependencies = [
 
 [[package]]
 name = "workloop-orphan-guard"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "workloop-selector"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "workloop-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "serde_json",
