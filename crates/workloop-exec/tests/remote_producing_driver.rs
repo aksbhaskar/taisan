@@ -319,9 +319,16 @@ struct Shared {
     /// The next chunk legs drop: a transport fault — the command was
     /// sent, no receipt ever existed.
     collect_chunk_faults: u32,
+    /// The chunk legs serve normally until this many have been
+    /// served; only then do `collect_chunk_faults` fire — a fault
+    /// mid-pull, after the journal already holds accepted bytes.
+    collect_chunk_fault_after: u32,
     /// The next chunk legs answer `unknown` — a retryable
     /// `unavailable` answer the endpoint records as a real receipt.
     collect_chunk_unknowns: u32,
+    /// The next declare leg answers this verbatim — a refusal the
+    /// staged collection would never give, e.g. `conflicting_replay`.
+    collect_declare_answer: Option<Value>,
 }
 
 /// The retained collection a `chunked_collect` fixture endpoint
@@ -380,7 +387,9 @@ impl ScriptedFactory {
                 endpoint_committed: false,
                 collection: None,
                 collect_chunk_faults: 0,
+                collect_chunk_fault_after: 0,
                 collect_chunk_unknowns: 0,
+                collect_declare_answer: None,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -442,10 +451,25 @@ impl ScriptedFactory {
         self.shared.lock().unwrap().collect_chunk_faults += 1;
     }
 
+    /// The next `served` collect chunk legs serve normally; the leg
+    /// after them faults on the wire — a mid-pull fault with the
+    /// journal already holding accepted bytes.
+    fn collect_chunk_fault_after(&self, served: u32) {
+        let mut shared = self.shared.lock().unwrap();
+        shared.collect_chunk_fault_after = served;
+        shared.collect_chunk_faults += 1;
+    }
+
     /// The next collect chunk leg answers `unknown` — an unproven
     /// answer that still records a receipt.
     fn collect_chunk_unknown(&self) {
         self.shared.lock().unwrap().collect_chunk_unknowns += 1;
+    }
+
+    /// The next collect declare leg answers `answer` verbatim instead
+    /// of serving the manifest — a refusal leg the pull must map.
+    fn collect_declare_answer(&self, answer: Value) {
+        self.shared.lock().unwrap().collect_declare_answer = Some(answer);
     }
 }
 
@@ -501,6 +525,9 @@ fn collect_leg_answer(
     };
     match transfer["phase"].as_str() {
         Some("declare") => {
+            if let Some(answer) = shared.collect_declare_answer.take() {
+                return Some(answer);
+            }
             let items = collection
                 .items
                 .iter()
@@ -526,7 +553,9 @@ fn collect_leg_answer(
             }))
         }
         Some("chunk") => {
-            if shared.collect_chunk_faults > 0 {
+            if shared.collect_chunk_fault_after > 0 {
+                shared.collect_chunk_fault_after -= 1;
+            } else if shared.collect_chunk_faults > 0 {
                 shared.collect_chunk_faults -= 1;
                 return None;
             }
@@ -1362,6 +1391,13 @@ fn collection_state(store: &SqliteStore, request_id: &str) -> Option<ExecutorCol
         .transact(|tx| tx.executor_collection(request_id))
         .unwrap()
         .map(|c| c.state)
+}
+
+fn fenced_class(store: &SqliteStore, request_id: &str) -> Option<String> {
+    store
+        .transact(|tx| tx.executor_reconcile(request_id))
+        .unwrap()
+        .and_then(|c| c.fenced_class)
 }
 
 fn collection_row(
@@ -3709,6 +3745,268 @@ fn a_chunked_collect_resume_after_an_unproven_leg() {
     assert_eq!(
         retried, 2,
         "the unproven first slice is re-pulled under a fresh op id"
+    );
+}
+
+/// A fault mid-pull — after the journal already holds accepted
+/// bytes — is the resume the journaled store exists for: the next
+/// pass drains the recorded legs in position order, their durable
+/// receipts re-verify against the staged ranges as `Replayed`, the
+/// unreceipted faulted leg resends byte-identical, and only the
+/// slices the journal still owes mint fresh legs.
+#[test]
+fn a_chunked_collect_resume_over_journaled_progress() {
+    let rig = rig("chunked-collect-resume-progress");
+    let seeded = seed_remote_coding(&rig, "remote-chunked-collect-resume-progress");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "ccp",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    let big_log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+    // The first chunk leg stages; the second faults on the wire —
+    // the journal holds accepted bytes when the pass halts.
+    factory.collect_chunk_fault_after(1);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    // inline + declare + the staged leg + the faulted leg — the
+    // fault committed its op without a receipt, no collection row.
+    let recorded = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded.len(), 4, "inline + declare + staged + faulted");
+    assert!(
+        recorded[3].receipt_body.is_none(),
+        "the faulted leg committed without a receipt"
+    );
+    assert!(
+        recorded[2].receipt_body.is_some(),
+        "the staged leg's receipt is durable"
+    );
+    assert_eq!(collection_state(&rig.store, &seeded.request_id), None);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    let sent = factory.sent();
+    let collects: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .collect();
+    // The declare leg crossed the wire once — the resume replays its
+    // recorded receipt rather than re-minting the walk.
+    let declare_legs = collects
+        .iter()
+        .filter(|c| c.payload["transfer"]["phase"].as_str() == Some("declare"))
+        .count();
+    assert_eq!(
+        declare_legs, 1,
+        "the declare receipt replays, never re-sends"
+    );
+    // The journaled first slice never re-crosses the wire either —
+    // its recorded receipt re-verifies against the staged range.
+    let staged_legs = collects
+        .iter()
+        .filter(|c| {
+            c.payload["transfer"]["phase"].as_str() == Some("chunk")
+                && c.payload["transfer"]["item_id"].as_str() == Some("handoff.json")
+        })
+        .count();
+    assert_eq!(staged_legs, 1, "the journaled slice is never re-served");
+    // The faulted leg is the single re-send — byte-identical.
+    let mut seen = BTreeSet::new();
+    let duplicated: Vec<&&ExecutorCommandV1> = collects
+        .iter()
+        .filter(|c| !seen.insert(c.operation_id.clone()))
+        .collect();
+    assert_eq!(duplicated.len(), 1, "exactly one leg re-sent");
+    let resent: Vec<&&ExecutorCommandV1> = collects
+        .iter()
+        .filter(|c| c.operation_id == duplicated[0].operation_id)
+        .collect();
+    assert_eq!(resent.len(), 2);
+    assert_eq!(resent[0].command_digest, resent[1].command_digest);
+    assert_eq!(
+        resent[0].payload["transfer"]["phase"].as_str(),
+        Some("chunk"),
+        "the faulted leg is the resent one"
+    );
+}
+
+/// A leg answered `invalid{conflicting_replay}` — the endpoint's
+/// verdict for a foreign transfer/collection id — names durable
+/// state divergence, not an undeliverable collection: the walk
+/// fences `conflicting_replay` instead of sealing a terminal
+/// `collection_invalid` row over a pull the endpoint never served.
+#[test]
+fn a_conflicting_collect_leg_fences_instead_of_sealing() {
+    let rig = rig("chunked-collect-conflict");
+    let seeded = seed_remote_coding(&rig, "remote-chunked-collect-conflict");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "ccc",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    let big_log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+    // The declare leg answers the divergence verdict — a foreign
+    // transfer/collection id or a manifest that does not re-derive.
+    factory.collect_declare_answer(json!({
+        "status": "invalid",
+        "reason": "conflicting_replay",
+    }));
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    // The fence, not the seal: no terminal collection row, no
+    // resolved report slot — the cursor freezes the request.
+    assert_eq!(
+        fenced_class(&rig.store, &seeded.request_id).as_deref(),
+        Some("conflicting_replay"),
+        "a conflicting_replay answer fences the request"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "no terminal row seals over an unserved pull"
+    );
+    assert!(
+        report_classifications(&rig.store, &seeded.execution_id).is_empty(),
+        "the report slot stays unresolved under the fence"
+    );
+    // A fenced request is frozen — the next pass mints and sends
+    // nothing for it.
+    let sent_before = factory.sent().len();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        factory.sent().len(),
+        sent_before,
+        "a fenced request sends nothing"
     );
 }
 

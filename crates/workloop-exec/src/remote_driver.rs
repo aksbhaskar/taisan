@@ -1723,84 +1723,92 @@ fn collect_receipt_for(
         })
 }
 
-/// One leg of the recorded `collect` series (#650). `cursor` is the
-/// position the walk consumed: a receipted op replays its durable
-/// receipt verbatim, an unreceipted one crosses the wire as the same
-/// bytes a first send would have, and the series end mints a fresh op
-/// — persist-before-send — at the next free ordinal. A recorded
-/// `unknown` receipt is no more complete than no receipt — the leg
-/// skips it and the next position holds the retry an earlier pass
-/// minted (or mints it now), the same one-fresh-send-per-leg-per-pass
-/// bound `issue_prepare_leg` gives prepare legs.
-#[allow(clippy::too_many_arguments)]
-fn issue_collect_leg(
+/// The `transfer.phase` a recorded collect leg carries (#650) —
+/// `None` for the bare inline form or an unparseable record: neither
+/// is a walk answer, so the series drain steps over both.
+fn collect_leg_phase(recorded: &ExecutorOperation) -> Option<String> {
+    ExecutorCommandV1::parse(&recorded.command_body)
+        .ok()?
+        .payload
+        .get("transfer")?
+        .get("phase")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Mint one collect transfer leg at the recorded series' end —
+/// persist-before-send — and issue it (contract §6, #650). `None`
+/// on a transport fault leaves the recorded op unreceipted for the
+/// next pass's verbatim resend.
+fn mint_collect_leg(
     store: &impl Store,
     transport: &mut dyn RemoteTransport,
     fields: &ExecutorBindingFields,
     series: &mut Vec<ExecutorOperation>,
-    cursor: &mut usize,
     payload: &Value,
 ) -> Result<Option<ExecutorReceiptV1>, ExecError> {
-    loop {
-        let position = *cursor;
-        match series.get(position) {
-            Some(recorded) => {
-                if let Some(body) = &recorded.receipt_body {
-                    let receipt = ExecutorReceiptV1::parse(body).map_err(|e| {
-                        ExecError::Fault(format!(
-                            "recorded receipt {}/{} unparseable: {e}",
-                            recorded.request_id, recorded.operation_id
-                        ))
-                    })?;
-                    if receipt.result.get("status").and_then(|s| s.as_str()) == Some("unknown") {
-                        // The recorded `unknown` proves nothing —
-                        // the leg's retry lives one position on.
-                        *cursor += 1;
-                        continue;
-                    }
-                    *cursor += 1;
-                    return Ok(Some(receipt));
-                }
-                match issue_or_replay(store, transport, recorded)? {
-                    Answer::Receipt(receipt) => {
-                        *cursor += 1;
-                        return Ok(Some(*receipt));
-                    }
-                    Answer::Fault => return Ok(None),
-                }
-            }
-            None => {
-                let command = mint_command(
-                    fields,
-                    OperationKind::Collect,
-                    series.len(),
-                    payload.clone(),
-                )?;
-                if command
-                    .to_canonical_bytes()
-                    .map_err(|e| ExecError::Fault(format!("collect command: {e}")))?
-                    .len() as u64
-                    > workloop_core::executor::MAX_COMMAND_BYTES
-                {
-                    return Err(ExecError::Fault(format!(
-                        "collect op {} exceeds the {}-byte command bound",
-                        series.len() + 1,
-                        workloop_core::executor::MAX_COMMAND_BYTES
-                    )));
-                }
-                let op = ExecutorOperation::new(&command)
-                    .map_err(|e| ExecError::Fault(format!("collect command cannot seal: {e}")))?;
-                series.push(op.clone());
-                return match record_and_issue(store, transport, op)? {
-                    Some(receipt) => {
-                        *cursor += 1;
-                        Ok(Some(receipt))
-                    }
-                    None => Ok(None),
-                };
-            }
-        }
+    let command = mint_command(
+        fields,
+        OperationKind::Collect,
+        series.len(),
+        payload.clone(),
+    )?;
+    if command
+        .to_canonical_bytes()
+        .map_err(|e| ExecError::Fault(format!("collect command: {e}")))?
+        .len() as u64
+        > workloop_core::executor::MAX_COMMAND_BYTES
+    {
+        return Err(ExecError::Fault(format!(
+            "collect op {} exceeds the {}-byte command bound",
+            series.len() + 1,
+            workloop_core::executor::MAX_COMMAND_BYTES
+        )));
     }
+    let op = ExecutorOperation::new(&command)
+        .map_err(|e| ExecError::Fault(format!("collect command cannot seal: {e}")))?;
+    series.push(op.clone());
+    record_and_issue(store, transport, op)
+}
+
+/// Seal the durable `invalid{limit_exceeded}` row and resolve the
+/// report slot — the terminal disposition every over-bound signal
+/// the collect pull can observe converges on (#650): an endpoint
+/// declaring an extent past the output bound, a staged extent that
+/// crosses it mid-pull, or the bare `incomplete` a non-capable
+/// endpoint answered.
+#[allow(clippy::too_many_arguments)]
+fn seal_collect_limit_exceeded(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    fields: &ExecutorBindingFields,
+    invocation: &Invocation,
+    request: &InvocationRequest,
+    terminal: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+) -> Result<(), ExecError> {
+    record_terminal_collection(
+        store,
+        fields,
+        &fields.request_id,
+        invocation,
+        terminal,
+        "limit_exceeded",
+        now_unix_seconds,
+    )?;
+    emit_remote_report(
+        store,
+        config,
+        request,
+        invocation,
+        ReportClassification::Invalid {
+            reasons: vec!["limit_exceeded".into()],
+        },
+        None,
+        None,
+        now_unix_seconds,
+    )?;
+    Ok(())
 }
 
 /// The non-serving answer a collect transfer leg can give, mapped to
@@ -1864,6 +1872,24 @@ fn collect_transfer_refusal(
             Ok(true)
         }
         "invalid" => {
+            // `conflicting_replay` under `invalid` is the endpoint's
+            // verdict for a foreign transfer/collection id or a
+            // finalize manifest that does not re-derive — durable
+            // state divergence, the same fence class the `refused`
+            // arm names; only a plain `invalid` seals the row.
+            let reason = receipt_reason(Some(receipt));
+            if reason.contains("conflicting_replay") {
+                emit_fence(
+                    store,
+                    config,
+                    request_id,
+                    RemoteFenceClass::ConflictingReplay,
+                    &format!("collect leg answered conflicting_replay: {reason}"),
+                    now_unix_seconds,
+                    report,
+                )?;
+                return Ok(false);
+            }
             record_terminal_collection(
                 store,
                 fields,
@@ -1972,10 +1998,6 @@ fn drive_collect_transfer(
         .into_iter()
         .filter(|o| o.operation_kind == OperationKind::Collect)
         .collect();
-    // Position 0 is the inline collect the caller already consumed —
-    // transfer legs occupy positions 1.. in the order the walk minted
-    // them, so a resume replays each recorded leg where it stands.
-    let mut cursor = 1;
     let faulted = |report: &mut ReconcileReport, detail: String| {
         count_fault(
             store,
@@ -1991,98 +2013,326 @@ fn drive_collect_transfer(
         )
     };
 
-    // --- declare -------------------------------------------------
-    let mut payload = deadline_payload(fields, now_unix_seconds);
-    payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
-    payload["transfer"] = json!({"phase": "declare"});
-    let Some(receipt) =
-        issue_collect_leg(store, transport, fields, &mut series, &mut cursor, &payload)?
-    else {
-        faulted(report, "transport fault issuing collect declare".into())?;
-        return Ok(false);
-    };
-    let status = receipt
-        .result
-        .get("status")
-        .and_then(|s| s.as_str())
-        .unwrap_or("unknown");
-    if status != "pending" {
-        return collect_transfer_refusal(
-            store,
-            config,
-            request,
-            invocation,
-            fields,
-            terminal,
-            &prior,
-            policy,
-            max_faults,
-            &receipt,
-            now_unix_seconds,
-            report,
-        );
+    // --- recorded series drain --------------------------------------
+    // Position 0 is the bare inline collect the caller consumed —
+    // transfer legs occupy positions 1.. in the order earlier passes
+    // minted them, and each answers where it stands: a receipted leg
+    // replays its durable receipt verbatim, an unreceipted one resends
+    // the recorded bytes, a recorded `unknown` is skipped as unproven
+    // (its retry mints fresh below), and an op carrying no `transfer`
+    // member is never a walk answer. The journaled store — not the
+    // series position — decides what the pull still owes, so a resume
+    // over an accepted prefix neither re-serves nor mis-reads the
+    // recorded legs (#650).
+    let mut declared: Option<(ExecutorTransferV1, BTreeMap<String, u64>)> = None;
+    let mut cursor = 1usize;
+    while let Some(recorded) = series.get(cursor) {
+        cursor += 1;
+        let Some(phase) = collect_leg_phase(recorded) else {
+            continue;
+        };
+        let receipt = match &recorded.receipt_body {
+            Some(body) => {
+                let receipt = ExecutorReceiptV1::parse(body).map_err(|e| {
+                    ExecError::Fault(format!(
+                        "recorded receipt {}/{} unparseable: {e}",
+                        recorded.request_id, recorded.operation_id
+                    ))
+                })?;
+                if receipt.result.get("status").and_then(|s| s.as_str()) == Some("unknown") {
+                    // A recorded `unknown` proves nothing — the leg's
+                    // retry mints fresh once the drain ends.
+                    continue;
+                }
+                receipt
+            }
+            None => match issue_or_replay(store, transport, recorded)? {
+                Answer::Receipt(receipt) => *receipt,
+                Answer::Fault => {
+                    faulted(
+                        report,
+                        format!(
+                            "transport fault reissuing collect leg {}",
+                            recorded.operation_id
+                        ),
+                    )?;
+                    return Ok(false);
+                }
+            },
+        };
+        let status = || {
+            receipt
+                .result
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown")
+        };
+        match phase.as_str() {
+            "declare" => {
+                if status() != "pending" {
+                    return collect_transfer_refusal(
+                        store,
+                        config,
+                        request,
+                        invocation,
+                        fields,
+                        terminal,
+                        &prior,
+                        policy,
+                        max_faults,
+                        &receipt,
+                        now_unix_seconds,
+                        report,
+                    );
+                }
+                let parsed = receipt
+                    .result
+                    .get("manifest")
+                    .and_then(|m| serde_json::to_vec(m).ok())
+                    .and_then(|raw| ExecutorTransferV1::parse(&raw).ok());
+                let Some(manifest) = parsed else {
+                    faulted(
+                        report,
+                        "declare receipt carries no parseable manifest".into(),
+                    )?;
+                    return Ok(false);
+                };
+                match transfers.declare(&manifest, &bound) {
+                    Ok(progress) => {
+                        declared = Some((manifest, progress.into_iter().collect()));
+                    }
+                    Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                        emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::ConflictingReplay,
+                            &format!("collection transfer conflicts: {detail}"),
+                            now_unix_seconds,
+                            report,
+                        )?;
+                        return Ok(false);
+                    }
+                    Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
+                        seal_collect_limit_exceeded(
+                            store,
+                            config,
+                            fields,
+                            invocation,
+                            request,
+                            terminal,
+                            now_unix_seconds,
+                        )?;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        faulted(report, format!("collection transfer declare: {e}"))?;
+                        return Ok(false);
+                    }
+                }
+            }
+            "chunk" => {
+                if status() != "pending" {
+                    return collect_transfer_refusal(
+                        store,
+                        config,
+                        request,
+                        invocation,
+                        fields,
+                        terminal,
+                        &prior,
+                        policy,
+                        max_faults,
+                        &receipt,
+                        now_unix_seconds,
+                        report,
+                    );
+                }
+                let Some((manifest, progress)) = declared.as_mut() else {
+                    faulted(report, "recorded chunk leg precedes its declare".into())?;
+                    return Ok(false);
+                };
+                let chunk = receipt
+                    .result
+                    .get("chunk")
+                    .and_then(|c| serde_json::to_vec(c).ok())
+                    .and_then(|raw| ExecutorChunkV1::parse(&raw).ok());
+                let body = receipt
+                    .result
+                    .get("data_b64")
+                    .and_then(|d| d.as_str())
+                    .and_then(|s| base64_decode(s).ok());
+                let (Some(chunk), Some(body)) = (chunk, body) else {
+                    faulted(
+                        report,
+                        "chunk receipt carries no parseable header or body".into(),
+                    )?;
+                    return Ok(false);
+                };
+                // The recorded leg's own slice — the journal, not the
+                // position, is the resume truth: the receipt's bytes
+                // re-verify against the staged range (`Replayed`) or
+                // diverge into `ConflictingReplay`.
+                match transfers.accept_chunk(manifest, &bound, &chunk, &body) {
+                    Ok(crate::remote_transfer::ChunkOutcome::Accepted { next_offset })
+                    | Ok(crate::remote_transfer::ChunkOutcome::Replayed { next_offset })
+                    | Err(crate::remote_transfer::TransferError::OutOfOrder { next_offset }) => {
+                        progress.insert(chunk.item_id.clone(), next_offset);
+                    }
+                    Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                        emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::ConflictingReplay,
+                            &format!("collection chunk conflicts: {detail}"),
+                            now_unix_seconds,
+                            report,
+                        )?;
+                        return Ok(false);
+                    }
+                    Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
+                        seal_collect_limit_exceeded(
+                            store,
+                            config,
+                            fields,
+                            invocation,
+                            request,
+                            terminal,
+                            now_unix_seconds,
+                        )?;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        faulted(report, format!("collection chunk refused: {e}"))?;
+                        return Ok(false);
+                    }
+                }
+            }
+            "finalize" => {
+                if status() == "collected" {
+                    return collect_items(
+                        store,
+                        config,
+                        transport,
+                        env,
+                        fields,
+                        &receipt,
+                        request,
+                        invocation,
+                        terminal,
+                        policy,
+                        max_faults,
+                        now_unix_seconds,
+                        report,
+                    );
+                }
+                return collect_transfer_refusal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    terminal,
+                    &prior,
+                    policy,
+                    max_faults,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            // A phase outside declare|chunk|finalize is never a walk
+            // answer — the drain steps over it.
+            _ => continue,
+        }
     }
-    let manifest = receipt
-        .result
-        .get("manifest")
-        .and_then(|m| serde_json::to_vec(m).ok())
-        .and_then(|raw| ExecutorTransferV1::parse(&raw).ok());
-    let Some(manifest) = manifest else {
-        faulted(
-            report,
-            "declare receipt carries no parseable manifest".into(),
-        )?;
-        return Ok(false);
-    };
-    let mut progress: BTreeMap<String, u64> = match transfers.declare(&manifest, &bound) {
-        Ok(progress) => progress.into_iter().collect(),
-        Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
-            emit_fence(
-                store,
-                config,
-                &request_id,
-                RemoteFenceClass::ConflictingReplay,
-                &format!("collection transfer conflicts: {detail}"),
-                now_unix_seconds,
-                report,
-            )?;
-            return Ok(false);
-        }
-        Err(crate::remote_transfer::TransferError::LimitExceeded { detail }) => {
-            // The endpoint declared an extent over the bound output
-            // budget — the same terminal `limit_exceeded` an inline
-            // collection over its bound records.
-            record_terminal_collection(
-                store,
-                fields,
-                &request_id,
-                invocation,
-                terminal,
-                "limit_exceeded",
-                now_unix_seconds,
-            )?;
-            emit_remote_report(
-                store,
-                config,
-                request,
-                invocation,
-                ReportClassification::Invalid {
-                    reasons: vec!["limit_exceeded".into()],
-                },
-                None,
-                None,
-                now_unix_seconds,
-            )?;
-            let _ = detail;
-            return Ok(true);
-        }
-        Err(e) => {
-            faulted(report, format!("collection transfer declare: {e}"))?;
-            return Ok(false);
+
+    // --- declare -------------------------------------------------
+    // The drain ends with either the declared manifest or nothing —
+    // no recorded declare means the pull never started, so it mints
+    // here at the series end.
+    let (manifest, mut progress) = match declared {
+        Some(declared) => declared,
+        None => {
+            let mut payload = deadline_payload(fields, now_unix_seconds);
+            payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
+            payload["transfer"] = json!({"phase": "declare"});
+            let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)?
+            else {
+                faulted(report, "transport fault issuing collect declare".into())?;
+                return Ok(false);
+            };
+            let status = receipt
+                .result
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown");
+            if status != "pending" {
+                return collect_transfer_refusal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    terminal,
+                    &prior,
+                    policy,
+                    max_faults,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            let parsed = receipt
+                .result
+                .get("manifest")
+                .and_then(|m| serde_json::to_vec(m).ok())
+                .and_then(|raw| ExecutorTransferV1::parse(&raw).ok());
+            let Some(manifest) = parsed else {
+                faulted(
+                    report,
+                    "declare receipt carries no parseable manifest".into(),
+                )?;
+                return Ok(false);
+            };
+            match transfers.declare(&manifest, &bound) {
+                Ok(progress) => (manifest, progress.into_iter().collect()),
+                Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                    emit_fence(
+                        store,
+                        config,
+                        &request_id,
+                        RemoteFenceClass::ConflictingReplay,
+                        &format!("collection transfer conflicts: {detail}"),
+                        now_unix_seconds,
+                        report,
+                    )?;
+                    return Ok(false);
+                }
+                Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
+                    seal_collect_limit_exceeded(
+                        store,
+                        config,
+                        fields,
+                        invocation,
+                        request,
+                        terminal,
+                        now_unix_seconds,
+                    )?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    faulted(report, format!("collection transfer declare: {e}"))?;
+                    return Ok(false);
+                }
+            }
         }
     };
 
     // --- chunks ----------------------------------------------------
+    // The series is drained: every leg minted below is a fresh op at
+    // the end, and the journal is authoritative for what is owed.
     for item in &manifest.items {
         loop {
             let staged = progress.get(&item.item_id).copied().unwrap_or(0);
@@ -2100,8 +2350,7 @@ fn drive_collect_transfer(
                 "offset": staged,
                 "bytes": want,
             });
-            let Some(receipt) =
-                issue_collect_leg(store, transport, fields, &mut series, &mut cursor, &payload)?
+            let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)?
             else {
                 faulted(report, "transport fault issuing collect chunk".into())?;
                 return Ok(false);
@@ -2177,29 +2426,16 @@ fn drive_collect_transfer(
                     )?;
                     return Ok(false);
                 }
-                Err(crate::remote_transfer::TransferError::LimitExceeded { detail }) => {
-                    record_terminal_collection(
-                        store,
-                        fields,
-                        &request_id,
-                        invocation,
-                        terminal,
-                        "limit_exceeded",
-                        now_unix_seconds,
-                    )?;
-                    emit_remote_report(
+                Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
+                    seal_collect_limit_exceeded(
                         store,
                         config,
-                        request,
+                        fields,
                         invocation,
-                        ReportClassification::Invalid {
-                            reasons: vec!["limit_exceeded".into()],
-                        },
-                        None,
-                        None,
+                        request,
+                        terminal,
                         now_unix_seconds,
                     )?;
-                    let _ = detail;
                     return Ok(true);
                 }
                 Err(e) => {
@@ -2270,9 +2506,7 @@ fn drive_collect_transfer(
         "phase": "finalize",
         "manifest": manifest_json,
     });
-    let Some(receipt) =
-        issue_collect_leg(store, transport, fields, &mut series, &mut cursor, &payload)?
-    else {
+    let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)? else {
         faulted(report, "transport fault issuing collect finalize".into())?;
         return Ok(false);
     };
