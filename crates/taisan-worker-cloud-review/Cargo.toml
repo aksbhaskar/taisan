@@ -1,0 +1,23 @@
+[package]
+name = "taisan-worker-cloud-review"
+version.workspace = true
+edition.workspace = true
+description = "taisan-worker-cloud-review — argv-v2 Worker shim routing review invocations to the Cloud Run review lane"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+# Not part of the released install surface today — the endpoint
+# installs it from source. Flip to `dist = true` (and add to
+# workspace.metadata.dist packages) when the lane graduates.
+[package.metadata.dist]
+dist = false
+
+[dependencies]
+workloop-core = { path = "../workloop-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

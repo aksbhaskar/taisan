@@ -577,6 +577,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "taisan-worker-cloud-review"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "workloop-core",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
