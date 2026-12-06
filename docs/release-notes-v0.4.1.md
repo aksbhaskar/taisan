@@ -1,22 +1,21 @@
 # Release notes — taisan 0.4.1 (DRAFT)
 
-Status: **draft — no tag, no publication.** Candidate recorded at
-`9e966bd414a11c9d71ca5f106b546c34385c7a26` (`origin/main` at record
-time). Release acceptance follows `docs/release-policy.md`; the Track A
-targeted-acceptance record is
-[evidence/v0.4.1-acceptance.md](evidence/v0.4.1-acceptance.md).
-Track B acceptance is still in progress — this draft asserts nothing
-that depends on it.
+Status: **draft — no tag, no publication.** The Track A candidate was
+`9e966bd414a11c9d71ca5f106b546c34385c7a26`. [Track A acceptance evidence](https://github.com/ttbc-dev/taisan/blob/7e8c16055a642e7623e41b307a0b5421fb73e5e1/docs/evidence/v0.4.1-acceptance.md) is the snapshot from
+[PR #639](https://github.com/ttbc-dev/taisan/pull/639) for this pre-bump candidate.
+Final acceptance follows the [release policy](release-policy.md) and
+[the v0.4.1 tracking issue](https://github.com/ttbc-dev/taisan/issues/636).
 
 ## What this release is
 
-v0.4.1 is a targeted follow-up release. One boundary changed: the
-reference Worker shim (`taisan-worker-claude`) was restructured around
-a closed runtime-adapter contract (issue #635, merged via #637). No
-orchestration behavior changed — coordinator, store, executor,
-transport, containment, and the GitHub adapter are untouched.
+The Track A candidate restructures the reference Worker shim
+(`taisan-worker-claude`) around a closed runtime-adapter contract
+(issue #635, merged via #637). The planned v0.4.1 release also includes
+the remote-execution fixes ([#641](https://github.com/ttbc-dev/taisan/issues/641) and [#642](https://github.com/ttbc-dev/taisan/issues/642)) and the
+Cloud Run review Worker shim ([#644](https://github.com/ttbc-dev/taisan/issues/644)). Their acceptance evidence
+is required before release.
 
-## What changed
+## What changed in the Track A candidate
 
 1. **Runtime-adapter responsibility split** — the shim's per-runtime
    surface (launch argv, environment/credential mapping, stdout-line
@@ -38,6 +37,10 @@ transport, containment, and the GitHub adapter are untouched.
 
 ## Compatibility and upgrade
 
+The compatibility checks below cover the pre-bump candidate. The
+binding-repair behavior is expected from the version bump and still
+requires a live check on the bumped build.
+
 - No storage-schema migration: the store schema is byte-identical to
   v0.4.0; a v0.4.0-produced store opens and reads identically on this
   build (verified on retained-state copies).
@@ -56,15 +59,14 @@ transport, containment, and the GitHub adapter are untouched.
 
 ## Verification record
 
-Track A targeted acceptance (issue #636) on the recorded candidate —
-full detail in [evidence/v0.4.1-acceptance.md](evidence/v0.4.1-acceptance.md):
+The [Track A acceptance evidence](https://github.com/ttbc-dev/taisan/blob/7e8c16055a642e7623e41b307a0b5421fb73e5e1/docs/evidence/v0.4.1-acceptance.md) records these results on the pre-bump candidate.
 
 | Block | Result |
 | --- | --- |
 | Deterministic gates | `cargo fmt --check` / `cargo build --workspace` / `cargo test --workspace` (2431 pass, 0 fail — wire-contract suite 60/60 incl. 36 new adapter tests) / `cargo clippy --workspace --all-targets -- -D warnings` |
 | Claude launch-surface compatibility | byte-identical to the v0.4.0 shim at every observable boundary (cross-version probe) |
 | Live reference-runtime arc | issue → coding → invariant → produced PR → remote review finding → fix judgment → republish → fresh remote review → dismissed judgment → **verified outcome** at `15489db` |
-| Abnormal-exit contract path | a killed mid-run invocation classified `absent` → bounded recovery → honest terminal failure → clean `retry` — all designed behavior |
+| Abnormal-exit contract path | a Fix invocation that exited mid-run classified `absent` → bounded recovery → honest terminal failure → clean `retry` — all designed behavior |
 
 ## Known limitations
 
@@ -74,23 +76,17 @@ full detail in [evidence/v0.4.1-acceptance.md](evidence/v0.4.1-acceptance.md):
   evidence of a candidate defect) and the arc completed through a
   retried Coding invocation. Residual-scope judgment is deferred to
   the Track B evidence integration.
-- **Second runtime adapter: not exercised.** The closed registry
-  contains only `claude`. This item requires owner disposition at the
-  final ship decision — it is distinct from non-Claude worker
-  connectivity, which is proven through the managed coding-worker
-  product, not through this public reference worker.
-- Track B acceptance coverage (non-Claude runtime operation, managed
-  coding-worker connectivity, and related integration claims) is not
-  asserted here — it is verified separately and not claimed as verified
-  in these notes.
-- v0.4 known limitations carry over unchanged (see
-  [release-notes-v0.4.md](release-notes-v0.4.md) — manifest-only fix
-  cycles, coverage-gap residuals, Linux-coordinator clean-start, the
-  deferred v0.5+ items).
+- **Second runtime adapter: not exercised.** The reference shim's
+  closed registry contains only `claude`. This item requires owner
+  disposition at the final ship decision.
+- **Track B verification is pending.** Track B covers non-Claude
+  runtime operation, managed coding-worker connectivity, Cloud Run
+  review, and downstream evidence delivery.
+- The [v0.4 release notes](release-notes-v0.4.md) record the baseline
+  limitations. Track B includes a Linux Coordinator clean-start check.
 
 ## Consistency boundary
 
-These notes assert only what the v0.4.1 evidence record and the
-inherited v0.4 record claim together. Nothing here claims non-Claude
-runtime operation, coding-worker connectivity, or rui integration as
-verified.
+The results above apply to the recorded Track A candidate. Final
+release claims require evidence for the final candidate or a documented
+decision to carry forward unaffected results under the release policy.
