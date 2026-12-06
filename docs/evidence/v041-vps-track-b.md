@@ -320,4 +320,24 @@ Disposition: the rui ingest item is **EXERCISED and FAILING** — the
 read-only export surface works end-to-end over the real store (6 pages,
 595 records, 477 artifact descriptors), and the abort is a specified,
 reproducible contract failure at rui's batch validator, not an
-environmental or missing-prereq failure.
+environmental or missing-prereq failure. Owner adjudication: the defect
+is rui-side — tracked as **ttbc-dev/rui#79**.
+
+### Downstream reachability — agent-level rui use
+
+The intended consumer is "a human or an agent" invoking
+`rui history|recall|explain` during investigation/repair
+(`docs/proposal-rui-evidence-export.md`; the proposal explicitly adds no
+callback from ship/review/converge, and no taisan crate invokes rui).
+coding-worker carries no rui references anywhere — `origin/main`, the
+deployed dist at `/usr/local/coding-worker/dist`, and the VPS source
+mirror all searched clean — so agent-level use is the only path, and it
+is doubly unreachable today:
+
+1. **Empty index** — with sync failing, the committed index is zero and
+   every rui query answers `unanswerable` by design.
+2. **Binary unreachable** — `/opt/taisan/bin/rui` sits on the host
+   rootfs; the contained worker's mount plan binds `/usr /bin /sbin
+   /lib /lib64` plus argv-derived paths only, so `/opt` is invisible
+   inside the sandbox and the binary cannot be invoked from a contained
+   launch at all.
