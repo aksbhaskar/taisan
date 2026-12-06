@@ -1,0 +1,216 @@
+# Cloud-review worker shim (`taisan-worker-cloud-review`)
+
+Issue #644. A `taisan.worker.declaration/1` + `taisan.worker.request/2`
++ `taisan.worker.report/2` Worker over the argv-v2 transport that
+executes **review-role invocations on the Cloud Run review lane**
+(the proven `cw-review-pilot` path: portable bundle → GCS → Cloud Run
+job → collected results) instead of a local model runtime.
+
+The endpoint's `worker_argv` is a single descriptor for every remote
+role, so the shim fronts all of them:
+
+| `task.kind` | Executes |
+| --- | --- |
+| `code_review` | Cloud Run review lane (bundle → submit → poll → collect) |
+| `coding` / `fix` / `invariant_check` | The configured `--delegate` argv (e.g. `taisan-worker-claude`), spawned in-sandbox with the same `--request`/`--out` tail |
+
+A review **never** falls back to a local runtime. Every failure —
+missing config, missing credential, stale review target, transport or
+cloud failure — is a typed `report.json` with a closed §6.2 reason code.
+
+## Where submission happens
+
+The executor's mount plan refuses socket/device/fifo bind sources, so a
+host-side submission helper is impossible without an executor-contract
+change (out of scope). Submission therefore runs **inside containment**:
+the shim drives `gh`, `coding-worker` (shadow fetch/snapshot), and
+`cwctl` (→ `gcloud`/`curl`) as bounded children, all egressing through
+the granted CONNECT proxy (`/taisan/proxy.sock`, `:443` only).
+
+## Flow (review role)
+
+1. Parse `request/2` (closed schema + `request_digest` verification —
+   `workloop-core`'s `WorkerRequestV2::parse`).
+2. Load the bindings/1 mount's adapter-owned **`cloud_review`**
+   extension member (lane config) and the staged env-style credential
+   file.
+3. Resolve `target.change` — the GitHub PR **node/database id** — to
+   the display number plus `baseRefOid`/`headRefOid` via
+   `gh api graphql`. The live refs must equal `target.head` and
+   `target.target_revision`; a moved target reports
+   `unavailable/missing_required_input`.
+4. `coding-worker shadow fetch --repo <o/n> --pr <n> --head <sha>` →
+   `capture/capture.json`; the capture's repo/pr/base_sha/head_sha are
+   re-checked against the bound target.
+5. `coding-worker shadow snapshot --capture <dir>` →
+   `snapshot/snapshot.json`.
+6. Write `request/review-request.json` (cloud-review-request v1) and
+   `profile/cw-profile.json` (provenance: taisan invocation identity),
+   then `manifest.json` (every member declared, sha256+bytes+kind).
+7. `cwctl review-pilot verify-bundle` — the proven validator enforces
+   the request↔capture↔snapshot identity binding end to end.
+8. `cwctl review-pilot submit <job> <run>` where
+   `job = <repo-slug>-cloud-pr-<N>` and `run` is derived from
+   `invocation_id` + a request-digest tail (a re-minted invocation can
+   never reuse a live run's state prefix).
+9. Poll `cwctl review-pilot status` every 30 s to a terminal remote
+   state (`succeeded|failed|cancelled`) or the request deadline; on
+   deadline, `cwctl review-pilot cancel` is attempted best-effort and
+   the report is `limit_reached/deadline_reached`.
+10. `cwctl review-pilot collect` → `status.json` + `verdict.json` →
+    `report/2`.
+
+## Request ↔ cloud-request mapping
+
+| request/2 field | cloud-review-request field | Notes |
+| --- | --- | --- |
+| `repository.repository` (`owner/name`, `host` must be `github.com`) | `repo` | verified against capture |
+| `target.change` (PR node id) | `pr` | resolved via `gh api graphql` |
+| `target.target_revision` | `base_sha` | the base-branch head — cross-checked vs `baseRefOid` and capture |
+| `target.head` | `head_sha` | cross-checked vs `headRefOid` and capture |
+| `budget.max_runtime_seconds` | `timeout_seconds` | clamped to `1..=3600` |
+| `budget.max_turns` | `judge.max_steps` | only when `cloud_review.judge` does not pin it |
+| bindings `cloud_review.*` | `adapter`, `model.*`, `repo_checkout`, `judge.*`, GCP endpoint fields | adapter-owned extension member |
+
+**Unmapped by design** (documented gaps):
+
+- `target.base` is the workspace fork point (merge-base), not the
+  base-branch head — it is **not** sent; `base_sha` binds
+  `target_revision` instead, matching the GitHub `base_sha` semantics
+  the lane validates.
+- `task.review_source`, `spec`, `diff_digest`, `continuation` have no
+  cloud contract slot. The cloud judge reviews the **live PR context**
+  captured at submit time (same snapshot semantics as the proven lane),
+  not the sealed taisan review-source — prior-round dedup remains a
+  taisan-side judgment concern.
+- `publication_mode` is always `dry-run`: verdicts return through
+  `collect` only; posting is never attempted.
+
+## Outcome → report mapping
+
+| Condition | `status` / `reason.code` |
+| --- | --- |
+| verdict `completed`, findings present | `negative` / `findings_reported` |
+| verdict `completed`, no findings | `success` / `completed` |
+| verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
+| admission refusal / capacity-full on submit | `refused` / `provider_refused` |
+| missing/unreadable staged credential, auth-classified tool failure | `unavailable` / `auth_unavailable` |
+| stale review target (live refs ≠ bound), non-PR node id, missing bindings | `unavailable` / `missing_required_input` |
+| request deadline or cloud `timed_out` | `limit_reached` / `deadline_reached` |
+| non-review role with no `--delegate` configured | `failed` / `unsupported_role` |
+
+Only `disposition == "finding"` verdict members map to `findings[]`:
+`key = path:line:category` (bounded 256), `summary = claim` (bounded
+4096), `severity = category`, `position = path:line`.
+`inconclusive` candidates are logged, never claimed.
+
+## Endpoint configuration (Track B)
+
+`endpoint.toml`:
+
+```toml
+[placement]
+# ... existing placement
+worker_argv = [
+  "/usr/local/bin/taisan-worker-cloud-review",
+  "--provider-config", "/taisan/provider-config",
+  "--runtime-auth", "/taisan/runtime-auth",
+  # delegate for non-review roles — the proven local worker
+  "--delegate", "/usr/local/bin/taisan-worker-claude",
+  "--delegate", "--runtime", "--delegate", "claude",
+  # tools outside /usr, /bin, /sbin, /lib, /lib64 must be named (or
+  # --bind'ed) so the mount plan binds them into containment:
+  "--cwctl", "/usr/local/bin/cwctl",
+  "--gh", "/usr/bin/gh",
+  "--coding-worker", "/usr/bin/node",
+  "--coding-worker-arg", "/usr/local/coding-worker/dist/src/cli.js",
+  "--bind", "/opt/google-cloud-sdk",
+]
+worker_model_api_hosts = [
+  "api.anthropic.com",          # existing delegate/model egress
+  "api.github.com",             # gh api (graphql + shadow fetch)
+  "oauth2.googleapis.com",      # GCP token endpoints
+  "iamcredentials.googleapis.com",
+  "run.googleapis.com",         # gcloud run jobs
+  "storage.googleapis.com",     # GCS JSON-API bundle/results IO
+]
+worker_credential_ref = "file:/home/taisan/secrets/cloud-review.env"
+worker_provider_config = "/home/taisan/worker-bindings.json"
+```
+
+`/home/taisan/worker-bindings.json` (`taisan.worker.bindings/1`):
+
+```json
+{
+  "format_version": "taisan.worker.bindings/1",
+  "model": "opencode",
+  "cloud_review": {
+    "adapter": "opencode",
+    "model_provider": "anthropic",
+    "model_id": "claude-opus-4-6",
+    "gcp_project": "<gcp-project>",
+    "region": "us-central1",
+    "job_name": "cw-review-pilot",
+    "bundle_uri": "gs://<bucket>/review-pilot/bundles",
+    "results_uri": "gs://<bucket>/review-pilot/results",
+    "repo_checkout": false,
+    "judge": {"verdict_reserve_seconds": 24, "verdict_attempt_seconds": 480}
+  }
+}
+```
+
+`cloud_review` is an adapter-owned extension member; required keys are
+`adapter`, `gcp_project`, `region`, `job_name`, `bundle_uri`,
+`results_uri` (plus `model_provider`/`model_id` for non-`fixture`
+adapters). `transport` defaults to `gcloud`.
+
+`/home/taisan/secrets/cloud-review.env` (staged by the credential
+provider to `/taisan/runtime-auth`, mode 0600, ≤ 4096 bytes):
+
+```
+GH_TOKEN=<read-scoped token for gh api>
+GOOGLE_APPLICATION_CREDENTIALS_JSON={"type":"service_account",...}
+```
+
+Alternatively `GOOGLE_APPLICATION_CREDENTIALS=<path>` names a
+pre-staged SA key file (add its path as a `--bind` hint so the mount
+plan binds it). The shim writes the inline JSON to a mode-0600 scratch
+file and sets `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` only on `cwctl`'s
+environment; `GH_TOKEN` reaches only `gh`/`coding-worker` children; the
+delegate child receives neither (INV-001).
+
+`repo_checkout: true` additionally needs the `CW_REVIEW_GH_*` mint trio
+or a **pre-staged GH_TOKEN secret version** on the Cloud Run job's
+secret binding (preferred — the trio plus the SA key exceeds the
+4096-byte runtime-auth bound).
+
+### Sandbox tool visibility
+
+Children run inside the same containment: tool paths under
+`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are bound wholesale; anything
+else must appear in `worker_argv` (as a flag value or `--bind` hint) to
+be bound. `gcloud` also needs `python3` and its SDK directory; the
+coding-worker node install needs `node` + its `dist/` tree. `cwctl`
+needs local state — `--state-root` defaults under `/tmp`.
+
+## describe
+
+`describe` probes `cwctl --version` under a 10 s bound (fail-closed —
+no fabricated declaration), then, when `--delegate` is configured,
+unions the delegate's declared `roles`/`capabilities`/
+`protocol_versions` into its own so the endpoint keeps serving
+non-review roles. A failed delegate probe degrades to a review-only
+declaration; launches for other roles then fail closed at the binding
+check.
+
+## Local development / testing
+
+```bash
+cargo test -p taisan-worker-cloud-review
+```
+
+Unit tests use synthetic requests and fixture delegates — no real GCP.
+A full-lane dry run is possible on a workstation with
+`CWCTL_CLOUD_TRANSPORT=fake` + `CWCTL_CLOUD_FAKE_ROOT` and stub `gh`/
+`coding-worker` shims on PATH; production requires the real tool set
+and the egress hosts above.
