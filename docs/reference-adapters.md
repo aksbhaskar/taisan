@@ -162,10 +162,16 @@ transport.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--runtime <argv0>` | `claude` | The runtime executable to spawn |
+| `--adapter <name>` | `claude` | The runtime adapter — the closed registry behind the [runtime adapter contract](runtime-adapter-contract.md) |
+| `--runtime <argv0>` | `claude` | The runtime executable to spawn (the selected adapter's default) |
 | `--runtime-arg <arg>` | — | Extra leading runtime argv (repeatable; e.g. a wrapper's flags) |
 | `--runtime-auth <path>` | `/taisan/runtime-auth` | File containing the runtime credential |
 | `--provider-config <path>` | `/taisan/provider-config` | Supervisor-validated `taisan.worker.bindings/1` provider config |
+
+The shim is runtime-neutral: flag spelling, the credential
+environment mapping, and the output dialect are owned by the
+selected runtime adapter — `claude` below — per the
+[runtime adapter contract](runtime-adapter-contract.md).
 
 ### Declaration
 
@@ -276,10 +282,11 @@ session handle.
 
 The runtime credential is resolved **by reference** and staged at the
 sandbox `/taisan/runtime-auth` mount (or the path given by
-`--runtime-auth` in uncontained launches). The shim reads the file and
-sets it as the runtime child's `ANTHROPIC_API_KEY` — on that child's
-environment only. It is never set on the shim's own process, so the
-shim-run verification commands and the report/log never observe it.
+`--runtime-auth` in uncontained launches). The shim reads the file and passes the credential to the selected
+runtime adapter. The Claude adapter maps it to the runtime child's
+`ANTHROPIC_API_KEY` — on that child's environment only. It is never
+set on the shim's own process, so the shim-run verification commands
+and the report/log never observe it.
 `GH_TOKEN`/`GITHUB_TOKEN` are stripped from the child's environment
 entirely: the Worker has no GitHub mutation authority, no inherited
 credential helper, and no publication credential by construction.

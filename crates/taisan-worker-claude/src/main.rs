@@ -2,11 +2,19 @@
 //! `taisan.worker.declaration/1` + `taisan.worker.request/2` +
 //! `taisan.worker.report/2` over the argv-v2 transport.
 //!
-//! The adapter drives the Claude Code CLI in headless mode
-//! (`claude -p --output-format stream-json`) as the coding-agent
-//! runtime. One Invocation is one runtime process tree in its own
-//! process group; the shim owns the deadline kill for that group and
-//! the supervisor's descendant snapshot still covers it on an external
+//! The shim is runtime-neutral: it owns the request/report contract,
+//! the workspace and credential mounts, the deadline and the bounded
+//! `runtime.log`, the verification argv, and the report it writes.
+//! The per-runtime surface — flag spelling, the credential and
+//! endpoint environment mapping, and the output dialect the runtime
+//! speaks — lives behind the [`RuntimeAdapter`] contract selected by
+//! `--adapter` (`docs/runtime-adapter-contract.md`). The default
+//! `claude` adapter drives the Claude Code CLI in headless mode
+//! (`claude -p --output-format stream-json`).
+//!
+//! One Invocation is one runtime process tree in its own process
+//! group; the shim owns the deadline kill for that group and the
+//! supervisor's descendant snapshot still covers it on an external
 //! stop. The shim holds no authority of its own: it echoes the request
 //! binding, claims only what it mechanically observed (exit codes, the
 //! produced `HEAD`, captured output digests), and can never publish.
@@ -19,7 +27,10 @@
 //! ```
 //!
 //! Flags bound by installation config (`worker_argv`):
-//!   --runtime <argv0>           runtime executable (default `claude`)
+//!   --adapter <name>            runtime adapter (default `claude`;
+//!                               the closed AdapterKind registry)
+//!   --runtime <argv0>           runtime executable (default is the
+//!                               selected adapter's, `claude`)
 //!   --runtime-arg <arg>         extra leading argv for the runtime
 //!                               (repeatable; e.g. a wrapper's flags)
 //!   --runtime-auth <path>       file containing the runtime credential
@@ -61,9 +72,10 @@ use workloop_core::{
     },
 };
 
-const ADAPTER: &str = "taisan-worker-claude";
-const DEFAULT_RUNTIME: &str = "claude";
-const DEFAULT_PRODUCT: &str = "claude-code";
+mod runtime_adapter;
+
+use runtime_adapter::{AdapterKind, RuntimeAdapter, worker_id};
+
 const SANDBOX_RUNTIME_AUTH: &str = "/taisan/runtime-auth";
 const SANDBOX_PROVIDER_CONFIG: &str = "/taisan/provider-config";
 /// The only provider-contract format this adapter consumes — the
@@ -84,8 +96,9 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const VERSION_PROBE_SECONDS: u64 = 10;
 /// Cap on the captured `--version` output before it is read.
 const VERSION_OUTPUT_CAP: usize = 8 * 1024;
-/// A single stream-json line larger than this is logged (truncated)
-/// but never parsed — a runaway line cannot exhaust parse effort. The
+/// A single stdout line larger than this is logged (truncated)
+/// but never handed to the adapter — a runaway line cannot exhaust
+/// parse effort. The
 /// bound is derived from the largest *bound-legal* result block:
 /// `MAX_REPORT_MEMBERS` members at their per-string char bounds
 /// encoded as worst-case 4-byte UTF-8, doubled to leave room for the
@@ -102,12 +115,14 @@ const KILL_GRACE: Duration = Duration::from_secs(3);
 /// Poll interval while the runtime runs.
 const POLL: Duration = Duration::from_millis(50);
 
-const USAGE: &str = "taisan-worker-claude [--runtime <argv0>] [--runtime-arg <arg>]... \
-[--runtime-auth <path>] [--provider-config <path>] <describe | run --request <path> --out <dir> | --version | produce-commit ...>";
+const USAGE: &str = "taisan-worker-claude [--adapter <name>] [--runtime <argv0>] \
+[--runtime-arg <arg>]... [--runtime-auth <path>] [--provider-config <path>] \
+<describe | run --request <path> --out <dir> | --version | produce-commit ...>";
 
 /// The closed, fail-closed invocation flags. Everything not listed is
 /// rejected — a mistyped flag must never silently reshape the launch.
 struct Config {
+    adapter: AdapterKind,
     runtime_argv: Vec<String>,
     runtime_auth: PathBuf,
     provider_config: PathBuf,
@@ -115,7 +130,8 @@ struct Config {
 
 fn parse_args(args: &[String]) -> Result<(Config, Vec<String>), String> {
     let mut cfg = Config {
-        runtime_argv: vec![DEFAULT_RUNTIME.to_string()],
+        adapter: AdapterKind::default(),
+        runtime_argv: Vec::new(),
         runtime_auth: PathBuf::from(SANDBOX_RUNTIME_AUTH),
         provider_config: PathBuf::from(SANDBOX_PROVIDER_CONFIG),
     };
@@ -123,6 +139,11 @@ fn parse_args(args: &[String]) -> Result<(Config, Vec<String>), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--adapter" => {
+                let v = args.get(i + 1).ok_or("--adapter needs a value")?;
+                cfg.adapter = AdapterKind::select(v)?;
+                i += 2;
+            }
             "--runtime" => {
                 let v = args.get(i + 1).ok_or("--runtime needs a value")?;
                 if !runtime_argv_set {
@@ -150,11 +171,18 @@ fn parse_args(args: &[String]) -> Result<(Config, Vec<String>), String> {
             _token => {
                 // First non-flag token is the subcommand; the rest is
                 // its argv. The supervisor appends exactly this tail.
-                return Ok((cfg, args[i..].to_vec()));
+                break;
             }
         }
     }
-    Ok((cfg, Vec::new()))
+    // With no `--runtime` the selected adapter names its own default
+    // executable — the shim itself never hardcodes one. `--runtime-arg`
+    // alone keeps appending after that default, as it always has.
+    if !runtime_argv_set {
+        cfg.runtime_argv
+            .insert(0, cfg.adapter.instance().default_runtime().into());
+    }
+    Ok((cfg, args[i..].to_vec()))
 }
 
 fn main() {
@@ -185,7 +213,8 @@ fn cmd_version(cfg: &Config) -> i32 {
     // The supervisor's installation preflight probes
     // `<worker_argv...> --version` to prove the bound runtime exists —
     // forward the probe so a missing runtime fails here, not mid-run.
-    match probe_runtime_version(cfg) {
+    let adapter = cfg.adapter.instance();
+    match probe_runtime_version(cfg, &*adapter) {
         Ok(v) => {
             // Pure passthrough: the preflight's `observed_version`
             // reads the first X.Y.Z triple on stdout as the *runtime*
@@ -203,8 +232,9 @@ fn cmd_version(cfg: &Config) -> i32 {
 
 fn cmd_describe(cfg: &Config) -> i32 {
     // Effect-free and bounded: the only probe is the runtime's own
-    // --version under a short deadline.
-    let version = match probe_runtime_version(cfg) {
+    // version probe under a short deadline.
+    let adapter = cfg.adapter.instance();
+    let version = match probe_runtime_version(cfg, &*adapter) {
         Ok(v) => v,
         Err(e) => {
             // A failed probe is `adapter.declaration_unavailable` at the
@@ -216,9 +246,9 @@ fn cmd_describe(cfg: &Config) -> i32 {
     };
     let declaration = json!({
         "format_version": WORKER_DECLARATION_V1_FORMAT,
-        "adapter": ADAPTER,
+        "adapter": worker_id(&*adapter),
         "adapter_version": env!("CARGO_PKG_VERSION"),
-        "runtime": {"product": DEFAULT_PRODUCT, "version": version},
+        "runtime": {"product": adapter.product(), "version": version},
         "protocol_versions": [WORKER_REQUEST_V2_FORMAT, WORKER_REPORT_V2_FORMAT],
         "roles": ["coding", "fix", "invariant_check", "review"],
         "capabilities": [
@@ -240,13 +270,24 @@ fn cmd_describe(cfg: &Config) -> i32 {
     0
 }
 
-/// The bounded `--version` probe. Spawn may fail (binary missing);
+/// True once `buf` holds at least one newline-terminated line that is
+/// not blank — the contract's "first non-empty stdout line" fully
+/// received. A trailing partial line does not satisfy this (its bytes
+/// may still be in flight); stream disconnect ends collection anyway.
+fn has_non_empty_line(buf: &[u8]) -> bool {
+    let mut lines = buf.split(|b| *b == b'\n');
+    lines.next_back(); // drop the unterminated trailing segment
+    // Match the final version extraction's lossy UTF-8 and trim semantics.
+    lines.any(|l| !String::from_utf8_lossy(l).trim().is_empty())
+}
+
+/// The bounded version probe. Spawn may fail (binary missing);
 /// the child may hang; its output may be noisy. All three collapse to
 /// one refusal — the caller never receives a partial version.
-fn probe_runtime_version(cfg: &Config) -> Result<String, String> {
+fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<String, String> {
     let mut cmd = Command::new(&cfg.runtime_argv[0]);
     cmd.args(&cfg.runtime_argv[1..])
-        .arg("--version")
+        .args(adapter.version_args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -293,10 +334,13 @@ fn probe_runtime_version(cfg: &Config) -> Result<String, String> {
             }
             // Bounded post-exit grace for bytes already in flight. A
             // descendant holding the pipe open stops this at the grace
-            // or once a complete first line has arrived — never a hang.
+            // or once a complete non-empty line has arrived — never a
+            // hang. A leading blank line is not complete output: the
+            // contract's "first non-empty stdout line" may still be in
+            // flight behind it.
             let mut out = Vec::new();
             let collect_until = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < collect_until && !out.contains(&b'\n') {
+            while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),
                     Err(mpsc::TryRecvError::Empty) => thread::sleep(POLL),
@@ -396,6 +440,7 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("input");
+    let mut adapter = cfg.adapter.instance();
     // The commit helper the writer is told to call: this binary's own
     // `produce-commit` subcommand spelled by absolute path. The worker
     // executable is the only file guaranteed read-only inside every
@@ -408,15 +453,20 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
     let prompt = match build_prompt(&request, &input_dir, &produce_commit) {
         Ok(p) => p,
         Err(reason) => {
-            write_simple_report(&request, out_dir, &workspace, "unavailable", &reason)?;
+            write_simple_report(
+                &request,
+                out_dir,
+                &workspace,
+                "unavailable",
+                &reason,
+                &*adapter,
+            )?;
             return Ok(0);
         }
     };
 
     let provider = load_provider_config(cfg)?;
-    let runtime_env = runtime_environment(cfg, &provider);
-    let mcp_path = out_dir.join("taisan-empty-mcp.json");
-    fs::write(&mcp_path, b"{\"mcpServers\":{}}\n").map_err(|e| format!("mcp config: {e}"))?;
+    let runtime_env = runtime_environment(cfg, &provider, &*adapter);
 
     let read_only = request.workspace.read_only;
     if !read_only {
@@ -428,57 +478,18 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         // place, and the write path records the collision honestly.
         clear_stale_manifest(&workspace);
     }
+    // The adapter translates the neutral launch spec into the
+    // runtime's own flag spelling (and any config files it needs
+    // staged under the out dir); the shim never names a flag.
+    let spec = runtime_adapter::LaunchSpec {
+        read_only,
+        max_turns: request.budget.max_turns,
+        model: provider.model.as_deref(),
+        produce_commit: &produce_commit,
+        out_dir,
+    };
     let mut argv = cfg.runtime_argv.clone();
-    argv.extend([
-        "-p".into(),
-        "--output-format".into(),
-        "stream-json".into(),
-        "--max-turns".into(),
-        request.budget.max_turns.to_string(),
-        "--strict-mcp-config".into(),
-        "--mcp-config".into(),
-        mcp_path.to_string_lossy().into_owned(),
-        // Read-only roles run in plan mode so the runtime's edit tools
-        // are denied even where containment is unavailable; writers
-        // may edit and make local git commits only.
-        "--permission-mode".into(),
-        if read_only { "plan" } else { "acceptEdits" }.into(),
-    ]);
-    if !read_only {
-        // The only git write the tool layer admits is the helper:
-        // enumerated per-subcommand `Bash(git ...)` rules match on
-        // argv prefix, so `git -C <dir> commit` and `cd <dir> && git
-        // commit` forms were denied and writers burned paid turns
-        // failing to produce a commit (#590). The remaining grants
-        // are read-only plumbing for inspection; `Bash(git *)` would
-        // also admit push/fetch/remote/config, and the "local commits"
-        // promise must hold at the tool layer, not on credentials
-        // being absent.
-        let git_tools = [
-            "blame",
-            "cat-file",
-            "describe",
-            "diff",
-            "for-each-ref",
-            "grep",
-            "log",
-            "ls-files",
-            "ls-tree",
-            "rev-parse",
-            "shortlog",
-            "show",
-            "status",
-        ];
-        argv.push("--allowedTools".into());
-        argv.push(format!("Bash({produce_commit})"));
-        argv.push(format!("Bash({produce_commit}:*)"));
-        for sub in git_tools {
-            argv.push(format!("Bash(git {sub}:*)"));
-        }
-    }
-    if let Some(model) = provider.model.as_deref() {
-        argv.extend(["--model".into(), model.to_string()]);
-    }
+    argv.extend(adapter.launch_argv(&spec)?);
 
     let budget = request.budget.clone();
     // The prompt travels on stdin: bound-legal requests can exceed the
@@ -491,8 +502,11 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         prompt.as_bytes(),
         &budget,
         out_dir,
+        &mut *adapter,
     )?;
-    write_report(&request, out_dir, &workspace, &outcome, &provider)?;
+    write_report(
+        &request, out_dir, &workspace, &outcome, &provider, &*adapter,
+    )?;
     Ok(0)
 }
 
@@ -585,38 +599,26 @@ fn load_provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     Ok(provider)
 }
 
-/// The environment the runtime child sees. The runtime credential is
-/// resolved by reference and staged only here — it is set on this one
-/// child's env, never on the shim's own process, so verification
-/// commands and the report never observe it. Publication credentials
-/// are stripped outright.
-fn runtime_environment(cfg: &Config, provider: &ProviderConfig) -> Vec<(String, String)> {
+/// The environment the runtime child sees. The shim assembles its own
+/// filtered view — publication credentials stripped outright — reads
+/// the staged runtime credential, and hands both to the adapter,
+/// whose env mapping is the only place a credential env name is
+/// spelled. The result is set on this one child's env, never on the
+/// shim's own process, so verification commands and the report never
+/// observe it.
+fn runtime_environment(
+    cfg: &Config,
+    provider: &ProviderConfig,
+    adapter: &dyn RuntimeAdapter,
+) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = env::vars()
         .filter(|(k, _)| k != "GH_TOKEN" && k != "GITHUB_TOKEN")
         .collect();
-    if let Ok(token) = fs::read_to_string(&cfg.runtime_auth) {
-        let token = token.trim();
-        if !token.is_empty() {
-            env.retain(|(k, _)| k != "ANTHROPIC_API_KEY");
-            env.push(("ANTHROPIC_API_KEY".into(), token.to_string()));
-        }
-    }
-    if let Some(endpoint) = provider.endpoint.as_deref() {
-        env.push(("ANTHROPIC_BASE_URL".into(), endpoint.to_string()));
-    }
-    if let Some(proxy) = provider.proxy_endpoint.as_deref() {
-        // The adapter owns the runtime child's proxy endpoint: the
-        // contract's `proxy_endpoint` member replaces the supervisor's
-        // relay URL outright — one pair, not a duplicate that leaves
-        // the winner to env ordering. Under containment only loopback
-        // and the bound supervisor socket are reachable, so the
-        // override can route inside the sandbox but can never widen
-        // egress past the supervisor's CONNECT allowlist
-        // (docs/runtime-bindings.md).
-        env.retain(|(k, _)| !k.eq_ignore_ascii_case("https_proxy"));
-        env.push(("HTTPS_PROXY".into(), proxy.to_string()));
-        env.push(("https_proxy".into(), proxy.to_string()));
-    }
+    let credential = fs::read_to_string(&cfg.runtime_auth)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    adapter.environment(&mut env, credential.as_deref(), provider);
     env
 }
 
@@ -1094,8 +1096,7 @@ fn push_constraints(p: &mut String, constraints: &[String]) {
 /// What the bounded runtime execution produced — the shim's own
 /// mechanical observations, never the runtime's self-report.
 struct RuntimeOutcome {
-    /// The result event's subtype, when one arrived (`success`,
-    /// `error_max_turns`, `error_during_execution`, ...).
+    /// The runtime's own outcome label, when its dialect carries one.
     subtype: Option<String>,
     is_error: bool,
     exit_success: bool,
@@ -1162,8 +1163,10 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<
 }
 
 /// Append one stream line to the bounded log and, for stdout, to the
-/// event parse buffer — the single ingest path for both the live loop
-/// and the post-exit drain.
+/// adapter's bounded parse stream — the single ingest path for both
+/// the live loop and the post-exit drain. The shim owns the line
+/// assembly and the `MAX_STREAM_LINE` bound; what a line *means* is
+/// the adapter's dialect, never the shim's.
 #[allow(clippy::too_many_arguments)]
 fn ingest_stream_line(
     log: &mut fs::File,
@@ -1171,7 +1174,7 @@ fn ingest_stream_line(
     log_truncated: &mut bool,
     log_cap: u64,
     line_buf: &mut Vec<u8>,
-    last_result: &mut Option<Value>,
+    adapter: &mut dyn RuntimeAdapter,
     is_stdout: bool,
     bytes: &[u8],
 ) {
@@ -1191,11 +1194,8 @@ fn ingest_stream_line(
         line_buf.extend_from_slice(bytes);
         while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = line_buf.drain(..=pos).collect();
-            if line.len() <= MAX_STREAM_LINE
-                && let Ok(v) = serde_json::from_slice::<Value>(&line)
-                && v.get("type").and_then(|t| t.as_str()) == Some("result")
-            {
-                *last_result = Some(v);
+            if line.len() <= MAX_STREAM_LINE {
+                adapter.observe_stdout_line(&line);
             }
         }
         if line_buf.len() > MAX_STREAM_LINE {
@@ -1211,6 +1211,7 @@ fn run_runtime(
     prompt: &[u8],
     budget: &workloop_core::worker_v2::RequestBudget,
     out_dir: &Path,
+    adapter: &mut dyn RuntimeAdapter,
 ) -> Result<RuntimeOutcome, String> {
     let log_path = out_dir.join("runtime.log");
     let mut cmd = Command::new(&argv[0]);
@@ -1296,7 +1297,6 @@ fn run_runtime(
     let mut log_bytes = 0u64;
     let mut log_truncated = false;
     let mut line_buf: Vec<u8> = Vec::new();
-    let mut last_result: Option<Value> = None;
     let mut limit: Option<&'static str> = None;
     let mut killed_at: Option<Instant> = None;
     let started = Instant::now();
@@ -1327,7 +1327,7 @@ fn run_runtime(
                     &mut log_truncated,
                     log_cap,
                     &mut line_buf,
-                    &mut last_result,
+                    &mut *adapter,
                     is_stdout,
                     &bytes,
                 ),
@@ -1356,7 +1356,7 @@ fn run_runtime(
                             &mut log_truncated,
                             log_cap,
                             &mut line_buf,
-                            &mut last_result,
+                            &mut *adapter,
                             is_stdout,
                             &bytes,
                         );
@@ -1418,37 +1418,22 @@ fn run_runtime(
         &fs::read(&log_path).unwrap_or_default(),
     );
 
-    let mut outcome = RuntimeOutcome {
-        subtype: None,
-        is_error: false,
+    // The adapter's neutral read of the stream it observed — the
+    // runtime's self-report, never a mechanical claim.
+    let parsed = adapter.result();
+    Ok(RuntimeOutcome {
+        subtype: parsed.subtype,
+        is_error: parsed.is_error,
         exit_success: exit_status.success(),
-        result_text: String::new(),
-        turns: None,
-        elapsed_ms: None,
+        result_text: parsed.result_text,
+        turns: parsed.turns,
+        elapsed_ms: parsed.elapsed_ms,
         limit,
         log_bytes,
         log_truncated,
         log_digest,
         spawn_error: None,
-    };
-    if let Some(result) = &last_result {
-        outcome.subtype = result
-            .get("subtype")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        outcome.is_error = result
-            .get("is_error")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        outcome.result_text = result
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        outcome.turns = result.get("num_turns").and_then(|v| v.as_u64());
-        outcome.elapsed_ms = result.get("duration_ms").and_then(|v| v.as_u64());
-    }
-    Ok(outcome)
+    })
 }
 
 #[cfg(unix)]
@@ -1497,6 +1482,7 @@ fn write_report(
     workspace: &Path,
     outcome: &RuntimeOutcome,
     provider: &ProviderConfig,
+    adapter: &dyn RuntimeAdapter,
 ) -> Result<(), String> {
     let read_only = request.workspace.read_only;
     let block = extract_result_block(&outcome.result_text);
@@ -1510,7 +1496,7 @@ fn write_report(
     let claimed_checks = if read_only {
         Vec::new()
     } else {
-        run_verification(request, workspace, outcome.limit.is_some())
+        run_verification(request, workspace, outcome.limit.is_some(), adapter)
     };
 
     let mut findings = Vec::new();
@@ -1549,7 +1535,11 @@ fn write_report(
         ("unavailable", "provider_unavailable")
     } else if let Some(limit) = outcome.limit {
         ("limit_reached", limit)
-    } else if outcome.subtype.as_deref() == Some("error_max_turns") {
+    } else if outcome
+        .subtype
+        .as_deref()
+        .is_some_and(|s| adapter.maps_max_turns(s))
+    {
         ("limit_reached", "max_turns_reached")
     } else if outcome.is_error || !outcome.exit_success {
         if auth_hint {
@@ -1613,8 +1603,8 @@ fn write_report(
             "turns": outcome.turns,
             "elapsed_ms": outcome.elapsed_ms,
             "runtime_product": match provider.model.as_deref() {
-                Some(m) => format!("{DEFAULT_PRODUCT}({m})"),
-                None => DEFAULT_PRODUCT.to_string(),
+                Some(m) => format!("{}({m})", adapter.product()),
+                None => adapter.product().to_string(),
             },
         },
         "log": {
@@ -1627,7 +1617,13 @@ fn write_report(
     // The manifest lands inside the workspace first: under remote
     // custody the produced commit must carry it, so the manifest
     // write precedes the commit the produced head is measured after.
-    write_artifact_manifest(request, workspace, &report, report["claimed_head"].as_str());
+    write_artifact_manifest(
+        request,
+        workspace,
+        &report,
+        report["claimed_head"].as_str(),
+        adapter,
+    );
     if let Some(produced) = finish_remote_produced(request, workspace) {
         // The remote produced commit carries the manifest itself —
         // the report's head claim names the commit collection
@@ -1667,6 +1663,7 @@ fn write_simple_report(
     workspace: &Path,
     status: &str,
     reason: &str,
+    adapter: &dyn RuntimeAdapter,
 ) -> Result<(), String> {
     let code = reason.split(':').next().unwrap_or("internal_error");
     let mut report = json!({
@@ -1711,6 +1708,7 @@ fn write_simple_report(
         workspace,
         &report,
         git_rev_parse_head(workspace).as_deref(),
+        adapter,
     );
     if let Some(produced) = finish_remote_produced(request, workspace) {
         report["claimed_head"] = json!(produced);
@@ -1749,6 +1747,7 @@ fn write_artifact_manifest(
     workspace: &Path,
     report: &Value,
     claimed_head: Option<&str>,
+    adapter: &dyn RuntimeAdapter,
 ) {
     if request.workspace.read_only {
         return;
@@ -1760,7 +1759,7 @@ fn write_artifact_manifest(
     }
     let manifest = json!({
         "format_version": "taisan.worker.artifact/1",
-        "worker": ADAPTER,
+        "worker": worker_id(adapter),
         "request_id": request.request_id,
         "invocation_id": request.invocation_id,
         "status": report["status"],
@@ -2065,6 +2064,7 @@ fn run_verification(
     request: &WorkerRequestV2,
     workspace: &Path,
     runtime_over_budget: bool,
+    adapter: &dyn RuntimeAdapter,
 ) -> Vec<Value> {
     let argv_list: &[Vec<String>] = match &request.task {
         TaskBody::Coding {
@@ -2076,7 +2076,11 @@ fn run_verification(
         _ => &[],
     };
     let env: Vec<(String, String)> = env::vars()
-        .filter(|(k, _)| k != "GH_TOKEN" && k != "GITHUB_TOKEN" && k != "ANTHROPIC_API_KEY")
+        .filter(|(k, _)| {
+            k != "GH_TOKEN"
+                && k != "GITHUB_TOKEN"
+                && !adapter.credential_env_names().contains(&k.as_str())
+        })
         .collect();
     // The request deadline binds the whole invocation, checks
     // included — a command may not outlive it even when
@@ -2247,15 +2251,17 @@ mod tests {
             std::env::set_var("https_proxy", "http://127.0.0.1:18080");
         }
         let cfg = Config {
+            adapter: AdapterKind::Claude,
             runtime_argv: vec![],
             runtime_auth: PathBuf::from("/nonexistent-runtime-auth"),
             provider_config: PathBuf::from("/nonexistent-provider-config"),
         };
+        let adapter = cfg.adapter.instance();
         let provider = ProviderConfig {
             proxy_endpoint: Some("http://127.0.0.1:9123".into()),
             ..ProviderConfig::default()
         };
-        let env = runtime_environment(&cfg, &provider);
+        let env = runtime_environment(&cfg, &provider, &*adapter);
         let pairs: Vec<&(String, String)> = env
             .iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case("https_proxy"))
@@ -2278,5 +2284,48 @@ mod tests {
             pairs.iter().all(|(_, v)| v == "http://127.0.0.1:9123"),
             "both entries carry the configured endpoint: {pairs:?}"
         );
+    }
+
+    /// `--runtime-arg` without `--runtime` appends after the
+    /// adapter's default executable — the wrapper flags must never
+    /// become argv0 themselves.
+    #[test]
+    fn runtime_arg_without_runtime_keeps_the_adapter_default_argv0() {
+        let args: Vec<String> = ["--runtime-arg", "-x", "describe"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (cfg, rest) = parse_args(&args).expect("flags parse");
+        assert_eq!(
+            cfg.runtime_argv,
+            vec!["claude".to_string(), "-x".to_string()]
+        );
+        assert_eq!(rest, vec!["describe".to_string()]);
+    }
+
+    /// The probe's "first non-empty stdout line" contract: a leading
+    /// blank line must not end collection early, and a partial
+    /// unterminated tail does not count as a received line.
+    #[test]
+    fn has_non_empty_line_waits_past_leading_blanks() {
+        assert!(!has_non_empty_line(b""));
+        assert!(!has_non_empty_line(b"\n"));
+        assert!(!has_non_empty_line(b"\n\n"));
+        // Non-empty line seen but unterminated — bytes may still be in
+        // flight; not complete yet.
+        assert!(!has_non_empty_line(b"claude"));
+        assert!(!has_non_empty_line(b"\nclaude"));
+        // A terminated non-empty line anywhere completes collection;
+        // the *first* non-empty line is what gets reported downstream.
+        assert!(has_non_empty_line(b"claude 3.1\n"));
+        assert!(has_non_empty_line(b"\nclaude 3.1\n"));
+        assert!(has_non_empty_line(b"\n\nclaude 3.1\nextra"));
+        // Whitespace-only lines are blank.
+        assert!(!has_non_empty_line(b"  \n\t\n"));
+        assert!(has_non_empty_line(b"  \n\t\nclaude 3.1\n"));
+        // Unicode whitespace must be blank in both collection and parsing.
+        assert!(!has_non_empty_line("\u{00a0}\n\u{3000}\n".as_bytes()));
+        assert!(!has_non_empty_line("\u{00a0}\nclaude 3.1".as_bytes()));
+        assert!(has_non_empty_line("\u{00a0}\nclaude 3.1\n".as_bytes()));
     }
 }
