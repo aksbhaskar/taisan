@@ -7659,6 +7659,109 @@ fn a_terminal_report_over_nothing_produced_keeps_the_reports_disposition() {
     }
 }
 
+/// The same wedge observed by the sweep's own ordering: `sweep_one`
+/// runs the level-triggered `maybe_publish` ahead of
+/// `assess_completion`, so a report fact already durable when the pass
+/// begins must earn the identical disposition — the empty-produce
+/// requeue inside `maybe_publish` can never outrun the terminal
+/// report's verdict (#641). The observation is seeded directly so no
+/// ingest-side assessment runs first: only the sweep pass decides.
+#[test]
+fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification, expected) in [
+        (
+            "v2-sweep-empty-failure",
+            ReportClassification::Failure {
+                code: "limit_reached".into(),
+            },
+            "failed",
+        ),
+        (
+            "v2-sweep-empty-unavailable",
+            ReportClassification::Unavailable,
+            "paused",
+        ),
+    ] {
+        // One store per scenario: a settled Execution still holds its
+        // capacity slot, so the next admit needs a fresh coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        seed_nothing_produced_collection(&store, &rid, "inv-current");
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+        // The report fact is already durable when the sweep pass
+        // begins: `InsertObservation` bypasses ingest, so no
+        // `assess_completion` can decide ahead of the sweep's own
+        // `maybe_publish` — this exercises the pass's real ordering.
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: None,
+                        subject_execution_id: Some(e.clone()),
+                        fact: ObservationFact::WorkerReport {
+                            invocation_id: InvocationId("inv-current".into()),
+                            request_id: rid.clone(),
+                            classification: classification.clone(),
+                            report: None,
+                            log: None,
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+
+        sweep(&store, &config(), NOW + 5).unwrap();
+
+        let exec = execution(&store, &e);
+        match expected {
+            "failed" => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Failed,
+                    "{key}: the sweep's own pass keeps the report's disposition: {exec:?}"
+                );
+                assert_eq!(
+                    exec.terminal_code.as_deref(),
+                    Some("worker_report_failure"),
+                    "{key}: the failure names the report class: {exec:?}"
+                );
+            }
+            _ => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Paused,
+                    "{key}: environment unavailability pauses for repair through the sweep: {exec:?}"
+                );
+                assert!(
+                    exec.repair_prerequisites
+                        .contains(&RepairPrerequisite::OperatorDecision),
+                    "{key}: the resume is the recorded prerequisite: {exec:?}"
+                );
+                assert!(
+                    exec.terminal_code.is_none() && exec.outcome.is_none(),
+                    "{key}: a repair pause is never a terminal outcome: {exec:?}"
+                );
+            }
+        }
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|r| r.execution_id != e || r.request_id == rid),
+            "{key}: the sweep pass mints no re-drive request"
+        );
+    }
+}
+
 /// A `failure` report whose writer's produce evidence already landed
 /// never fails the Execution: the produce lane owns its outcome — a
 /// `limit_reached` writer can still have committed a publishable head

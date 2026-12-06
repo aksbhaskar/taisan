@@ -6390,6 +6390,16 @@ fn maybe_publish(
     if execution.waiting_reason != Some(WaitingReason::ArtifactRecovery)
         && settled_empty_produce(tx, latest)?
     {
+        // A terminal report keeps its own disposition — `failure`
+        // settles `failed`, `unavailable` pauses for environment
+        // repair — whatever the empty-produce verdict: this pass
+        // runs ahead of `assess_completion` in the sweep, so the
+        // requeue must consult the same gate or the outcome would
+        // depend on which level-triggered pass observed the wedge
+        // first (#641).
+        if settle_terminal_report(tx, config, execution, latest, now_unix_seconds)? {
+            return Ok(());
+        }
         return requeue_empty_produce(tx, config, execution, &latest.role, now_unix_seconds);
     }
     let artifact_digests = artifact_digests(tx, &execution.id, latest)?;
@@ -6920,6 +6930,67 @@ fn terminal_report_outcome(
     Ok(None)
 }
 
+/// Apply the producing writer's accepted terminal report disposition
+/// over the `waiting|reconciliation` park: `failure` settles `failed`
+/// (any delivery-bound intent drains first, never landing under an
+/// already-recorded failure), and `unavailable` pauses for
+/// environment repair with an operator prerequisite over the already
+/// resolved writer's stop proof. `assess_completion` and
+/// `maybe_publish` both consult this helper so the same world state
+/// earns the same disposition whichever level-triggered pass observes
+/// the wedge first (#641) — the sweep runs `maybe_publish` ahead of
+/// `assess_completion`, so the empty-produce requeue must never
+/// outrun the report's own verdict. Returns `true` when the
+/// Execution's outcome was decided — a deferral included, since the
+/// outstanding intent still owns the wait.
+fn settle_terminal_report(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    writer: &Invocation,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    if execution.waiting_reason != Some(WaitingReason::Reconciliation) {
+        return Ok(false);
+    }
+    match terminal_report_outcome(tx, &execution.id, writer)? {
+        Some(TerminalReport::Failure { code, detail }) => {
+            // The same defer rule the unfulfillable refusal applies:
+            // a pending or unknown delivery-bound intent drains
+            // first, never lands under an already-recorded failure.
+            if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
+                return Ok(true);
+            }
+            fail_terminal(tx, execution, code, &detail)?;
+            Ok(true)
+        }
+        Some(TerminalReport::RepairPause {
+            classification,
+            detail,
+        }) => {
+            pause_for_repair(
+                tx,
+                execution,
+                classification,
+                &detail,
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )?;
+            // Every writer is already resolved (both callers prove it
+            // before reaching here), so the recorded pause settles
+            // immediately — the same writer-stop proof
+            // `pause_for_undispositioned_findings` applies.
+            if let Some(current) = tx.execution(&execution.id)?
+                && current.state == ExecutionState::Stopping
+            {
+                settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+            }
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 /// New conclusive evidence the lane's satisfied check never judged
 /// (#469): the lane's latest `Assessment` on the current target is not
 /// all-positive AND a conclusive `VerificationResult` (`Pass`|`Fail`)
@@ -7289,48 +7360,11 @@ fn assess_completion(
         // `failure` authorizes no automatic outer retry, and the
         // failure mapping's `unavailable` is environment repair
         // paused after stop proof) — a terminal class settles or
-        // pauses whatever the produce evidence says.
-        if let Some(outcome) = terminal_report_outcome(tx, &execution.id, writer)? {
-            match outcome {
-                TerminalReport::Failure { code, detail } => {
-                    // The same defer rule the unfulfillable refusal
-                    // applies: a pending or unknown delivery-bound intent
-                    // drains first, never lands under an already-recorded
-                    // failure.
-                    if defer_terminal_while_outstanding(
-                        tx,
-                        &execution.work_id,
-                        &execution.id,
-                        code,
-                    )? {
-                        return Ok(());
-                    }
-                    return fail_terminal(tx, execution, code, &detail);
-                }
-                TerminalReport::RepairPause {
-                    classification,
-                    detail,
-                } => {
-                    pause_for_repair(
-                        tx,
-                        execution,
-                        classification,
-                        &detail,
-                        vec![RepairPrerequisite::OperatorDecision],
-                        now_unix_seconds,
-                    )?;
-                    // Every writer is already resolved (the check at the
-                    // top of this pass), so the recorded pause settles
-                    // immediately — the same writer-stop proof
-                    // `pause_for_undispositioned_findings` applies.
-                    if let Some(current) = tx.execution(&execution.id)?
-                        && current.state == ExecutionState::Stopping
-                    {
-                        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-                    }
-                    return Ok(());
-                }
-            }
+        // pauses whatever the produce evidence says. `maybe_publish`
+        // consults the same helper, so the outcome is identical
+        // whichever level-triggered pass observes the wedge first.
+        if settle_terminal_report(tx, config, execution, writer, now_unix_seconds)? {
+            return Ok(());
         }
         // No terminal disposition in the accepted report: a clean
         // empty produce — every durable produce record settled
