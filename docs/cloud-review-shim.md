@@ -23,9 +23,13 @@ cloud failure — is a typed `report.json` with a closed §6.2 reason code.
 The executor's mount plan refuses socket/device/fifo bind sources, so a
 host-side submission helper is impossible without an executor-contract
 change (out of scope). Submission therefore runs **inside containment**:
-the shim drives `gh`, `coding-worker` (shadow fetch/snapshot), and
-`cwctl` (→ `gcloud`/`curl`) as bounded children, all egressing through
-the granted CONNECT proxy (`/taisan/proxy.sock`, `:443` only).
+the shim drives `gh` (node-id resolution only), `git` (the sealed
+workspace diff), `coding-worker` (`shadow snapshot` — a pure local
+transform), and `cwctl` (→ `gcloud`/`curl`) as bounded children, all
+egressing through the granted CONNECT proxy
+(`/taisan/proxy.sock`, `:443` only). Review input is never fetched
+remotely — the capture is built from the supervisor-bound checkout
+(R78/WS-24).
 
 ## Flow (review role)
 
@@ -39,50 +43,57 @@ the granted CONNECT proxy (`/taisan/proxy.sock`, `:443` only).
    `gh api graphql`. The live refs must equal `target.head` and
    `target.target_revision`; a moved target reports
    `unavailable/missing_required_input`.
-4. `coding-worker shadow fetch --repo <o/n> --pr <n> --head <sha>` →
-   `capture/capture.json`; the capture's repo/pr/base_sha/head_sha are
-   re-checked against the bound target.
-5. `coding-worker shadow snapshot --capture <dir>` →
+4. Verify the sealed review input: `input/review-source.json` must
+   parse as `taisan.review-source/1`, digest to `review_source.digest`,
+   and bind the same `target` (transitively binding `diff_digest`) —
+   an absent, stale, or foreign source reports
+   `unavailable/missing_required_input`.
+5. Build `capture/capture.json` (`live-pr-capture` v1) from the
+   sealed workspace: `git diff <target.base> <target.head>` under the
+   upstream file-count and patch-byte bounds. Evidence that exists
+   only remotely (threads, CI checks) is named in the capture's
+   `missing` list rather than invented — the upstream honesty
+   convention. `pull_request.head_pinned` is set: the SHAs are
+   caller-pinned, never read live.
+6. `coding-worker shadow snapshot --capture <dir>` →
    `snapshot/snapshot.json`.
-6. Write `request/review-request.json` (cloud-review-request v1) and
+7. Write `request/review-request.json` (cloud-review-request v1) and
    `profile/cw-profile.json` (provenance: taisan invocation identity),
    then `manifest.json` (every member declared, sha256+bytes+kind).
-7. `cwctl review-pilot verify-bundle` — the proven validator enforces
+8. `cwctl review-pilot verify-bundle` — the proven validator enforces
    the request↔capture↔snapshot identity binding end to end.
-8. `cwctl review-pilot submit <job> <run>` where
+9. `cwctl review-pilot submit <job> <run>` where
    `job = <repo-slug>-cloud-pr-<N>` and `run` is derived from
    `invocation_id` + a request-digest tail (a re-minted invocation can
    never reuse a live run's state prefix).
-9. Poll `cwctl review-pilot status` every 30 s to a terminal remote
-   state (`succeeded|failed|cancelled`) or the request deadline; on
-   deadline, `cwctl review-pilot cancel` is attempted best-effort and
-   the report is `limit_reached/deadline_reached`.
-10. `cwctl review-pilot collect` → `status.json` + `verdict.json` →
+10. Poll `cwctl review-pilot status` every 30 s to a terminal remote
+    state (`succeeded|failed|cancelled`) or the request deadline; on
+    deadline, `cwctl review-pilot cancel` is attempted best-effort and
+    the report is `limit_reached/deadline_reached`.
+11. `cwctl review-pilot collect` → `status.json` + `verdict.json` →
     `report/2`.
 
 ## Request ↔ cloud-request mapping
 
 | request/2 field | cloud-review-request field | Notes |
 | --- | --- | --- |
-| `repository.repository` (`owner/name`, `host` must be `github.com`) | `repo` | verified against capture |
+| `repository.repository` (`owner/name`, `host` must be `github.com`) | `repo` | bound into the capture; a cross-repo node resolution is refused |
 | `target.change` (PR node id) | `pr` | resolved via `gh api graphql` |
 | `target.target_revision` | `base_sha` | the base-branch head — cross-checked vs `baseRefOid` and capture |
 | `target.head` | `head_sha` | cross-checked vs `headRefOid` and capture |
+| `target.base` | capture diff base | the workspace fork point — `git diff <base> <head>` produces the capture's files/patches |
+| `task.review_source` | — | verified: the materialized `input/review-source.json` must digest-match `review_source.digest` and bind the same `target` (transitively `diff_digest`) |
 | `budget.max_runtime_seconds` | `timeout_seconds` | clamped to `1..=3600` |
 | `budget.max_turns` | `judge.max_steps` | only when `cloud_review.judge` does not pin it |
 | bindings `cloud_review.*` | `adapter`, `model.*`, `repo_checkout`, `judge.*`, GCP endpoint fields | adapter-owned extension member |
 
 **Unmapped by design** (documented gaps):
 
-- `target.base` is the workspace fork point (merge-base), not the
-  base-branch head — it is **not** sent; `base_sha` binds
-  `target_revision` instead, matching the GitHub `base_sha` semantics
-  the lane validates.
-- `task.review_source`, `spec`, `diff_digest`, `continuation` have no
-  cloud contract slot. The cloud judge reviews the **live PR context**
-  captured at submit time (same snapshot semantics as the proven lane),
-  not the sealed taisan review-source — prior-round dedup remains a
-  taisan-side judgment concern.
+- `spec`, `continuation`, and the review-source `prior_round` context
+  have no cloud contract slot — the cloud judge sees only the
+  capture+snapshot pair. Prior-round dedup remains a taisan-side
+  judgment concern, and remote-only evidence (threads, CI checks) is
+  named in the capture's `missing` list.
 - `publication_mode` is always `dry-run`: verdicts return through
   `collect` only; posting is never attempted.
 
@@ -132,7 +143,7 @@ worker_argv = [
 ]
 worker_model_api_hosts = [
   "api.anthropic.com",          # existing delegate/model egress
-  "api.github.com",             # gh api (graphql + shadow fetch)
+  "api.github.com",             # gh api (graphql node-id resolution)
   "iamcredentials.googleapis.com",
   "oauth2.googleapis.com",      # GCP token endpoints
   "run.googleapis.com",         # gcloud run jobs
@@ -197,7 +208,13 @@ pre-staged SA key file (add its path as a `--bind` hint so the mount
 plan binds it). The shim writes the inline JSON to a mode-0600 scratch
 file and sets `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` only on `cwctl`'s
 environment; `GH_TOKEN` reaches only `gh`/`coding-worker` children; the
-delegate child receives neither (INV-001).
+delegate child receives neither (INV-001). `gcloud` builds lacking the
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` flag need the
+`CLOUDSDK_CONFIG`-based fallback — point `CLOUDSDK_CONFIG` at a scratch
+config dir inside the shim's own temp tree so the credential lookup
+still lands on the staged key, never on ambient operator config (the
+env sweep strips ambient `CLOUDSDK*` names before `cwctl` runs, so the
+fallback can only observe what the shim itself staged).
 
 `repo_checkout: true` additionally needs the `CW_REVIEW_GH_*` mint trio
 or a **pre-staged GH_TOKEN secret version** on the Cloud Run job's

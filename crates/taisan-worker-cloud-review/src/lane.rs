@@ -13,8 +13,9 @@
 //! review fallback: any failure is a typed report, never silent.
 
 use std::{
+    collections::BTreeMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,14 +23,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use workloop_core::{
     domain::parse_unique_members,
-    worker_v2::{ReportFinding, TaskBody, WorkerRequestV2},
+    worker_v2::{DiffTarget, ReportFinding, TaskBody, WorkerRequestV2},
 };
 
 use crate::{Config, procutil, read_bounded, report};
 
 // --- tool wall-clock bounds (each also clamped to the request deadline) ---
 const GRAPHQL_TIMEOUT: Duration = Duration::from_secs(60);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 const CWCTL_TIMEOUT: Duration = Duration::from_secs(300);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,6 +46,15 @@ const MAX_EVIDENCE_BYTES: u64 = 16 * 1024 * 1024;
 const STATUS_POLL: Duration = Duration::from_secs(30);
 /// Per-string bound on bindings extension members.
 const MAX_FIELD_CHARS: usize = 1024;
+/// Bound on the materialized `input/review-source.json`.
+const MAX_REVIEW_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+/// The capture's file-count bound — mirrors upstream
+/// `DEFAULT_MAX_FILES`; exceeded diffs fail closed, never truncate.
+const CAPTURE_MAX_FILES: usize = 200;
+/// The capture's patch-byte budget — mirrors upstream
+/// `DEFAULT_MAX_PATCH_BYTES`; beyond it the capture degrades to a
+/// stat-overview plus the highest-risk patches.
+const CAPTURE_MAX_PATCH_BYTES: usize = 256 * 1024;
 
 const PROVIDER_CONTRACT_FORMAT: &str = "taisan.worker.bindings/1";
 
@@ -371,12 +381,21 @@ fn tool(
 }
 
 /// `run` for `task.kind == "code_review"`.
-pub fn run_review(cfg: &Config, request: &WorkerRequestV2, out_dir: &Path) -> Result<i32, String> {
+pub fn run_review(
+    cfg: &Config,
+    request: &WorkerRequestV2,
+    input_dir: &Path,
+    out_dir: &Path,
+) -> Result<i32, String> {
     let mut log = report::RuntimeLog::new();
-    let deadline = crate::unix_deadline(request.budget.deadline_unix_seconds);
     let started = Instant::now();
+    let deadline = crate::request_deadline(
+        request.budget.deadline_unix_seconds,
+        request.budget.max_runtime_seconds,
+        started,
+    );
 
-    let outcome = review_inner(cfg, request, deadline, &mut log);
+    let outcome = review_inner(cfg, request, input_dir, deadline, &mut log);
     // The staged SA key is secret material at rest — remove it with the
     // lane regardless of outcome.
     let _ = fs::remove_file(
@@ -409,10 +428,15 @@ type ReviewOutcome = Result<(&'static str, &'static str, Vec<Value>, Value), Lan
 fn review_inner(
     cfg: &Config,
     request: &WorkerRequestV2,
+    input_dir: &Path,
     deadline: Option<Instant>,
     log: &mut report::RuntimeLog,
 ) -> ReviewOutcome {
-    let TaskBody::CodeReview { target, .. } = &request.task else {
+    let TaskBody::CodeReview {
+        target,
+        review_source,
+    } = &request.task
+    else {
         return Err(LaneFail::new(
             "failed",
             "invalid_request",
@@ -431,6 +455,10 @@ fn review_inner(
             "target_revision is absent — the bound base-branch revision cannot be proven",
         ));
     };
+
+    // --- the sealed review source ------------------------------------------
+    // R78/WS-24: review input is supervisor-materialized, never fetched.
+    verify_review_source(input_dir, review_source, target)?;
 
     // --- config + credentials ------------------------------------------
     let cc = match crate::load_cloud_config(cfg) {
@@ -481,33 +509,28 @@ fn review_inner(
     check_pull_pins(&pr, &target.head, &target_revision)?;
     log.note(format!("resolved {} -> PR #{}", target.change, pr.number));
 
-    // --- capture + snapshot ----------------------------------------------
-    let capture_dir = bundle.join("capture");
-    tool(
-        "shadow fetch",
-        &cfg.coding_worker,
-        &[
-            "shadow".into(),
-            "fetch".into(),
-            "--repo".into(),
-            repo.clone(),
-            "--pr".into(),
-            pr.number.to_string(),
-            "--out".into(),
-            capture_dir.to_string_lossy().into_owned(),
-            "--head".into(),
-            target.head.clone(),
-        ],
-        &gh_env,
-        FETCH_TIMEOUT,
-        deadline,
+    // --- capture from the sealed workspace diff ----------------------------
+    // The review input is the supervisor-bound checkout — the exact
+    // DiffTarget objects — never a live fetch (R78/WS-24). The bundle
+    // contract accepts a supplied capture: `shadow snapshot` below is
+    // the pure local transform over it, and cwctl's verify-bundle
+    // re-checks request↔capture↔snapshot identity before any effect.
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let local_env = procutil::ambient_env_sanitized();
+    let capture = build_capture(
+        &CaptureArgs {
+            workspace: &workspace,
+            repo: &repo,
+            pr: pr.number,
+            target,
+            target_revision: &target_revision,
+            env: &local_env,
+            deadline,
+        },
         log,
     )?;
-    let capture = read_json_bounded(
-        &capture_dir.join("capture.json"),
-        MAX_EVIDENCE_BYTES,
-        "capture.json",
-    )?;
+    let capture_dir = bundle.join("capture");
+    write_member(&capture_dir.join("capture.json"), &capture).map_err(LaneFail::unavailable)?;
     check_capture(&capture, &repo, pr.number, &target_revision, &target.head)?;
 
     let snapshot_path = bundle.join("snapshot/snapshot.json");
@@ -980,38 +1003,380 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String, u64)>) -> Result
     Ok(())
 }
 
+/// R78/WS-24: the review input the supervisor materialized under
+/// `input/review-source.json` must parse, digest to the request's
+/// declared `review_source.digest`, and bind the same wire `target`
+/// (which transitively binds `diff_digest`). An absent, stale, or
+/// foreign source makes the request invalid — `missing_required_input`.
+fn verify_review_source(
+    input_dir: &Path,
+    review_source: &workloop_core::worker_v2::ReviewSourceRef,
+    target: &DiffTarget,
+) -> Result<(), LaneFail> {
+    let bytes = read_bounded(
+        &input_dir.join("review-source.json"),
+        MAX_REVIEW_SOURCE_BYTES,
+    )
+    .map_err(|e| LaneFail::missing(format!("review source undeliverable: {e}")))?;
+    let source = workloop_core::worker_v2::ReviewSourceBody::parse(&bytes)
+        .map_err(|e| LaneFail::missing(format!("review source malformed: {e:?}")))?;
+    if source.wire_digest() != review_source.digest {
+        return Err(LaneFail::missing(
+            "review source digest mismatch — the materialized body is stale or foreign",
+        ));
+    }
+    let wire_target = serde_json::to_value(target)
+        .map_err(|e| LaneFail::unavailable(format!("target serialize: {e}")))?;
+    if source.target != wire_target {
+        return Err(LaneFail::missing(
+            "review source target mismatch — the materialized body binds a different target",
+        ));
+    }
+    Ok(())
+}
+
+/// One capture file member — the same names upstream `filesFromRaw`
+/// emits for `live-pr-capture` v1 (`status`/`additions`/`deletions`/
+/// `patch` all optional in the schema).
+struct CapturedFile {
+    path: String,
+    status: Option<String>,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    patch: Option<String>,
+}
+
+impl CapturedFile {
+    fn wire(&self) -> Value {
+        let mut f = json!({"path": self.path});
+        let m = f.as_object_mut().expect("path member is an object");
+        if let Some(s) = &self.status {
+            m.insert("status".into(), json!(s));
+        }
+        if let Some(a) = self.additions {
+            m.insert("additions".into(), json!(a));
+        }
+        if let Some(d) = self.deletions {
+            m.insert("deletions".into(), json!(d));
+        }
+        if let Some(p) = &self.patch {
+            m.insert("patch".into(), json!(p));
+        }
+        f
+    }
+
+    /// The risk-order key upstream uses for budget degrade: changed
+    /// lines descending.
+    fn changed_lines(&self) -> u64 {
+        self.additions.unwrap_or(0) + self.deletions.unwrap_or(0)
+    }
+}
+
+/// `git diff --numstat -z` → `(path, additions, deletions)` — `-`
+/// counts (binary) parse to `None`, and a rename record's empty path
+/// field is followed by old/new NUL-separated names where the new
+/// name is canonical.
+type NumStat = (String, Option<u64>, Option<u64>);
+
+fn parse_numstat_z(bytes: &[u8]) -> Result<Vec<NumStat>, String> {
+    let toks: Vec<&[u8]> = bytes.split(|b| *b == 0).filter(|t| !t.is_empty()).collect();
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let rec = String::from_utf8_lossy(toks[i]);
+        i += 1;
+        let mut parts = rec.splitn(3, '\t');
+        let adds = parts.next().unwrap_or("").parse::<u64>().ok();
+        let dels = parts.next().unwrap_or("").parse::<u64>().ok();
+        let mut path = parts.next().unwrap_or("").to_string();
+        if path.is_empty() {
+            i += 1; // old name — the new name is the canonical capture path
+            path = toks
+                .get(i)
+                .map(|t| String::from_utf8_lossy(t).into_owned())
+                .unwrap_or_default();
+            i += 1;
+        }
+        if path.is_empty() {
+            return Err("numstat record without a path".into());
+        }
+        out.push((path, adds, dels));
+    }
+    Ok(out)
+}
+
+/// `git diff --name-status -z` → `(new-path, status)` — a rename/copy
+/// record is `<code>`\0old\0new where the new name is canonical.
+fn parse_name_status_z(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let toks: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .filter(|t| !t.is_empty())
+        .map(|t| String::from_utf8_lossy(t).into_owned())
+        .collect();
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let status = toks[i].clone();
+        i += 1;
+        let path = match status.chars().next().unwrap_or('?') {
+            'R' | 'C' => {
+                i += 1; // old name — the new name is canonical
+                toks.get(i).cloned().unwrap_or_default()
+            }
+            _ => toks.get(i).cloned().unwrap_or_default(),
+        };
+        i += 1;
+        if path.is_empty() {
+            return Err("name-status record without a path".into());
+        }
+        out.push((path, status));
+    }
+    Ok(out)
+}
+
+/// The GitHub-status spelling the capture schema carries, from the
+/// `name-status` letter.
+fn status_name(letter: char) -> Option<String> {
+    match letter {
+        'A' => Some("added".into()),
+        'M' | 'T' => Some("modified".into()),
+        'D' => Some("removed".into()),
+        'R' => Some("renamed".into()),
+        'C' => Some("copied".into()),
+        _ => None,
+    }
+}
+
+/// Seconds-since-epoch → `YYYY-MM-DDTHH:MM:SSZ` — the `captured_at`
+/// member spelling (Howard Hinnant's civil-from-days).
+fn iso_utc(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let t = secs % 86400;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        t / 3600,
+        (t % 3600) / 60,
+        t % 60
+    )
+}
+
+/// Build the `live-pr-capture` v1 member from the sealed workspace
+/// checkout — the diff between the request's pinned `base` and `head`
+/// objects. No remote read happens here (R78/WS-24): review evidence
+/// that only exists remotely (threads, check runs) is named in
+/// `missing` rather than invented, the same honesty convention the
+/// upstream fetch path uses. The file-count bound fails closed; the
+/// patch-byte budget degrades stat-first, risk-ordered, mirroring
+/// upstream `filesFromRaw`.
+struct CaptureArgs<'a> {
+    workspace: &'a Path,
+    repo: &'a str,
+    pr: u64,
+    target: &'a DiffTarget,
+    target_revision: &'a str,
+    env: &'a [(String, String)],
+    deadline: Option<Instant>,
+}
+
+fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result<Value, LaneFail> {
+    let CaptureArgs {
+        workspace,
+        repo,
+        pr,
+        target,
+        target_revision,
+        env,
+        deadline,
+    } = args;
+    let ws = workspace.to_string_lossy().into_owned();
+    let argv0 = ["git".to_string()];
+    let mut git = |name: &str, args: &[&str]| {
+        let mut argv = vec![
+            "-C".into(),
+            ws.clone(),
+            "-c".into(),
+            "safe.directory=*".into(),
+        ];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        tool(name, &argv0, &argv, env, GIT_TIMEOUT, *deadline, log)
+    };
+
+    let name_status = git(
+        "git diff --name-status",
+        &["diff", "--name-status", "-z", &target.base, &target.head],
+    )?;
+    let numstat = git(
+        "git diff --numstat",
+        &["diff", "--numstat", "-z", &target.base, &target.head],
+    )?;
+    let listed = parse_name_status_z(&name_status.stdout)
+        .map_err(|e| LaneFail::unavailable(format!("git name-status: {e}")))?;
+    if listed.len() > CAPTURE_MAX_FILES {
+        return Err(LaneFail::missing(format!(
+            "the bound diff touches {} files, beyond the capture bound of {CAPTURE_MAX_FILES}",
+            listed.len()
+        )));
+    }
+    let stats: BTreeMap<String, (Option<u64>, Option<u64>)> = parse_numstat_z(&numstat.stdout)
+        .map_err(|e| LaneFail::unavailable(format!("git numstat: {e}")))?
+        .into_iter()
+        .map(|(p, a, d)| (p, (a, d)))
+        .collect();
+
+    let mut missing: Vec<String> = vec!["threads".into(), "ci".into()];
+    if listed.is_empty() {
+        missing.push("diff_empty".into());
+    }
+    let mut files: Vec<CapturedFile> = Vec::with_capacity(listed.len());
+    let mut total_patch_bytes = 0usize;
+    for (path, status) in &listed {
+        let (adds, dels) = stats.get(path).copied().unwrap_or((None, None));
+        let mut file = CapturedFile {
+            path: path.clone(),
+            status: status_name(status.chars().next().unwrap_or('?')),
+            additions: adds,
+            deletions: dels,
+            patch: None,
+        };
+        // Binary entries (no line counts) and any per-file hunk over
+        // the output cap carry no patch — evidence loss is named,
+        // never invented (upstream `diff_hunk:` convention).
+        if file.additions.is_some() || file.deletions.is_some() {
+            let out = git(
+                "git diff file",
+                &["diff", &target.base, &target.head, "--", path],
+            )?;
+            if out.stdout.len() >= OUT_CAP {
+                missing.push(format!("diff_hunk:{path}"));
+            } else {
+                let patch = String::from_utf8_lossy(&out.stdout).into_owned();
+                total_patch_bytes += patch.len();
+                file.patch = Some(patch);
+            }
+        } else {
+            missing.push(format!("diff_hunk:{path}"));
+        }
+        files.push(file);
+    }
+
+    // Patch-byte budget degrade — upstream `filesFromRaw` semantics:
+    // stats stay on every file; patch-bearing files are kept
+    // risk-first (changed lines descending, path ascending), the rest
+    // go stat-only, and the coverage marker records the degrade.
+    let mut coverage = Value::Null;
+    if total_patch_bytes > CAPTURE_MAX_PATCH_BYTES {
+        files.sort_by(|a, b| {
+            b.changed_lines()
+                .cmp(&a.changed_lines())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let mut reviewed_bytes = 0usize;
+        let mut reviewed_files = 0usize;
+        for f in &mut files {
+            let Some(p) = &f.patch else { continue };
+            if reviewed_bytes + p.len() <= CAPTURE_MAX_PATCH_BYTES {
+                reviewed_bytes += p.len();
+                reviewed_files += 1;
+            } else {
+                missing.push(format!("diff_hunk:{}", f.path));
+                f.patch = None;
+            }
+        }
+        coverage = json!({
+            "total_files": files.len(),
+            "reviewed_files": reviewed_files,
+            "total_patch_bytes": total_patch_bytes,
+            "reviewed_patch_bytes": reviewed_bytes,
+            "patch_percent": (reviewed_bytes * 100) / total_patch_bytes,
+        });
+    }
+
+    let captured_at = iso_utc(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+    let mut doc = json!({
+        "schema_version": 1,
+        "kind": "live-pr-capture",
+        "repo": repo,
+        "pr": pr,
+        "captured_at": captured_at,
+        "pull_request": {
+            "base_sha": target_revision,
+            "head_sha": target.head,
+            "head_pinned": true,
+        },
+        "files": files.iter().map(CapturedFile::wire).collect::<Vec<_>>(),
+        "threads": [],
+        "missing": missing,
+    });
+    if !coverage.is_null() {
+        doc["coverage"] = coverage;
+    }
+    log.note(format!(
+        "capture: {} files, {} patch bytes from the sealed workspace diff",
+        files.len(),
+        total_patch_bytes
+    ));
+    Ok(doc)
+}
+
+/// Map arbitrary text onto the cwctl ident grammar
+/// `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` — bytes outside the set become
+/// `-`, leading non-alphanumerics drop so the emitted id always opens
+/// with an alphanumeric, and `fallback` covers an all-invalid input.
+fn sanitize_ident(text: &str, max: usize, fallback: &str) -> String {
+    let mut out = String::with_capacity(max.min(text.len()));
+    for c in text.chars() {
+        let c = if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            c
+        } else {
+            '-'
+        };
+        if out.is_empty() && !c.is_ascii_alphanumeric() {
+            continue;
+        }
+        out.push(c);
+        if out.len() >= max {
+            break;
+        }
+    }
+    if out.is_empty() { fallback.into() } else { out }
+}
+
 /// `<repo-slug>-cloud-pr-<N>` — the pilot job-id convention, bounded to
-/// the cwctl ident grammar.
+/// the cwctl ident grammar (jobs cap at 60 chars).
 fn job_id_for(repo: &str, pr: u64) -> String {
     let suffix = format!("-cloud-pr-{pr}");
-    let slug: String = repo
-        .replace('/', "-")
-        .chars()
-        .take(63usize.saturating_sub(suffix.len()))
-        .collect();
+    let slug = sanitize_ident(
+        &repo.replace('/', "-"),
+        60usize.saturating_sub(suffix.len()),
+        "repo",
+    );
     format!("{slug}{suffix}")
 }
 
 /// A cwctl-ident run id derived from the invocation: deterministic per
 /// dispatch, unique across re-mints via the request-id digest tail.
 fn run_id_for(request: &WorkerRequestV2) -> String {
-    let clean: String = request
-        .invocation_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let clean = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
     let digest =
         workloop_core::domain::sha256_hex("cloud-run-id-v1", request.request_id.as_bytes());
-    let suffix = &digest[..8];
-    let head: String = clean.chars().take(63usize.saturating_sub(9)).collect();
-    format!("{head}-{suffix}")
+    let head = sanitize_ident(&request.invocation_id, 63usize.saturating_sub(9), "inv");
+    format!("{head}-{}", &digest[..8])
 }
 
 /// `cwctl review-pilot <sub>` with the lane env; a non-zero exit is
@@ -1715,5 +2080,118 @@ mod tests {
         assert_eq!(cloud["timeout_seconds"], 600);
         assert_eq!(cloud["judge"]["max_steps"], 50); // from budget.max_turns
         assert_eq!(cloud["judge"]["verdict_reserve_seconds"], 24);
+    }
+
+    #[test]
+    fn sealed_review_source_must_digest_and_bind_the_target() {
+        use workloop_core::worker_v2::{ReviewSourceBody, ReviewSourceRef};
+        let dir = tmpdir("source-verify");
+        let input = dir.join("input");
+        fs::create_dir_all(&input).unwrap();
+        let target = DiffTarget {
+            change: "PR_kw".into(),
+            base: "a".repeat(40),
+            head: "b".repeat(40),
+            diff_digest: "c".repeat(64),
+            target_revision: Some("d".repeat(40)),
+        };
+        let wire_target = serde_json::to_value(&target).unwrap();
+        let body = ReviewSourceBody::new("w-1", wire_target.clone(), None);
+        fs::write(
+            input.join("review-source.json"),
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let ref_ok = ReviewSourceRef {
+            source: "review-source".into(),
+            bytes: 0,
+            digest: body.wire_digest(),
+            source_revision: "rev-1".into(),
+        };
+        verify_review_source(&input, &ref_ok, &target).unwrap();
+
+        // a foreign or stale body — different content, declared digest
+        // unchanged — is refused
+        let tampered = ReviewSourceBody::new("w-1", json!({"other": "target"}), None);
+        fs::write(
+            input.join("review-source.json"),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
+        let err = verify_review_source(&input, &ref_ok, &target).unwrap_err();
+        assert_eq!(err.status, "unavailable");
+        assert_eq!(err.reason, "missing_required_input");
+
+        // same body but the request binds a different target — refused
+        let mut moved = target.clone();
+        moved.head = "e".repeat(40);
+        assert!(verify_review_source(&input, &ref_ok, &moved).is_err());
+
+        // an absent source is refused, never treated as optional
+        let _ = fs::remove_file(input.join("review-source.json"));
+        assert!(verify_review_source(&input, &ref_ok, &target).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numstat_and_name_status_parse_z_records() {
+        // modified + added + binary + rename records
+        let numstat = b"12\t3\tsrc/a.rs\0-\t-\timg.png\x004\t1\t\0old.rs\0new.rs\0";
+        let parsed = parse_numstat_z(numstat).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("src/a.rs".to_string(), Some(12), Some(3)),
+                ("img.png".to_string(), None, None),
+                ("new.rs".to_string(), Some(4), Some(1)),
+            ]
+        );
+        let name_status = b"M\0src/a.rs\0A\0img.png\0R100\0old.rs\0new.rs\0";
+        let parsed = parse_name_status_z(name_status).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("src/a.rs".to_string(), "M".to_string()),
+                ("img.png".to_string(), "A".to_string()),
+                ("new.rs".to_string(), "R100".to_string()),
+            ]
+        );
+        // a truncated rename record is a typed failure, not a panic
+        assert!(parse_name_status_z(b"R100\0old.rs\0").is_err());
+        assert!(parse_numstat_z(b"1\t2\t").is_err());
+    }
+
+    #[test]
+    fn iso_utc_renders_the_capture_timestamp() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso_utc(951_827_999), "2000-02-29T12:39:59Z");
+    }
+
+    #[test]
+    fn emitted_ids_satisfy_the_cwctl_grammar() {
+        let valid = |id: &str, max: usize| {
+            id.len() <= max
+                && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        // leading non-alphanumeric and out-of-set bytes are cleaned
+        assert!(valid(&job_id_for("../.weird repo!!", 644), 60));
+        assert!(valid(&job_id_for("x", 1), 60));
+        let long = job_id_for(&format!("{}/{}", "o".repeat(60), "r".repeat(60)), 1);
+        assert!(valid(&long, 60) && long.ends_with("-cloud-pr-1"));
+        // run ids: all-symbol invocation ids still emit an alnum head
+        let req_bytes = {
+            let mut t = crate::tests::review_task();
+            t["kind"] = json!("code_review");
+            crate::tests::request_json("review", t)
+        };
+        let mut req = WorkerRequestV2::parse(&req_bytes).unwrap();
+        req.invocation_id = "-._/!!".into();
+        let run = run_id_for(&req);
+        assert!(valid(&run, 63));
+        assert_eq!(&run[..3], "inv");
     }
 }

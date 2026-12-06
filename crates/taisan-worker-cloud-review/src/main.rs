@@ -51,7 +51,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::exit,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -342,7 +342,13 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
     fs::create_dir_all(out_dir).map_err(|e| format!("create out dir: {e}"))?;
 
     match &request.task {
-        TaskBody::CodeReview { .. } => lane::run_review(cfg, &request, out_dir),
+        TaskBody::CodeReview { .. } => {
+            let input_dir = request_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("input");
+            lane::run_review(cfg, &request, &input_dir, out_dir)
+        }
         _ => run_delegate(cfg, &request, request_path, out_dir),
     }
 }
@@ -372,7 +378,11 @@ fn run_delegate(
         return Ok(0);
     }
     let env = procutil::ambient_env_sanitized();
-    let deadline = unix_deadline(request.budget.deadline_unix_seconds);
+    let deadline = request_deadline(
+        request.budget.deadline_unix_seconds,
+        request.budget.max_runtime_seconds,
+        Instant::now(),
+    );
     let outcome = procutil::run_with_env_deadline(
         &cfg.delegate,
         &[
@@ -438,6 +448,22 @@ pub(crate) fn unix_deadline(deadline_unix_seconds: i64) -> Option<std::time::Ins
         return Some(std::time::Instant::now());
     }
     std::time::Instant::now().checked_add(Duration::from_secs(secs as u64))
+}
+
+/// The effective request deadline: the tighter of the absolute
+/// `deadline_unix_seconds` and `started + max_runtime_seconds` — the
+/// same shape the reference adapter computes, so a runtime-budgeted
+/// request never outruns its declared runtime on either lane.
+pub(crate) fn request_deadline(
+    deadline_unix_seconds: i64,
+    max_runtime_seconds: u64,
+    started: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let by_runtime = started.checked_add(Duration::from_secs(max_runtime_seconds));
+    match (unix_deadline(deadline_unix_seconds), by_runtime) {
+        (Some(abs), Some(rt)) => Some(abs.min(rt)),
+        (d, None) | (None, d) => d,
+    }
 }
 
 /// Provider bindings (`taisan.worker.bindings/1`) plus the adapter-owned
@@ -746,5 +772,24 @@ mod tests {
         cfg.cwctl = "definitely-not-cwctl".into();
         assert!(build_declaration(&cfg).is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn request_deadline_is_the_tighter_of_absolute_and_runtime() {
+        let started = Instant::now();
+        // absolute deadline far out, runtime budget small → runtime wins
+        let d = request_deadline(4_000_000_000, 60, started).unwrap();
+        assert!(d <= started + Duration::from_secs(61));
+        assert!(d > started + Duration::from_secs(55));
+        // absolute deadline sooner → absolute wins
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let d = request_deadline(now_unix + 10, 3600, started).unwrap();
+        assert!(d <= started + Duration::from_secs(11));
+        // a spent deadline yields now, never a negative duration
+        let d = request_deadline(1, 3600, started).unwrap();
+        assert!(d <= Instant::now());
     }
 }
