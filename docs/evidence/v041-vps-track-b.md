@@ -147,3 +147,177 @@ classification observed within ~10min (runtime bound is 6h). Operator remedy:
 reports (e-28) DO advance (`waiting/ci` on PR signals). Worth a look whether a
 `failed`/`unavailable` worker report should terminate or retry the invocation
 instead of parking — possible coordinator-side follow-up issue.
+
+---
+
+## Run log — 2026-12-06 (continued): rui ingest against the live v0.4 store
+
+Runbook item "rui ingest — v0.4 store への rui sync 未実施" (G3) —
+executed this session. **Result: FAIL — a contract-strictness divergence
+between the producer and rui 0.1.0's wire validator, recorded verbatim
+below.** Nothing was committed to the rui index; the coordinator store
+was untouched (all access read-only, as the `taisan` user, so no
+root-owned WAL/journal could be left beside the store).
+
+### Binary surface
+
+- `evidence export` is exposed by `/opt/taisan/current/bin/taisan`
+  (`current -> v0.4.0`, the v0.4.1-candidate dist redeployed Dec 5).
+  `taisan` has no `--version` flag; the export surface itself
+  (`taisan evidence export --help`, and a live `--limit 2` probe below)
+  confirms the candidate.
+- `/opt/taisan/bin/` (the legacy dir named in the runbook example)
+  contains **no `taisan-cli`** — `fixture-worker-diff`,
+  `mint-review-token`, `public-issue-selector`, `rui` (= `rui 0.1.0`),
+  `taisan` (stale v0.3.0), `workloop-fixture-worker`. The runbook's
+  `--bin /opt/taisan/bin/taisan-cli` and `--config
+  /home/taisan/config/coordinator.toml` paths both do not exist on this
+  host.
+- rui adapter invocation shape (`/home/taisan/src/rui/src/source.rs`,
+  `ProcessSource::call`): `<bin> --config <config> evidence export
+  --limit N [--after A | --cursor C]`, plus `evidence artifact --id I
+  --sha256 D --output P` per `available` descriptor. Consequences
+  confirmed against the deployed CLI:
+  - `--config` is the taisan **JSON installation config**
+    (`workloop.config.json`), not the TOML profile — the coordinator ops
+    convention `taisan --db <db> --config workloop.config.json` applies.
+  - rui never passes `--db`; the spawned `taisan` resolves the default
+    `workloop.db` relative to rui's **working directory** ⇒ `rui sync`
+    must be run with cwd `/home/taisan` (the store's directory).
+- Probe (cwd `/home/taisan`, user `taisan`): `taisan --config
+  /home/taisan/workloop.config.json evidence export --limit 2` →
+  `status: accepted`, `command.actor: "human:actor-shimpeiws-vps"`,
+  `snapshot_seq 9974`, `installation_id
+  store-6fd56751-d931-4af1-a4f8-1b6a2254c80c`, `store_epoch
+  epoch-1869be2e-d198-4723-99f5-85aad3b478f9`.
+
+### Setup and sync attempt
+
+- `rui init --home /home/taisan/rui` → `answered` (home layout created).
+- `rui source add taisan --home /home/taisan/rui --id taisan --bin
+  /opt/taisan/current/bin/taisan --config
+  /home/taisan/workloop.config.json` → `answered`; registration recorded
+  in `/home/taisan/rui/config.toml`.
+- `rui sync --home /home/taisan/rui --source taisan` (cwd `/home/taisan`,
+  user `taisan`): **exit 2**, stdout empty, stderr verbatim:
+
+  ```
+  error: source response failed wire validation: InvalidField
+  ```
+
+- Staging retained six raw page receipts under
+  `/home/taisan/rui/staging/1796533581750-1383480-0/pages/0000..0005.json`:
+  all `status: accepted`, one snapshot `ev-snap-b642a5568e49276d` at
+  `snapshot_seq 9974`, `retained_from_seq 1`, `after_seq null`,
+  entities+links per page 100/100/100/100/100/95 (595 records total);
+  page 0005 is terminal (`checkpoint` set, `next_cursor` null). The
+  `receipts/` dir is empty ⇒ every per-page fetch passed
+  `decode_and_validate_export` and was staged; the abort landed in the
+  post-fetch batch check (`sync.rs` → `protocol::validate_page_sequence`
+  → `classify_validation`), before `promote_pages`, artifact fetch, and
+  commit.
+- `rui status --home /home/taisan/rui --source taisan` after the failure
+  (verbatim, abridged): `"synced": false`, `"checkpoint": null`,
+  `"coverage": {"rows": []}`, warning `"committed index has content but
+  no source state — checkpoint unavailable"`. No `item_count` exists —
+  nothing was ingested.
+
+### Failing rule — revision-gap vs emitted-record contradiction
+
+The whole export contains exactly two declared gaps, both on page 0004,
+both scoped to `finding:occ-round-29293cbe-5787-4c3f-b0e2-714ae783361f-000000`
+revision `r1` (verbatim):
+
+```json
+[
+  {
+    "code": "not_recorded",
+    "evidence_class": "body",
+    "reason": "the sealed occurrence records no severity classification",
+    "scope": {"kind": "revision", "record": {"revision": "r1", "source_id": "finding:occ-round-29293cbe-5787-4c3f-b0e2-714ae783361f-000000"}}
+  },
+  {
+    "code": "not_recorded",
+    "evidence_class": "relation",
+    "reason": "no invariant binding is recorded for finding occurrences; a finding_violates_invariant link is never inferred",
+    "scope": {"kind": "revision", "record": {"revision": "r1", "source_id": "finding:occ-round-29293cbe-5787-4c3f-b0e2-714ae783361f-000000"}}
+  }
+]
+```
+
+The same page emits that exact revision as a `finding_occurrence` entity
+whose `payload.body` is non-null (`"finding(fixture): unversioned marker
+file — content is a raw timestamp and cannot be reviewed for intent; pin
+it to a deterministic value"`), `category: null`, `invariants: []`,
+`work_id: w-23`.
+
+- rui 0.1.0 (`/home/taisan/src/rui/src/protocol/validate.rs`
+  `validate_page_sequence`): a revision-scope gap on an **emitted**
+  record is valid only when the gap's class equals
+  `absent_evidence_class(body)`, which yields `body` (finding
+  `payload.body` null) or `intent` (work `intent` null) — `relation`
+  never qualifies. The emitted r1 lacks neither → `require(... ==
+  Some(class), InvalidField)` fails → the sequence is rejected.
+- Producer (`crates/workloop-store/src/evidence.rs` `finding_gaps`):
+  deliberately declares, on each finding's `r1`, a `body`-class gap when
+  severity is unrecorded ("the sealed occurrence records no severity
+  classification") and an unconditional `relation`-class gap ("no
+  invariant binding is recorded for finding occurrences; a
+  finding_violates_invariant link is never inferred") — declared
+  coverage, not absent-field gaps.
+- The repo's own frozen semantic validator
+  (`crates/workloop-evidence-protocol/src/validate.rs`) only *requires*
+  the mandatory gap when the field is absent (`MissingEvidenceGap`) and
+  treats `relation`-class revision gaps as unresolved-endpoint markers —
+  it does **not** reject extra declared gaps on emitted revisions, so
+  this export passes the in-repo contract check.
+- Net effect: any export containing at least one finding occurrence is
+  un-ingestible by rui 0.1.0 — the store's single finding occurrence
+  (w-23's sealed review) aborts every full export. Which side owns the
+  fix is a contract-reading question for the owner: the producer emits
+  gaps the freeze does not require (and `body` arguably misnames a
+  `category` absence; `relation` gaps are contractually for missing
+  endpoints, of which an empty `invariants` list has none), while rui
+  enforces a contrapositive the in-repo validator does not. Recorded as
+  a real interop defect, not a missing prerequisite — no fix attempted
+  per task constraints.
+
+### Item counts — exported wire vs store
+
+The wire (6 accepted pages, never committed to the index):
+
+| Entity | revisions | distinct ids |
+|---|---|---|
+| work | 118 | 28 (w-1..w-28) |
+| execution | 239 | 28 (e-1..e-28) |
+| invocation | 93 | 33 (inv-1..inv-34, **inv-29 absent**) |
+| review_round | 11 | — |
+| repair_attempt | 4 | — |
+| outcome | 27 | — |
+| finding_occurrence | 2 | 1 |
+| links | 101 | — |
+| artifact descriptors | 479 entries | 477 distinct `event:N` ids |
+
+Store reconciliation: `taisan work-list` = 28 works — matches the
+export's 28 distinct work_ids.
+
+Identity spot-checks (export ↔ store/`work-list`):
+
+- e-28 (w-28, the Pi-custody execution): highest exported revision `r14`
+  state `pending`; store shows w-28 `phase: paused` (parked
+  `waiting/ci`, a non-terminal state ⇒ `pending` in the export state
+  space). inv-33/inv-34 exported `pending r1 → passed r2` — consistent
+  with the run log (coding collected, invariant_check completed).
+- e-23 (w-23): terminal exported revision `r26` `passed`; store shows
+  `outcome.state: succeeded` at `recorded_seq 9222`.
+- `execution_has_invocation` links: e-28 → inv-33, inv-34; e-23 →
+  inv-24..inv-28; e-24 has **no** invocation link and only `pending`
+  revisions — consistent with inv-29's absence from the export (id
+  plausibly allocated to a never-launched invocation), recorded as an
+  observation; the store's raw records were not enumerated further.
+
+Disposition: the rui ingest item is **EXERCISED and FAILING** — the
+read-only export surface works end-to-end over the real store (6 pages,
+595 records, 477 artifact descriptors), and the abort is a specified,
+reproducible contract failure at rui's batch validator, not an
+environmental or missing-prereq failure.
