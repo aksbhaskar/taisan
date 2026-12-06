@@ -67,6 +67,16 @@ mod report;
 use lane::CloudConfig;
 
 const SANDBOX_RUNTIME_AUTH: &str = "/taisan/runtime-auth";
+/// The delegate's own credential path — distinct from the cloud
+/// lane's staged file. An endpoint binds ONE `credential_ref` for
+/// every role (worker-protocol.md §Credential delivery): on a
+/// cloud-cred-bound endpoint `/taisan/runtime-auth` holds the lane's
+/// KEY=VALUE env file, and a delegate reading it as its model
+/// credential would send cloud secrets to the model API. The
+/// delegate is therefore pointed at a path the cloud lane never
+/// writes; operators serving coding roles stage the delegate's
+/// credential there (or name it with --delegate-runtime-auth).
+const SANDBOX_DELEGATE_RUNTIME_AUTH: &str = "/taisan/delegate-runtime-auth";
 const SANDBOX_PROVIDER_CONFIG: &str = "/taisan/provider-config";
 /// Bytes the request body itself may occupy — requests are small; a
 /// corrupt giant file fails fast instead of being parsed.
@@ -77,7 +87,8 @@ const PROBE_SECONDS: u64 = 10;
 const USAGE: &str = "taisan-worker-cloud-review [--runtime-auth <path>] \
 [--provider-config <path>] [--cwctl <argv0>] [--coding-worker <argv0>] \
 [--coding-worker-arg <arg>]... [--gh <argv0>] [--delegate <arg>]... \
-[--bind <path>]... <describe | run --request <path> --out <dir> | --version>";
+[--bind <path>]... [--delegate-runtime-auth <path>] \
+<describe | run --request <path> --out <dir> | --version>";
 
 /// The closed, fail-closed invocation flags. Everything not listed is
 /// rejected — a mistyped flag must never silently reshape the launch.
@@ -85,6 +96,9 @@ const USAGE: &str = "taisan-worker-cloud-review [--runtime-auth <path>] \
 /// extra-binds; the shim intentionally never opens them itself.
 pub(crate) struct Config {
     pub(crate) runtime_auth: PathBuf,
+    /// The delegate's own credential path — never `runtime_auth` (the
+    /// cloud lane's staged file); see SANDBOX_DELEGATE_RUNTIME_AUTH.
+    pub(crate) delegate_runtime_auth: PathBuf,
     pub(crate) provider_config: PathBuf,
     pub(crate) cwctl: String,
     pub(crate) coding_worker: Vec<String>,
@@ -96,6 +110,7 @@ pub(crate) struct Config {
 fn parse_args(args: &[String]) -> Result<(Config, Vec<String>), String> {
     let mut cfg = Config {
         runtime_auth: PathBuf::from(SANDBOX_RUNTIME_AUTH),
+        delegate_runtime_auth: PathBuf::from(SANDBOX_DELEGATE_RUNTIME_AUTH),
         provider_config: PathBuf::from(SANDBOX_PROVIDER_CONFIG),
         cwctl: "cwctl".into(),
         coding_worker: vec!["coding-worker".into()],
@@ -112,6 +127,7 @@ fn parse_args(args: &[String]) -> Result<(Config, Vec<String>), String> {
         };
         match args[i].as_str() {
             "--runtime-auth" => cfg.runtime_auth = PathBuf::from(value(i)?),
+            "--delegate-runtime-auth" => cfg.delegate_runtime_auth = PathBuf::from(value(i)?),
             "--provider-config" => cfg.provider_config = PathBuf::from(value(i)?),
             "--cwctl" => cfg.cwctl = value(i)?.clone(),
             "--gh" => cfg.gh = value(i)?.clone(),
@@ -408,10 +424,14 @@ fn run_delegate(
 // shared helpers
 // ----------------------------------------------------------------------
 
-/// The delegate's argv tail — `run` plus the request/out paths, and
-/// the configured staging paths when a launch overrode the /taisan/
-/// defaults so the delegate does not silently fall back to defaults
-/// the supervisor never intended.
+/// The delegate's argv tail — `run` plus the request/out paths, the
+/// delegate's own credential path, and `--provider-config` when a
+/// launch overrode the /taisan/ default so the delegate does not
+/// silently fall back to defaults the supervisor never intended.
+/// `cfg.runtime_auth` — the cloud lane's staged file — is NEVER
+/// forwarded: the delegate must not consume it as its model
+/// credential, so it is pointed at `delegate_runtime_auth` even at
+/// the default (its own default would resolve to the cloud file).
 fn delegate_tail(cfg: &Config, request_path: &Path, out_dir: &Path) -> Vec<String> {
     let mut tail = vec![
         "run".into(),
@@ -419,11 +439,9 @@ fn delegate_tail(cfg: &Config, request_path: &Path, out_dir: &Path) -> Vec<Strin
         request_path.to_string_lossy().into_owned(),
         "--out".into(),
         out_dir.to_string_lossy().into_owned(),
+        "--runtime-auth".into(),
+        cfg.delegate_runtime_auth.to_string_lossy().into_owned(),
     ];
-    if cfg.runtime_auth != Path::new(SANDBOX_RUNTIME_AUTH) {
-        tail.push("--runtime-auth".into());
-        tail.push(cfg.runtime_auth.to_string_lossy().into_owned());
-    }
     if cfg.provider_config != Path::new(SANDBOX_PROVIDER_CONFIG) {
         tail.push("--provider-config".into());
         tail.push(cfg.provider_config.to_string_lossy().into_owned());
@@ -615,6 +633,7 @@ mod tests {
     pub(crate) fn test_cfg(tmp: &Path) -> Config {
         Config {
             runtime_auth: tmp.join("no-auth"),
+            delegate_runtime_auth: tmp.join("no-delegate-auth"),
             provider_config: tmp.join("no-bindings"),
             cwctl: "definitely-not-cwctl".into(),
             coding_worker: vec!["definitely-not-coding-worker".into()],
@@ -829,22 +848,43 @@ mod tests {
         assert!(d <= Instant::now());
     }
 
+    /// FIND-037: the delegate's credential path is its own — the cloud
+    /// lane's staged file (`cfg.runtime_auth`) never reaches the
+    /// delegate's `--runtime-auth`, so cloud secrets cannot ride a
+    /// coding role into the model API.
     #[test]
-    fn delegate_tail_forwards_overridden_staging_paths() {
+    fn delegate_tail_never_forwards_the_cloud_lane_credential() {
         let tmp = env::temp_dir().join(format!("cr-tail-{}", std::process::id()));
         let mut cfg = test_cfg(&tmp);
         cfg.runtime_auth = PathBuf::from(SANDBOX_RUNTIME_AUTH);
+        cfg.delegate_runtime_auth = PathBuf::from(SANDBOX_DELEGATE_RUNTIME_AUTH);
         cfg.provider_config = PathBuf::from(SANDBOX_PROVIDER_CONFIG);
-        // Defaults ride the delegate's own defaults — nothing extra.
+        // The delegate always gets its own (default-absent) auth path
+        // — left at default it would resolve to the cloud file.
         assert_eq!(
             delegate_tail(&cfg, Path::new("/r"), Path::new("/o")),
-            args(&["run", "--request", "/r", "--out", "/o"])
+            args(&[
+                "run",
+                "--request",
+                "/r",
+                "--out",
+                "/o",
+                "--runtime-auth",
+                "/taisan/delegate-runtime-auth",
+            ])
         );
-        // Overridden staging paths are forwarded, never dropped.
-        cfg.runtime_auth = PathBuf::from("/x/auth");
+        // Even when the lane's own path is overridden, the delegate's
+        // credential path is the delegate flag's value, never the
+        // lane file; an overridden provider config forwards too.
+        cfg.runtime_auth = PathBuf::from("/x/cloud-auth");
+        cfg.delegate_runtime_auth = PathBuf::from("/x/delegate-auth");
         cfg.provider_config = PathBuf::from("/x/bindings.json");
         let t = delegate_tail(&cfg, Path::new("/r"), Path::new("/o"));
-        assert!(t.windows(2).any(|w| w == ["--runtime-auth", "/x/auth"]));
+        assert!(
+            t.windows(2)
+                .any(|w| w == ["--runtime-auth", "/x/delegate-auth"])
+        );
+        assert!(!t.iter().any(|a| a == "/x/cloud-auth"));
         assert!(
             t.windows(2)
                 .any(|w| w == ["--provider-config", "/x/bindings.json"])

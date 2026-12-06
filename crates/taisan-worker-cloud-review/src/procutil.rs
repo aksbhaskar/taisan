@@ -273,10 +273,14 @@ fn kill_tree(child: &mut Child) {
         let until = Instant::now() + KILL_GRACE;
         while Instant::now() < until {
             if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+                break;
             }
             thread::sleep(POLL);
         }
+        // Escalate on the process GROUP unconditionally: a descendant
+        // that ignored SIGTERM outlives the direct child's exit and
+        // would keep writing out/ — ESRCH on an already-gone group is
+        // fine (the command-provider group-kill rule).
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
@@ -358,6 +362,48 @@ mod tests {
         assert!(!text.contains("CW_REVIEW_GH_FUTURE"));
         // And the sanitized base still carries PATH so tools resolve.
         assert!(text.contains("PATH="));
+    }
+
+    /// FIND-040: a process-group member that ignores SIGTERM is
+    /// SIGKILLed even when the direct child reaps early — otherwise it
+    /// outlives the shim and keeps writing.
+    #[cfg(unix)]
+    #[test]
+    fn kill_escalates_to_the_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("proc-grp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("grandchild.pid");
+        // inner: ignores TERM, records its pid, sleeps forever
+        let inner = dir.join("inner.sh");
+        std::fs::write(
+            &inner,
+            format!(
+                "trap '' TERM\necho $$ > {}\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        // outer: spawns the inner in the same group and waits on TERM
+        let outer = dir.join("outer.sh");
+        std::fs::write(&outer, format!("sh {} &\nwait\n", inner.display())).unwrap();
+        let out = run(
+            &["sh".to_string(), outer.to_string_lossy().into_owned()],
+            &[],
+            &[],
+            Duration::from_secs(1),
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(out.timed_out);
+        // The grandchild ignored TERM but the group escalated to KILL.
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("grandchild wrote its pid before the deadline")
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, -1, "grandchild {pid} must not survive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// FIND-003: a child writing past out_cap must drain to EOF, never

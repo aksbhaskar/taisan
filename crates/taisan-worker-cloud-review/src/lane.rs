@@ -91,7 +91,16 @@ impl LaneFail {
     }
 }
 
-/// Classify a failed `cwctl` outcome against the request deadline.
+/// Classify a failed `cwctl submit` on its typed outcome vocabulary
+/// (infra repo `cloud_ops.rs::SubmitOutcome`), never a loose
+/// substring: `dispatch refused:` is a remote admission refusal and
+/// `review capacity full:` is a full review slot — both persist a
+/// resubmittable failed record. Transport noise like curl's
+/// "Connection refused" matches neither and stays provider-unavailable.
+fn submit_is_refusal(tail_lower: &str) -> bool {
+    tail_lower.contains("dispatch refused:") || tail_lower.contains("review capacity full:")
+}
+
 /// The call's wall clock was capped at `min(tool bound, remaining
 /// deadline)`, so `timed_out` is `deadline_reached` only when the
 /// request budget is actually spent — a spent *call* bound is the
@@ -580,7 +589,9 @@ fn review_inner(
             "--out".into(),
             snapshot_path.to_string_lossy().into_owned(),
         ],
-        &gh_env,
+        // A pure local transform of the already-built capture —
+        // least privilege means no GH_TOKEN on the Node child.
+        &local_env,
         SNAPSHOT_TIMEOUT,
         deadline,
         log,
@@ -644,8 +655,7 @@ fn review_inner(
         "submit",
     );
     if let Err(out) = submit {
-        let tail = out.tail(2048).to_lowercase();
-        if tail.contains("refused") || tail.contains("capacity full") || tail.contains("conflict") {
+        if submit_is_refusal(&out.tail(2048).to_lowercase()) {
             return Err(LaneFail::refused(format!(
                 "submit refused: {}",
                 out.status_text()
@@ -1615,7 +1625,10 @@ fn parse_remote_state(text: &str) -> Option<String> {
 fn read_json_bounded(path: &Path, cap: u64, name: &str) -> Result<Value, LaneFail> {
     let bytes =
         read_bounded(path, cap).map_err(|e| LaneFail::unavailable(format!("{name}: {e}")))?;
-    serde_json::from_slice(&bytes).map_err(|e| LaneFail::unavailable(format!("{name}: parse {e}")))
+    // Remote-produced evidence parses under the same rule as the
+    // bindings loader: duplicate member names refuse at every depth —
+    // a duplicate-key verdict must never last-win a different result.
+    parse_unique_members(&bytes).map_err(|e| LaneFail::unavailable(format!("{name}: parse {e}")))
 }
 
 fn rfc3339_now() -> String {
@@ -2007,6 +2020,41 @@ mod tests {
         let a = diff_file_args("b", "h", ":(exclude)*");
         assert_eq!(a[0], "--literal-pathspecs");
         assert_eq!(&a[4..], ["--", ":(exclude)*"]);
+    }
+
+    /// FIND-039: submit refusal classification keys on cwctl's typed
+    /// outcome vocabulary — transport noise naming "refused" in
+    /// another sentence stays provider-unavailable.
+    #[test]
+    fn submit_refusal_keys_on_the_typed_vocabulary() {
+        assert!(submit_is_refusal(
+            "dispatch refused: policy (failed record persisted for j/r)"
+        ));
+        assert!(submit_is_refusal("review capacity full: j/r holds a slot"));
+        for noise in [
+            "curl: (7) failed to connect: connection refused",
+            "gcloud: the request was refused by the network",
+            "dispatch outcome uncertain (timeout); reconcile j/r",
+        ] {
+            assert!(!submit_is_refusal(noise));
+        }
+    }
+
+    /// FIND-041: worker-produced JSON parses under the duplicate-key
+    /// rule — a duplicate member never last-wins a different result.
+    #[test]
+    fn read_json_bounded_refuses_duplicate_members() {
+        let dir = tmpdir("dupjson");
+        let p = dir.join("verdict.json");
+        fs::write(
+            &p,
+            br#"{"result":"failed","result":"completed","findings":[]}"#,
+        )
+        .unwrap();
+        assert!(read_json_bounded(&p, 1024, "verdict").is_err());
+        fs::write(&p, br#"{"result":"completed","findings":[]}"#).unwrap();
+        assert!(read_json_bounded(&p, 1024, "verdict").is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Shadow-review R2-F1: a cwctl call hitting only its own bound is

@@ -210,8 +210,17 @@ Alternatively `GOOGLE_APPLICATION_CREDENTIALS=<path>` names a
 pre-staged SA key file (add its path as a `--bind` hint so the mount
 plan binds it). The shim writes the inline JSON to a mode-0600 scratch
 file and sets `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` only on `cwctl`'s
-environment; `GH_TOKEN` reaches only `gh`/`coding-worker` children; the
-delegate child receives neither (INV-001). `gcloud` builds lacking
+environment; `GH_TOKEN` reaches only `gh` children (the `shadow
+snapshot` transform is pure-local and runs on the sanitized ambient);
+the delegate child receives neither — and it never consumes
+`/taisan/runtime-auth` either: one `credential_ref` serves every role
+on the endpoint, so that file is cloud-lane material, not a delegate
+credential. The delegate is pointed at its own
+`--delegate-runtime-auth` path (default `/taisan/delegate-runtime-auth`,
+absent unless the operator stages a distinct credential file there);
+a coding role on a cloud-cred-bound endpoint therefore fails
+credential-missing rather than leaking the lane's secrets into its
+model API call (INV-001). `gcloud` builds lacking
 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` need the `CLOUDSDK_CONFIG`
 fallback instead: stage a **pre-activated** gcloud config dir (one
 `gcloud auth activate-service-account` was run into on the operator
