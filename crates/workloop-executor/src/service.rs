@@ -12,10 +12,12 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use workloop_core::executor::{
-    ClockMeasurement, EnvelopeError, ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1,
-    ExecutorReceiptV1, OperationKind, endpoint_identity_digest, launch_config_digest,
+    ClockMeasurement, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1, ExecutorHelloReplyV1,
+    ExecutorHelloV1, ExecutorReceiptV1, ExecutorTransferV1, OperationKind,
+    endpoint_identity_digest, launch_config_digest,
 };
 use workloop_core::ports::ProcessControlPort;
+use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError, TransferStore};
 
 use crate::auth::{CredentialAck, CredentialDelivery};
 use crate::channel::{self, FrameClass, SessionError};
@@ -26,13 +28,17 @@ use crate::runner::{
 use crate::state::{AckTombstone, EndpointState, OpRecord, RequestRecord, StopIntent, StopProof};
 
 /// Capabilities the endpoint always declares — each one is enforced
-/// by code in this crate, never merely claimed.
+/// by code in this crate, never merely claimed. `chunked_prepare` is
+/// the contract §6 input transfer inside `prepare` operations: the
+/// receiving `TransferStore` is always provisioned, so the capability
+/// is honest on every profile.
 const BASE_CAPABILITIES: &[&str] = &[
     "bounded_transfer",
     "process_control",
     "runtime_deadline",
     "bounded_output",
     "bounded_storage",
+    "chunked_prepare",
 ];
 
 /// Capabilities declared only when the configured profile carries a
@@ -63,12 +69,32 @@ const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
 /// at prepare.
 const WORKER_EGRESS_CAPABILITIES: &[&str] = &["worker_model_egress"];
 
+/// The launch-configuration gate's extracted fields — everything a
+/// `prepare` record or a chunked op needs after `checked_launch`
+/// passes, kept so the chunked path does not re-derive it.
+#[derive(Clone)]
+struct LaunchGate {
+    launch_config: serde_json::Value,
+    computed_digest: String,
+    workspace_grant: String,
+    required: Vec<String>,
+    deadline_unix_seconds: i64,
+    stop_grace_ms: u64,
+    limits: workloop_core::executor::ExecutorLimits,
+    work_id: String,
+    runtime_auth_mount: bool,
+}
+
 /// The executor service: one configured endpoint identity, one
 /// incarnation, one execution slot, a durable receipt store.
 pub struct ExecutorService {
     config: EndpointConfig,
     state: EndpointState,
     runner: Runner,
+    /// The §6 chunked-input receiving store — declare/chunk/finalize
+    /// `prepare` ops stage bodies here until finalize commits them
+    /// through the same `runner.stage` an inline prepare uses.
+    transfers: TransferStore,
     endpoint_credential: Vec<u8>,
     coordinator_credential: Vec<u8>,
     endpoint_identity_digest: String,
@@ -104,6 +130,7 @@ impl ExecutorService {
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
         );
+        let transfers = TransferStore::new(config.state_root.join("transfers"));
         Ok(Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
@@ -112,6 +139,7 @@ impl ExecutorService {
             config,
             state,
             runner,
+            transfers,
             lock: Mutex::new(()),
         })
     }
@@ -141,6 +169,7 @@ impl ExecutorService {
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
         );
+        let transfers = TransferStore::new(config.state_root.join("transfers"));
         Ok(Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
@@ -149,6 +178,7 @@ impl ExecutorService {
             config,
             state,
             runner,
+            transfers,
             lock: Mutex::new(()),
         })
     }
@@ -560,126 +590,21 @@ impl ExecutorService {
             });
         }
 
-        // --- launch configuration ------------------------------------
-        let payload = &command.payload;
-        let launch_config = match payload.get("launch_config").cloned() {
-            Some(v) if v.is_object() => v,
-            _ => {
-                return json!({
-                    "status": "refused",
-                    "reason": "input_invalid",
-                    "diagnostic": "payload lacks a launch_config object",
-                });
-            }
+        let gate = match self.checked_launch(&command.payload) {
+            Ok(gate) => gate,
+            Err(result) => return result,
         };
-        let canonical = match workloop_core::executor::executor_canonical_json(&launch_config) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return json!({
-                    "status": "refused",
-                    "reason": "input_invalid",
-                    "diagnostic": format!("launch_config is not canonical JSON: {e}"),
-                });
-            }
-        };
-        let computed_digest = launch_config_digest(&canonical);
-        let declared_digest = payload
-            .get("launch_config_digest")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if declared_digest != computed_digest {
-            return json!({
-                "status": "refused",
-                "reason": "configuration_mismatch",
-                "diagnostic": "launch_config_digest does not cover the launch_config",
-            });
-        }
-        let field = |name: &str| launch_config.get(name);
-        let str_field = |name: &str| field(name).and_then(|v| v.as_str()).unwrap_or_default();
 
-        // The endpoint runs exactly its configured profile — a config
-        // naming another profile is a configuration refusal.
-        if str_field("profile_id") != self.config.isolation_profile_id {
-            return json!({
-                "status": "refused",
-                "reason": "configuration_mismatch",
-                "diagnostic": "launch profile differs from the endpoint's configured profile",
-            });
+        // A `transfer` member runs the §6 chunked-input path: declare
+        // binds the manifest, chunks land bounded bodies, finalize
+        // materializes them into the same stage the inline `items`
+        // member produces.
+        if let Some(transfer) = command.payload.get("transfer") {
+            return self.op_prepare_transfer(command, &gate, transfer);
         }
-        let workspace_grant = str_field("workspace_grant").to_string();
-        if !matches!(workspace_grant.as_str(), "writable" | "read_only") {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "workspace_grant is not writable|read_only",
-            });
-        }
-        let required: Vec<String> = field("required_capabilities")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let declared = self.declared_capabilities();
-        let missing: Vec<&String> = required.iter().filter(|c| !declared.contains(c)).collect();
-        if !missing.is_empty() {
-            return json!({
-                "status": "refused",
-                "reason": "capability_missing",
-                "diagnostic": format!("required capabilities are not declared: {missing:?}"),
-            });
-        }
-        if workspace_grant == "read_only" && !declared.iter().any(|c| c == "workspace_read_only") {
-            return json!({
-                "status": "refused",
-                "reason": "capability_missing",
-                "diagnostic": "read_only workspace grant requires enforceable containment",
-            });
-        }
-        let deadline_unix_seconds = field("deadline_unix_seconds")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_default();
-        let stop_grace_ms = field("stop_grace_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5_000);
-        let limits = field("limits").and_then(|v| {
-            serde_json::from_value::<workloop_core::executor::ExecutorLimits>(v.clone()).ok()
-        });
-        let Some(limits) = limits else {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "launch_config.limits is absent or malformed",
-            });
-        };
-        if limits.max_input_bytes == 0
-            || limits.max_output_bytes == 0
-            || limits.max_item_count == 0
-            || limits.operation_timeout_ms == 0
-        {
-            return json!({
-                "status": "refused",
-                "reason": "limit_exceeded",
-                "diagnostic": "launch limits must all be finite and nonzero",
-            });
-        }
-        let work_id = str_field("work_id").to_string();
-        if work_id.is_empty() || work_id.len() > 256 {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "work_id is absent or overlong",
-            });
-        }
-        let runtime_auth_mount = launch_config
-            .get("runtime_auth_mount")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
 
         // --- staged items ----------------------------------------------
-        let items_value = match payload.get("items").and_then(|v| v.as_array()) {
+        let items_value = match command.payload.get("items").and_then(|v| v.as_array()) {
             Some(a) => a.clone(),
             None => {
                 return json!({
@@ -721,7 +646,229 @@ impl ExecutorService {
                 bytes,
             });
         }
+        self.stage_and_commit(command, gate, items)
+    }
 
+    /// The launch-configuration gate every `prepare` operation passes,
+    /// chunked or inline: canonical digest coverage, the endpoint's own
+    /// profile, grant vocabulary, declared capabilities, finite limits,
+    /// and work identity. A chunked op sequence repeats it on every
+    /// operation — each command binds independently.
+    fn checked_launch(&self, payload: &serde_json::Value) -> Result<LaunchGate, serde_json::Value> {
+        let launch_config = match payload.get("launch_config").cloned() {
+            Some(v) if v.is_object() => v,
+            _ => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "payload lacks a launch_config object",
+                }));
+            }
+        };
+        let canonical = match workloop_core::executor::executor_canonical_json(&launch_config) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": format!("launch_config is not canonical JSON: {e}"),
+                }));
+            }
+        };
+        let computed_digest = launch_config_digest(&canonical);
+        let declared_digest = payload
+            .get("launch_config_digest")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if declared_digest != computed_digest {
+            return Err(json!({
+                "status": "refused",
+                "reason": "configuration_mismatch",
+                "diagnostic": "launch_config_digest does not cover the launch_config",
+            }));
+        }
+        let field = |name: &str| launch_config.get(name);
+        let str_field = |name: &str| field(name).and_then(|v| v.as_str()).unwrap_or_default();
+
+        // The endpoint runs exactly its configured profile — a config
+        // naming another profile is a configuration refusal.
+        if str_field("profile_id") != self.config.isolation_profile_id {
+            return Err(json!({
+                "status": "refused",
+                "reason": "configuration_mismatch",
+                "diagnostic": "launch profile differs from the endpoint's configured profile",
+            }));
+        }
+        let workspace_grant = str_field("workspace_grant").to_string();
+        if !matches!(workspace_grant.as_str(), "writable" | "read_only") {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "workspace_grant is not writable|read_only",
+            }));
+        }
+        let required: Vec<String> = field("required_capabilities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let declared = self.declared_capabilities();
+        let missing: Vec<&String> = required.iter().filter(|c| !declared.contains(c)).collect();
+        if !missing.is_empty() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": format!("required capabilities are not declared: {missing:?}"),
+            }));
+        }
+        if workspace_grant == "read_only" && !declared.iter().any(|c| c == "workspace_read_only") {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "read_only workspace grant requires enforceable containment",
+            }));
+        }
+        let deadline_unix_seconds = field("deadline_unix_seconds")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default();
+        let stop_grace_ms = field("stop_grace_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5_000);
+        let limits = field("limits").and_then(|v| {
+            serde_json::from_value::<workloop_core::executor::ExecutorLimits>(v.clone()).ok()
+        });
+        let Some(limits) = limits else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "launch_config.limits is absent or malformed",
+            }));
+        };
+        if limits.max_input_bytes == 0
+            || limits.max_output_bytes == 0
+            || limits.max_item_count == 0
+            || limits.operation_timeout_ms == 0
+        {
+            return Err(json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": "launch limits must all be finite and nonzero",
+            }));
+        }
+        let work_id = str_field("work_id").to_string();
+        if work_id.is_empty() || work_id.len() > 256 {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "work_id is absent or overlong",
+            }));
+        }
+        let runtime_auth_mount = launch_config
+            .get("runtime_auth_mount")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(LaunchGate {
+            launch_config,
+            computed_digest,
+            workspace_grant,
+            required,
+            deadline_unix_seconds,
+            stop_grace_ms,
+            limits,
+            work_id,
+            runtime_auth_mount,
+        })
+    }
+
+    /// The §7 worker egress declaration and the runtime-auth mount
+    /// gate: a worker launch's declared model-API hosts must live
+    /// inside the endpoint's configured allowlist — an unlisted host
+    /// refuses the whole request, never degrades to a no-egress launch
+    /// silently. Verify tasks declare their own separately governed
+    /// egress_hosts and never carry these members.
+    fn checked_worker_boundary(&self, gate: &LaunchGate) -> Result<(), serde_json::Value> {
+        // The runtime-auth mount is a containment mechanism — a
+        // mount declaration on an uncontained profile is a launch
+        // the endpoint can never honor, so it refuses at prepare
+        // with the same `capability_missing` the required-capability
+        // check uses, never at start after the inputs are staged.
+        if gate.runtime_auth_mount && !self.contained() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "runtime_auth_mount requires a contained profile",
+            }));
+        }
+        let declared_hosts: Vec<String> = match gate.launch_config.get("model_api_hosts") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(a)) => {
+                // A non-string element is a malformed declaration —
+                // refuse it rather than silently narrowing the set
+                // the endpoint enforces.
+                let mut hosts = Vec::with_capacity(a.len());
+                for v in a {
+                    match v.as_str() {
+                        Some(host) => hosts.push(host.to_string()),
+                        None => {
+                            return Err(json!({
+                                "status": "refused",
+                                "reason": "input_invalid",
+                                "diagnostic": "launch_config.model_api_hosts carries a non-string element",
+                            }));
+                        }
+                    }
+                }
+                hosts
+            }
+            Some(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "launch_config.model_api_hosts is not a string array",
+                }));
+            }
+        };
+        let unlisted: Vec<&String> = declared_hosts
+            .iter()
+            .filter(|h| !self.config.worker_model_api_hosts.contains(h))
+            .collect();
+        if !unlisted.is_empty() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": format!(
+                    "worker launch declares model-API hosts outside the endpoint allowlist: {unlisted:?}"
+                ),
+            }));
+        }
+        // Declared hosts grant egress only through the proxy —
+        // a containment mechanism — so a host declaration on an
+        // uncontained profile refuses at prepare, the same class
+        // the unlisted-host gate uses, never a launch that would
+        // fail at start.
+        if !declared_hosts.is_empty() && !self.contained() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "worker launch declares model-API egress hosts but the launch is uncontained",
+            }));
+        }
+        Ok(())
+    }
+
+    /// The terminal half of a `prepare`, shared by the inline path and
+    /// a chunked finalize: the staged request body discriminates the
+    /// task kind, the launch's durable record commits, and the bodies
+    /// stage under the same digest-binding rules either way.
+    fn stage_and_commit(
+        &self,
+        command: &ExecutorCommandV1,
+        gate: LaunchGate,
+        items: Vec<StageItem>,
+    ) -> serde_json::Value {
         // --- task kind: the staged request body discriminates ----------
         // A `verify-task/1` request is a supervisor-authorized
         // verification operation, not an Invocation (#383): it parses
@@ -790,7 +937,7 @@ impl ExecutorService {
                 }
                 // A verification run never mounts a runtime credential
                 // — the verifier's boundary carries none by design.
-                if runtime_auth_mount {
+                if gate.runtime_auth_mount {
                     return json!({
                         "status": "refused",
                         "reason": "input_invalid",
@@ -801,79 +948,10 @@ impl ExecutorService {
             }
         }
 
-        // The §7 worker egress declaration: a worker launch's declared
-        // model-API hosts must live inside the endpoint's configured
-        // allowlist — an unlisted host refuses the whole request, never
-        // degrades to a no-egress launch silently. Verify tasks declare
-        // their own separately governed egress_hosts and never carry
-        // this member.
-        if task_kind == "worker" {
-            // The runtime-auth mount is a containment mechanism — a
-            // mount declaration on an uncontained profile is a launch
-            // the endpoint can never honor, so it refuses at prepare
-            // with the same `capability_missing` the required-capability
-            // check uses, never at start after the inputs are staged.
-            if runtime_auth_mount && !self.contained() {
-                return json!({
-                    "status": "refused",
-                    "reason": "capability_missing",
-                    "diagnostic": "runtime_auth_mount requires a contained profile",
-                });
-            }
-            let declared_hosts: Vec<String> = match launch_config.get("model_api_hosts") {
-                None => Vec::new(),
-                Some(serde_json::Value::Array(a)) => {
-                    // A non-string element is a malformed declaration —
-                    // refuse it rather than silently narrowing the set
-                    // the endpoint enforces.
-                    let mut hosts = Vec::with_capacity(a.len());
-                    for v in a {
-                        match v.as_str() {
-                            Some(host) => hosts.push(host.to_string()),
-                            None => {
-                                return json!({
-                                    "status": "refused",
-                                    "reason": "input_invalid",
-                                    "diagnostic": "launch_config.model_api_hosts carries a non-string element",
-                                });
-                            }
-                        }
-                    }
-                    hosts
-                }
-                Some(_) => {
-                    return json!({
-                        "status": "refused",
-                        "reason": "input_invalid",
-                        "diagnostic": "launch_config.model_api_hosts is not a string array",
-                    });
-                }
-            };
-            let unlisted: Vec<&String> = declared_hosts
-                .iter()
-                .filter(|h| !self.config.worker_model_api_hosts.contains(h))
-                .collect();
-            if !unlisted.is_empty() {
-                return json!({
-                    "status": "refused",
-                    "reason": "capability_missing",
-                    "diagnostic": format!(
-                        "worker launch declares model-API hosts outside the endpoint allowlist: {unlisted:?}"
-                    ),
-                });
-            }
-            // Declared hosts grant egress only through the proxy —
-            // a containment mechanism — so a host declaration on an
-            // uncontained profile refuses at prepare, the same class
-            // the unlisted-host gate uses, never a launch that would
-            // fail at start.
-            if !declared_hosts.is_empty() && !self.contained() {
-                return json!({
-                    "status": "refused",
-                    "reason": "capability_missing",
-                    "diagnostic": "worker launch declares model-API egress hosts but the launch is uncontained",
-                });
-            }
+        if task_kind == "worker"
+            && let Err(result) = self.checked_worker_boundary(&gate)
+        {
+            return result;
         }
 
         let record = RequestRecord {
@@ -885,16 +963,16 @@ impl ExecutorService {
             invocation_id: command.invocation_id.clone(),
             request_digest: command.request_digest.clone(),
             prepared_id: format!("prep-{}", &command.request_digest[..16]),
-            launch_config_body: launch_config,
-            launch_config_digest: computed_digest,
+            launch_config_body: gate.launch_config,
+            launch_config_digest: gate.computed_digest,
             input_manifest_digest: String::new(),
-            workspace_grant,
-            work_id,
-            deadline_unix_seconds,
-            limits,
-            stop_grace_ms,
-            required_capabilities: required,
-            runtime_auth_mount,
+            workspace_grant: gate.workspace_grant,
+            work_id: gate.work_id,
+            deadline_unix_seconds: gate.deadline_unix_seconds,
+            limits: gate.limits,
+            stop_grace_ms: gate.stop_grace_ms,
+            required_capabilities: gate.required,
+            runtime_auth_mount: gate.runtime_auth_mount,
             task_kind,
             state: "prepared".into(),
         };
@@ -923,6 +1001,370 @@ impl ExecutorService {
             });
         }
         json!({"status": "prepared", "prepared_id": record.prepared_id})
+    }
+
+    // -----------------------------------------------------------------
+    // chunked input transfer (contract §6)
+    // -----------------------------------------------------------------
+
+    /// One leg of a chunked-input `prepare` sequence. `declare` binds
+    /// the manifest to this request and the bound limits; `chunk` lands
+    /// one journaled, digest-verified body segment; `finalize` verifies
+    /// the whole transfer and runs the same stage-and-commit an inline
+    /// `prepare` runs. Declare and chunk answer `pending` — the only
+    /// operation that can mint a request record is finalize.
+    fn op_prepare_transfer(
+        &self,
+        command: &ExecutorCommandV1,
+        gate: &LaunchGate,
+        transfer: &serde_json::Value,
+    ) -> serde_json::Value {
+        // The worker-egress and runtime-auth declarations bind before
+        // the request body exists — a chunked op's task kind is only
+        // knowable at finalize, and a verify task can never
+        // legitimately carry either declaration, so the gate runs
+        // unconditionally here.
+        if let Err(result) = self.checked_worker_boundary(gate) {
+            return result;
+        }
+        let phase = transfer
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match phase {
+            "declare" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return result,
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self
+                    .transfers
+                    .declare(&manifest, &TransferBound::input(&gate.limits))
+                {
+                    Ok(progress) => {
+                        let next_offset = progress.iter().map(|(_, offset)| offset).sum();
+                        Self::transfer_pending(&manifest.transfer_id, next_offset)
+                    }
+                    Err(e) => self.transfer_result(&manifest, e),
+                }
+            }
+            "chunk" => {
+                let chunk = match Self::transfer_chunk(transfer) {
+                    Ok(chunk) => chunk,
+                    Err(result) => return result,
+                };
+                let body = match transfer
+                    .get("data_b64")
+                    .and_then(|v| v.as_str())
+                    .map(crate::auth::base64_nopad_decode)
+                {
+                    Some(Ok(body)) => body,
+                    Some(Err(_)) => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": "chunk body does not decode",
+                        });
+                    }
+                    None => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": "chunk operation lacks a data_b64 member",
+                        });
+                    }
+                };
+                let manifest = match self.transfers.manifest(&chunk.transfer_id) {
+                    Ok(manifest) => manifest,
+                    Err(e) => {
+                        let detail = e.to_string();
+                        return match e {
+                            TransferError::Corrupt { .. } | TransferError::Fault { .. } => {
+                                json!({
+                                    "status": "unknown",
+                                    "reason": "unavailable",
+                                    "diagnostic": detail,
+                                })
+                            }
+                            _ => json!({
+                                "status": "refused",
+                                "reason": "input_invalid",
+                                "diagnostic": detail,
+                            }),
+                        };
+                    }
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self.transfers.accept_chunk(
+                    &manifest,
+                    &TransferBound::input(&gate.limits),
+                    &chunk,
+                    &body,
+                ) {
+                    Ok(ChunkOutcome::Accepted { next_offset })
+                    | Ok(ChunkOutcome::Replayed { next_offset }) => {
+                        Self::transfer_pending(&chunk.transfer_id, next_offset)
+                    }
+                    Err(e) => self.transfer_result(&manifest, e),
+                }
+            }
+            "finalize" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return result,
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self.transfers.finalize(&manifest) {
+                    Ok(dir) => match self.staged_items(&dir, &manifest) {
+                        Ok(items) => {
+                            let result = self.stage_and_commit(command, gate.clone(), items);
+                            // `prepared` or `refused` — the transfer is
+                            // terminal either way: the request owns the
+                            // staged bodies, or a refused finalize can
+                            // never resume into a different outcome.
+                            // `unknown` keeps the finalized directory:
+                            // a recorded receipt replays verbatim, but
+                            // when the receipt itself failed to record
+                            // a re-issued op re-runs the finalize, and
+                            // the kept directory lets that commit
+                            // complete under the same manifest.
+                            if result.get("status").and_then(|v| v.as_str()) != Some("unknown") {
+                                self.drop_transfer(&manifest.transfer_id);
+                            }
+                            result
+                        }
+                        Err(result) => {
+                            self.drop_transfer(&manifest.transfer_id);
+                            result
+                        }
+                    },
+                    Err(e) => {
+                        let resumable = matches!(e, TransferError::Incomplete { .. });
+                        let result = self.transfer_result(&manifest, e);
+                        if !resumable {
+                            self.drop_transfer(&manifest.transfer_id);
+                        }
+                        result
+                    }
+                }
+            }
+            _ => json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "transfer.phase is not declare|chunk|finalize",
+            }),
+        }
+    }
+
+    /// The declared transfer manifest inside a `declare`/`finalize`
+    /// payload — parsed and validated under the same bound the wire
+    /// envelope gives it.
+    fn transfer_manifest(
+        transfer: &serde_json::Value,
+    ) -> Result<ExecutorTransferV1, serde_json::Value> {
+        let Some(member) = transfer.get("manifest") else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "transfer operation lacks a manifest member",
+            }));
+        };
+        let raw = match serde_json::to_vec(member) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "transfer manifest is not representable",
+                }));
+            }
+        };
+        ExecutorTransferV1::parse(&raw).map_err(|e| {
+            json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": format!("transfer manifest refused: {e}"),
+            })
+        })
+    }
+
+    /// The chunk header inside a `chunk` payload — the body itself
+    /// rides the same payload as `data_b64`.
+    fn transfer_chunk(transfer: &serde_json::Value) -> Result<ExecutorChunkV1, serde_json::Value> {
+        let Some(member) = transfer.get("chunk") else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "chunk operation lacks a chunk member",
+            }));
+        };
+        let raw = match serde_json::to_vec(member) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "chunk header is not representable",
+                }));
+            }
+        };
+        ExecutorChunkV1::parse(&raw).map_err(|e| {
+            json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": format!("chunk refused: {e}"),
+            })
+        })
+    }
+
+    /// The transfer's collection names this request — a chunk or
+    /// manifest claiming a foreign collection is the same refusal a
+    /// mismatched request binding is.
+    fn transfer_binds_request(
+        command: &ExecutorCommandV1,
+        manifest: &ExecutorTransferV1,
+    ) -> Result<(), serde_json::Value> {
+        if manifest.collection_id == command.request_id {
+            Ok(())
+        } else {
+            Err(json!({
+                "status": "refused",
+                "reason": "request_identity_mismatch",
+                "diagnostic": "transfer collection does not name this request",
+            }))
+        }
+    }
+
+    /// The in-progress answer a declare/chunk/finalize-not-yet op
+    /// returns: the durable receipt the coordinator's resume replays,
+    /// carrying where the sender continues.
+    fn transfer_pending(transfer_id: &str, next_offset: u64) -> serde_json::Value {
+        json!({
+            "status": "pending",
+            "transfer_id": transfer_id,
+            "next_offset": next_offset,
+        })
+    }
+
+    /// A transfer-layer failure mapped into the operation's result:
+    /// a recoverable position is `pending`, a terminal condition is
+    /// the typed `refused` the contract's refusal vocabulary names,
+    /// and a store fault is `unavailable`.
+    fn transfer_result(
+        &self,
+        manifest: &ExecutorTransferV1,
+        e: TransferError,
+    ) -> serde_json::Value {
+        let detail = e.to_string();
+        match e {
+            TransferError::OutOfOrder { next_offset, .. } => {
+                Self::transfer_pending(&manifest.transfer_id, next_offset)
+            }
+            TransferError::Incomplete { .. } => {
+                let next_offset = self
+                    .transfers
+                    .progress(manifest)
+                    .map(|p| p.iter().map(|(_, offset)| offset).sum())
+                    .unwrap_or(0);
+                Self::transfer_pending(&manifest.transfer_id, next_offset)
+            }
+            TransferError::ConflictingReplay { .. } => json!({
+                "status": "refused",
+                "reason": "conflicting_replay",
+                "diagnostic": detail,
+            }),
+            TransferError::LimitExceeded { .. } => json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": detail,
+            }),
+            TransferError::Corrupt { .. } | TransferError::Fault { .. } => json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": detail,
+            }),
+            TransferError::Foreign { .. }
+            | TransferError::UnknownItem { .. }
+            | TransferError::DigestMismatch { .. } => json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": detail,
+            }),
+        }
+    }
+
+    /// Materialize a finalized transfer's item bodies into the
+    /// `StageItem` shape the inline path produces — the same dest
+    /// grammar the coordinator's export item ids encode.
+    fn staged_items(
+        &self,
+        dir: &std::path::Path,
+        manifest: &ExecutorTransferV1,
+    ) -> Result<Vec<StageItem>, serde_json::Value> {
+        let unavailable = |detail: String| {
+            json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": detail,
+            })
+        };
+        let mut items = Vec::with_capacity(manifest.items.len());
+        for item in &manifest.items {
+            let body_path = workloop_exec::remote_transfer::item_path(dir, &item.item_id);
+            let file = std::fs::File::open(&body_path).map_err(|e| {
+                unavailable(format!(
+                    "finalized item {} is not readable: {e}",
+                    item.item_id
+                ))
+            })?;
+            let mut bytes = Vec::new();
+            std::io::Read::take(file, item.bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    unavailable(format!(
+                        "finalized item {} could not be read: {e}",
+                        item.item_id
+                    ))
+                })?;
+            if bytes.len() as u64 != item.bytes {
+                return Err(unavailable(format!(
+                    "finalized item {} changed after digest verification",
+                    item.item_id
+                )));
+            }
+            let (dest, path) = if item.item_id == workloop_exec::remote_export::REQUEST_ITEM {
+                ("request".to_string(), "request.json".to_string())
+            } else if item.item_id == workloop_exec::remote_export::PROVIDER_ITEM {
+                ("provider".to_string(), item.path.clone())
+            } else if let Some(name) = item.item_id.strip_prefix("input-") {
+                ("input".to_string(), name.to_string())
+            } else {
+                ("workspace".to_string(), item.path.clone())
+            };
+            items.push(StageItem {
+                item_id: item.item_id.clone(),
+                dest,
+                path,
+                digest: item.digest.clone(),
+                bytes,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Reclaim a transfer's durable footprint — a committed or
+    /// terminally refused prepare leaves nothing to resume under the
+    /// same manifest.
+    fn drop_transfer(&self, transfer_id: &str) {
+        let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
+        let _ = std::fs::remove_dir_all(self.transfers.complete_dir(transfer_id));
     }
 
     // -----------------------------------------------------------------

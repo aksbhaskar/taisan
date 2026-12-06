@@ -2726,3 +2726,130 @@ fn common_suite_source_has_no_adapter_name_branch() {
         }
     }
 }
+
+// =====================================================================
+// The oversized dispatch (#642): an exported input past the 1 MiB
+// inline `prepare` bound rides the chunked declare/chunk/finalize
+// legs — over the live endpoint, into the same durable shape.
+// =====================================================================
+
+/// A source tree the export cannot deflate below the inline bound:
+/// xorshift bytes are incompressible, so the bundle stays >1 MiB.
+fn commit_oversized_source(rig: &mut Rig) {
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let big: Vec<u8> = (0..1536 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    std::fs::write(rig.source.join("big.bin"), &big).unwrap();
+    git(&rig.source, &["add", "."]);
+    git(&rig.source, &["commit", "-qm", "a production-size tree"]);
+    rig.head = git(&rig.source, &["rev-parse", "HEAD"]);
+}
+
+/// The live-endpoint row: the oversized export crosses the wire as
+/// recorded `prepare` legs, the endpoint's transfer store journals and
+/// commits them, and the staged `prepared` tree holds byte-identical
+/// bodies — the dispatch then starts the worker exactly as inline.
+#[test]
+fn a_remote_dispatch_past_the_inline_bound_prepares_chunked() {
+    let mut rig = rig("remote-chunked");
+    commit_oversized_source(&mut rig);
+    let ep = endpoint(
+        &rig.root,
+        "ep-chunked",
+        endpoint_worker_argv(&WORKER_IMPLS[0]),
+    );
+    let bound = ep.bound();
+    let seeded = seed_coding(&rig, "remote-chunked", Some(bound));
+    let (driver, factory) = UnixFactory::up(&[&ep]);
+    // The first leg lands but its receipt is reported lost — the
+    // sequence aborts at the dropped leg, so the next pass must
+    // replay the recorded command byte-for-byte while the endpoint
+    // resumes its journaled sequence.
+    factory.set(|f| f.drop_receipts = 1);
+    let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+    let _ = sup.consume_requests(&rig.store, now());
+    sup.consume_requests(&rig.store, now()).unwrap();
+
+    // The wire carried the chunked sequence — declare, the journaled
+    // chunk legs, finalize — never one inline command. The dropped
+    // receipt re-sent its recorded command under the same operation
+    // id, byte-for-byte.
+    let sent = factory.sent();
+    let prepares: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare)
+        .collect();
+    let mut sends_by_id: HashMap<&str, Vec<&ExecutorCommandV1>> = HashMap::new();
+    for c in &prepares {
+        sends_by_id
+            .entry(c.operation_id.as_str())
+            .or_default()
+            .push(c);
+    }
+    for (id, sends) in &sends_by_id {
+        assert!(
+            sends
+                .iter()
+                .all(|s| s.command_digest == sends[0].command_digest),
+            "{id}: a replayed chunked leg differs from its recorded command"
+        );
+    }
+    assert_eq!(
+        sends_by_id.values().filter(|v| v.len() == 2).count(),
+        1,
+        "the dropped leg must replay exactly once: {sends_by_id:?}"
+    );
+    assert!(
+        sends_by_id.values().all(|v| v.len() <= 2),
+        "no leg may send more than twice: {sends_by_id:?}"
+    );
+    let mut seen_ids = BTreeSet::new();
+    let phases: Vec<&str> = prepares
+        .iter()
+        .filter(|c| seen_ids.insert(c.operation_id.as_str()))
+        .filter_map(|c| c.payload["transfer"]["phase"].as_str())
+        .collect();
+    assert_eq!(phases.first(), Some(&"declare"), "{phases:?}");
+    assert_eq!(phases.last(), Some(&"finalize"), "{phases:?}");
+    assert!(phases.len() >= 4, "chunked legs: {phases:?}");
+    assert!(
+        phases[1..phases.len() - 1].iter().all(|p| *p == "chunk"),
+        "chunked legs: {phases:?}"
+    );
+
+    // Endpoint-side the durable shape is the inline path's: a started
+    // request record and a prepared tree holding the reassembled
+    // bundle — byte-identical to the export the coordinator made.
+    let record = ep
+        .state()
+        .request(&seeded.request_id)
+        .unwrap()
+        .expect("a prepared request record");
+    assert_eq!(record.state, "started", "{record:?}");
+    let staged = ep
+        .request_dir(&seeded.request_id)
+        .join("prepared/workspace-items/source.bundle");
+    let staged_bytes = std::fs::metadata(&staged).unwrap().len();
+    assert!(
+        staged_bytes > workloop_core::executor::MAX_COMMAND_BYTES,
+        "the staged bundle must itself exceed the inline bound: {staged_bytes}"
+    );
+    let refs = git(&rig.source, &["ls-remote", &staged.to_string_lossy()]);
+    assert!(refs.contains(&rig.head), "staged bundle refs: {refs}");
+
+    // The transfer spool is empty again — finalize committed the
+    // manifest and dropped the staging entry.
+    for dir in ["transfers/staging", "transfers/complete"] {
+        let path = ep.state_root.join(dir);
+        assert!(
+            !path.exists() || path.read_dir().unwrap().next().is_none(),
+            "{dir} still holds a transfer residue"
+        );
+    }
+}
