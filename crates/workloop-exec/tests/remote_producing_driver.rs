@@ -25,11 +25,11 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCollection,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorChunkV1, ExecutorCollection,
     ExecutorCollectionRecord, ExecutorCollectionState, ExecutorCommandV1, ExecutorIdentity,
-    ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, HandoffArtifact, HandoffRepository,
-    OperationKind, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1, collection_digest,
-    item_content_digest,
+    ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, ExecutorTransferV1, HandoffArtifact,
+    HandoffRepository, OperationKind, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1, TransferItemV1,
+    collection_digest, item_content_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
@@ -311,6 +311,21 @@ struct Shared {
     /// transfer leg answers `prepared`, the bound-request shortcut
     /// an `op_prepare` hits once the request record is `prepared`.
     endpoint_committed: bool,
+    /// The retained output set a `chunked_collect` endpoint serves:
+    /// `(item_id, body, source)` triples in the endpoint's own
+    /// vocabulary, exactly as the durable collection record holds
+    /// them — the pull fixture is the endpoint side of §6.
+    collection: Option<ScriptedCollection>,
+    /// The next chunk legs drop: a transport fault — the command was
+    /// sent, no receipt ever existed.
+    collect_chunk_faults: u32,
+}
+
+/// The retained collection a `chunked_collect` fixture endpoint
+/// serves — the durable record's own item vocabulary.
+struct ScriptedCollection {
+    collection_id: String,
+    items: Vec<(String, Vec<u8>, String)>,
 }
 
 #[derive(Clone)]
@@ -337,6 +352,18 @@ impl ScriptedFactory {
         )
     }
 
+    /// An endpoint declaring the chunked-collect mechanism (#650) —
+    /// the capability the over-bound inline collect gates on.
+    fn up_collect_chunked(script: Vec<Value>) -> (Arc<ProtocolDriver>, Self) {
+        Self::with_caps(
+            script,
+            vec![
+                "workspace_read_only".to_string(),
+                "chunked_collect".to_string(),
+            ],
+        )
+    }
+
     fn with_caps(script: Vec<Value>, capabilities: Vec<String>) -> (Arc<ProtocolDriver>, Self) {
         let factory = Self {
             incarnation: INCARNATION.into(),
@@ -348,6 +375,8 @@ impl ScriptedFactory {
                 finalize_unknown: 0,
                 chunk_underreport: 0,
                 endpoint_committed: false,
+                collection: None,
+                collect_chunk_faults: 0,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -389,6 +418,25 @@ impl ScriptedFactory {
     fn endpoint_committed(&self) {
         self.shared.lock().unwrap().endpoint_committed = true;
     }
+
+    /// The durable collection the fixture's `chunked_collect` pull
+    /// serves — `(item_id, body, source)` triples, exactly what the
+    /// endpoint's durable record retains.
+    fn stage_collection(&self, collection_id: &str, items: Vec<(&str, Vec<u8>, &str)>) {
+        self.shared.lock().unwrap().collection = Some(ScriptedCollection {
+            collection_id: collection_id.into(),
+            items: items
+                .into_iter()
+                .map(|(id, body, source)| (id.into(), body, source.into()))
+                .collect(),
+        });
+    }
+
+    /// The next collect chunk leg faults on the wire — sent, never
+    /// receipted.
+    fn collect_chunk_fault(&self) {
+        self.shared.lock().unwrap().collect_chunk_faults += 1;
+    }
 }
 
 impl RemoteSessionFactory for ScriptedFactory {
@@ -423,6 +471,112 @@ fn command_identity(command: &ExecutorCommandV1) -> ExecutorIdentity {
     }
 }
 
+/// The fixture's `chunked_collect` chunk bound — the same 384 KiB
+/// `COLLECT_CHUNK_BYTES` the real endpoint declares.
+const SCRIPTED_COLLECT_CHUNK_BYTES: u64 = 384 * 1024;
+
+/// The endpoint side of a `collect` transfer leg (#650): the staged
+/// collection is the durable record — `declare` names its manifest
+/// under the deterministic `tr-out-` id the real endpoint mints,
+/// `chunk` serves the exact slice the pull names under a
+/// contract-valid header, and `finalize` seals with the body-less
+/// descriptors. `None` faults the leg on the wire.
+fn collect_leg_answer(
+    shared: &mut Shared,
+    command: &ExecutorCommandV1,
+    transfer: &Value,
+) -> Option<Value> {
+    let Some(collection) = shared.collection.as_ref() else {
+        return shared.script.pop_front();
+    };
+    match transfer["phase"].as_str() {
+        Some("declare") => {
+            let items = collection
+                .items
+                .iter()
+                .map(|(item_id, body, _)| TransferItemV1 {
+                    item_id: item_id.clone(),
+                    path: item_id.clone(),
+                    bytes: body.len() as u64,
+                    digest: item_content_digest(body),
+                })
+                .collect();
+            let manifest = ExecutorTransferV1::declared(
+                format!("tr-out-{}", command.request_id),
+                &collection.collection_id,
+                SCRIPTED_COLLECT_CHUNK_BYTES,
+                items,
+            )
+            .expect("fixture manifest declares");
+            Some(json!({
+                "status": "pending",
+                "transfer_id": manifest.transfer_id,
+                "next_offset": 0,
+                "manifest": serde_json::to_value(&manifest).unwrap(),
+            }))
+        }
+        Some("chunk") => {
+            if shared.collect_chunk_faults > 0 {
+                shared.collect_chunk_faults -= 1;
+                return None;
+            }
+            let item_id = transfer["item_id"].as_str().expect("chunk item_id");
+            let offset = transfer["offset"].as_u64().expect("chunk offset") as usize;
+            let bytes = transfer["bytes"].as_u64().expect("chunk bytes") as usize;
+            let body = &collection
+                .items
+                .iter()
+                .find(|(id, _, _)| id == item_id)
+                .unwrap_or_else(|| panic!("staged collection has no item {item_id:?}"))
+                .1;
+            let slice = &body[offset..offset + bytes];
+            let chunk = ExecutorChunkV1::new(
+                transfer["transfer_id"].as_str().unwrap(),
+                transfer["collection_id"].as_str().unwrap(),
+                item_id,
+                offset as u64,
+                slice,
+            );
+            Some(json!({
+                "status": "pending",
+                "transfer_id": chunk.transfer_id,
+                "next_offset": offset as u64 + slice.len() as u64,
+                "chunk": serde_json::to_value(&chunk).unwrap(),
+                "data_b64": b64(slice),
+            }))
+        }
+        Some("finalize") => {
+            let mut entries = Vec::new();
+            let mut wire_items = Vec::new();
+            for (item_id, body, source) in &collection.items {
+                let digest = item_content_digest(body);
+                entries.push(CollectionEntry {
+                    item_id: item_id.clone(),
+                    bytes: body.len() as u64,
+                    content_digest: digest.clone(),
+                    source: source.clone(),
+                });
+                // The pull direction's seal carries descriptors only —
+                // `data_b64` stays absent, exactly as the real
+                // endpoint's finalize emits.
+                wire_items.push(json!({
+                    "item_id": item_id,
+                    "bytes": body.len(),
+                    "content_digest": digest,
+                    "source": source,
+                }));
+            }
+            Some(json!({
+                "status": "collected",
+                "collection_id": collection.collection_id,
+                "collection_digest": collection_digest(&entries).unwrap(),
+                "items": wire_items,
+            }))
+        }
+        _ => shared.script.pop_front(),
+    }
+}
+
 impl RemoteTransport for ScriptedTransport {
     fn session_incarnation(&self) -> &str {
         &self.incarnation
@@ -454,6 +608,13 @@ impl RemoteTransport for ScriptedTransport {
                 "status": "prepared",
                 "prepared_id": "prep-1",
             }))
+        } else if command.operation_kind == OperationKind::Collect
+            && transfer.get("phase").is_some()
+        {
+            // A collect-direction leg (#650): the staged collection is
+            // the endpoint's durable record — declare names its
+            // manifest, chunk serves the named slice, finalize seals.
+            collect_leg_answer(&mut shared, command, transfer)
         } else {
             match transfer["phase"].as_str() {
                 Some("declare") | Some("chunk") => Some(json!({
@@ -3127,5 +3288,358 @@ fn a_committed_endpoint_answers_prepared_on_any_leg() {
     assert_eq!(
         invocation_state(&rig.store, &seeded.request_id),
         Some(InvocationState::Prepared)
+    );
+}
+
+// =====================================================================
+// #650: the chunked collect pull
+// =====================================================================
+
+/// An over-bound produced collection — the inv-40 class — is
+/// undeliverable as one receipt, but an endpoint declaring
+/// `chunked_collect` serves it as a §6 pull: `declare` names the
+/// manifest over the durable record, `chunk` legs fill the
+/// coordinator's journaled transfer store, `finalize` seals it, and
+/// the materialize → quarantine → acknowledge tail runs exactly like
+/// the inline arm — same artifact claim, same `Exited`/`WorkerReport`
+/// facts, same acknowledged row.
+#[test]
+fn an_over_bound_collection_delivers_by_chunked_pull() {
+    let rig = rig("chunked-collect");
+    let seeded = seed_remote_coding(&rig, "remote-chunked-collect");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "cc",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    // Past the 737,280-byte inline collect budget — the durable
+    // record itself is well inside the launch's 64 MiB output bound.
+    let big_log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+
+    // Pass 1 proves the writer gone; pass 2 runs the inline collect
+    // (incomplete) then the pull's declare/chunk/finalize legs and
+    // the acknowledge — one sweep, as the recorded series mints them.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    let sent = factory.sent();
+    let kinds: Vec<OperationKind> = sent.iter().map(|c| c.operation_kind).collect();
+    assert_eq!(
+        &kinds[..3],
+        &[
+            OperationKind::Prepare,
+            OperationKind::Start,
+            OperationKind::Observe
+        ]
+    );
+    assert_eq!(kinds.last(), Some(&OperationKind::Acknowledge));
+    let collects: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .collect();
+    assert!(
+        collects[0].payload.get("transfer").is_none(),
+        "the first collect op is the bare inline form"
+    );
+    assert_eq!(collects[1].payload["transfer"]["phase"], "declare");
+    let chunk_legs = &collects[2..collects.len() - 1];
+    assert!(
+        chunk_legs.len() >= 3,
+        "an 800 KiB member pulls in several bounded legs: {}",
+        chunk_legs.len()
+    );
+    for leg in chunk_legs {
+        let transfer = &leg.payload["transfer"];
+        assert_eq!(transfer["phase"], "chunk");
+        assert!(transfer["transfer_id"].is_string());
+        assert!(transfer["collection_id"].is_string());
+        assert!(transfer["item_id"].is_string());
+        assert!(transfer["offset"].is_u64());
+        assert!(transfer["bytes"].is_u64());
+    }
+    let finalize = collects.last().expect("finalize leg");
+    assert_eq!(finalize.payload["transfer"]["phase"], "finalize");
+    assert!(finalize.payload["transfer"]["manifest"].is_object());
+
+    // The downstream tail is the inline arm verbatim: the produced
+    // commit claims the artifact ref, the exit-code-bearing proof
+    // lands, and the signed report classifies.
+    let artifact_id = format!("{}/artifact.json", invocation.id.0);
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["rev-parse", &handoff::artifact_ref(&artifact_id)]
+        ),
+        product.produced,
+        "the artifact ref resolves to the pulled collection's produced commit"
+    );
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Present {
+            digest: sha256_hex("artifact-v1", &manifest),
+        }],
+    );
+    assert_eq!(exit_facts(&rig.store, &seeded.execution_id), vec![Some(0)]);
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Success".to_string()]
+    );
+}
+
+/// A chunk leg faulted on the wire is a recorded-but-unreceipted op:
+/// the next pass resends the identical recorded command — never a
+/// re-mint — and the walk's journaled position decides what is still
+/// owed, so the resume completes with the receipted legs replayed
+/// verbatim.
+#[test]
+fn a_chunked_collect_resume_resends_the_recorded_leg() {
+    let rig = rig("chunked-collect-resume");
+    let seeded = seed_remote_coding(&rig, "remote-chunked-collect-resume");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "ccr",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    let big_log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+    // The first chunk leg of the pull faults on the wire — sent,
+    // never receipted.
+    factory.collect_chunk_fault();
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    // The inline collect, the declare, and the faulted chunk leg are
+    // recorded — the last still unreceipted, no collection row yet.
+    let recorded = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded.len(), 3, "inline + declare + the faulted leg");
+    assert!(
+        recorded[2].receipt_body.is_none(),
+        "the faulted leg committed without a receipt"
+    );
+    assert_eq!(collection_state(&rig.store, &seeded.request_id), None);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    // The resent leg is the recorded command byte-for-byte — the
+    // same operation id and command digest cross the wire twice.
+    let sent = factory.sent();
+    let collects: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .collect();
+    let mut seen = BTreeSet::new();
+    let duplicated: Vec<&&ExecutorCommandV1> = collects
+        .iter()
+        .filter(|c| !seen.insert(c.operation_id.clone()))
+        .collect();
+    assert_eq!(duplicated.len(), 1, "exactly one leg re-sent");
+    let resent: Vec<&&ExecutorCommandV1> = collects
+        .iter()
+        .filter(|c| c.operation_id == duplicated[0].operation_id)
+        .collect();
+    assert_eq!(resent.len(), 2);
+    assert_eq!(resent[0].command_digest, resent[1].command_digest);
+    assert_eq!(
+        resent[0].payload["transfer"]["phase"].as_str(),
+        Some("chunk"),
+        "the faulted leg is the resent one"
+    );
+}
+
+/// An endpoint that does not declare `chunked_collect` never sees a
+/// `transfer` member — the `limit_exceeded` collect stays on the
+/// closed inline vocabulary, seals the terminal `invalid` row, and
+/// the produced-but-undeliverable report pauses the Execution for
+/// operator repair instead of parking `waiting|reconciliation` on a
+/// capacity slot it could never fill (the inv-40 wedge, #650).
+#[test]
+fn a_limit_exceeded_collect_without_the_capability_pauses_for_repair() {
+    let rig = rig("collect-no-cap");
+    let seeded = seed_remote_coding(&rig, "remote-collect-no-cap");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("limit_exceeded"));
+    assert_eq!(row.state, ExecutorCollectionState::Invalid);
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"limit_exceeded\"] }".to_string()],
+        "the report slot resolves to the row's own class"
+    );
+    // No transfer member ever crosses the wire to an endpoint that
+    // did not declare the capability — the extension fails closed.
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .all(|c| c.payload.get("transfer").is_none()),
+        "an endpoint without chunked_collect sees no transfer member"
+    );
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(
+        execution.state,
+        ExecutionState::Paused,
+        "the Execution pauses for repair, never parks waiting|reconciliation"
+    );
+    assert_eq!(
+        execution.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(
+        execution.pause_reason.as_deref(),
+        Some("produced collection exceeded the deliverable bound; operator repair required")
     );
 }

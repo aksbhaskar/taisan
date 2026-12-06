@@ -115,7 +115,10 @@ Capabilities describe observable contract support, such as bounded object
 transfer, process control, read-only workspace enforcement, and supported
 resource limits. A capability declaration is not evidence that enforcement
 works. The reference environment and contract fixtures must verify the
-declared behavior.
+declared behavior. An optional wire extension an operation uses only when
+advertised — such as `chunked_collect`, the §6 collect-direction transfer —
+is never extended silently to an endpoint that did not declare it; the
+undeclared endpoint sees only the operation's closed inline form.
 
 ## 4. Wire envelope and replay rules
 
@@ -245,7 +248,7 @@ not expose JSON values or transport errors to Core.
 | `start` | Start at most one process tree for the bound request. Persist start intent and process identity before returning `started`. | `started`, `known_not_started`, `unknown`, `refused` |
 | `observe` | Return recorded process facts, latest bounded progress sequence, and receipt identities for the same Invocation. It may query a prior bound incarnation after reconnect or reboot. | `running`, `exited`, `stopped`, `unknown`, `unavailable` |
 | `request_stop` | Persist stop intent, snapshot descendants, signal the recorded process tree, apply the bound grace period and escalation, then inspect process state. | `stop_requested`, `stopped`, `unknown`, `unavailable` |
-| `collect` | After stop proof, transfer the bounded report and log. For producing roles, also transfer the handoff manifest and required object closure into coordinator quarantine. Bind every item to the request and Invocation. | `collected`, `pending`, `incomplete`, `invalid`, `unknown`, `unavailable` |
+| `collect` | After stop proof, transfer the bounded report and log. For producing roles, also transfer the handoff manifest and required object closure into coordinator quarantine. Bind every item to the request and Invocation. On an endpoint declaring `chunked_collect`, a `transfer` member runs the §6 collect-direction pull: `declare` commits the durable collection and names the manifest its retained bodies serve, `chunk` serves one bounded slice per op, and `finalize` seals the collection once the reported manifest re-derives byte-identically. | `collected`, `pending`, `incomplete`, `invalid`, `unknown`, `unavailable` |
 | `acknowledge` | Confirm that the coordinator durably stored the validated collection. Release executor retention only for the matching collection digest and Invocation. | `acknowledged`, `conflict`, `refused`, `unknown` |
 
 `known_not_started` is valid only when durable executor state proves no process
@@ -307,6 +310,27 @@ the Worker only after the full request digest and object closure validate. A
 `pending` receipt returns the transfer ID and next expected offset. Replaying
 the same operation resumes that transfer. The final `prepared` or `collected`
 receipt is immutable and replays byte-for-byte.
+
+The same machinery carries the collect direction when the endpoint declares
+`chunked_collect`. The endpoint is the sender and its retained collection
+bodies are authoritative: a `collect` op whose `transfer.phase` is `declare`
+runs the same gather the bare op runs, commits the durable collection
+record, and answers `pending` carrying the declared manifest (the required
+`next_offset` member is 0 — nothing is served yet). The
+coordinator then issues `collect` ops with `phase` `chunk` naming
+`transfer_id`, `collection_id`, `item_id`, `offset`, and `bytes`; each is a
+request the endpoint may answer with fewer bytes than asked, served as a
+`pending` receipt carrying the chunk header, its `data_b64` body, and a
+`next_offset` naming the served slice's end, and the
+coordinator applies it through the same journaled store the input direction
+uses — its own declared manifest bound under the output limits, digest-
+verified per chunk and per item. A final `finalize` op seals the collection
+once the manifest the coordinator reports re-derives byte-identically from
+the durable record; its `collected` receipt carries the verbatim item
+descriptors without bodies. A collection whose bounded items exceed the
+inline delivery budget is `incomplete` only on the bare path — a coordinator
+without the pull never mints a `transfer` member, so an endpoint that does
+not declare the capability sees no behavior change.
 
 For a producing Invocation, the Worker writes `handoff.json` beside
 `report.json` in a fresh out directory assigned to that Invocation. The

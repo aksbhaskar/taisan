@@ -6899,7 +6899,13 @@ enum TerminalReport {
 /// Invocation is the accepted evidence (a later differing emit is a
 /// `WorkerReportConflict`, never an overwrite), and every other
 /// classification (`success`/`negative`/`invalid`/`absent`) is the
-/// lane's own evidence question, so it returns `None`.
+/// lane's own evidence question, so it returns `None` — except the
+/// undeliverable-collection wedge (#650): a durable `invalid` row
+/// sealed solely for `limit_exceeded` means the collection exists
+/// but could not be delivered under the bound (a transitional
+/// refusal for endpoints without `chunked_collect`), so the
+/// Execution pauses for operator repair instead of parking
+/// `waiting|reconciliation` on a capacity slot it can never fill.
 fn terminal_report_outcome(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
@@ -6923,6 +6929,16 @@ fn terminal_report_outcome(
                     detail: "worker report classified unavailable; environment repair required"
                         .to_string(),
                 }),
+                ReportClassification::Invalid { reasons }
+                    if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") =>
+                {
+                    Some(TerminalReport::RepairPause {
+                        classification: "collection_limit_exceeded",
+                        detail: "produced collection exceeded the deliverable \
+                                 bound; operator repair required"
+                            .to_string(),
+                    })
+                }
                 _ => None,
             });
         }
