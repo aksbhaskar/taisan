@@ -24,7 +24,8 @@ use workloop_core::observation::{
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::store::{
-    BodyCatalog, Effect, HostAction, HostActionIntent, Store, StoreError, TxView,
+    BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntentState, Store, StoreError,
+    TxView,
 };
 use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, admit_queued_role, classify_failure,
@@ -7347,12 +7348,16 @@ fn a_collected_failure_report_settles_failed_instead_of_parking() {
 }
 
 /// `unavailable` is the report contract's other no-retry terminal
-/// class (`docs/v0.3.md` §6.1): the worker or a required input was
-/// unavailable, so no produce can land — the parked Execution settles
-/// `failed` under its own typed code rather than the reconciliation
-/// park's open wait (#641).
+/// class (`docs/v0.3.md` §6.1), but its closed reason set —
+/// `auth_unavailable`, `provider_unavailable`,
+/// `missing_required_input` — is all environment repair in the
+/// protocol's failure mapping (`docs/worker-protocol.md`), never a
+/// permanent failure: the parked Execution pauses with an operator
+/// prerequisite over the writer's already-recorded stop proof and
+/// schedules its potential requeue, so an operator repair plus
+/// `resume` — not cancel+resubmit — is the bounded exit (#641).
 #[test]
-fn a_collected_unavailable_report_settles_failed_instead_of_parking() {
+fn a_collected_unavailable_report_pauses_for_environment_repair() {
     let store = SqliteStore::in_memory(1).unwrap();
     let mut cfg = config();
     cfg.lanes = LanePolicy {
@@ -7374,12 +7379,30 @@ fn a_collected_unavailable_report_settles_failed_instead_of_parking() {
     let exec = execution(&store, &e);
     assert_eq!(
         exec.state,
-        ExecutionState::Failed,
-        "an unavailable report settles the parked Execution: {exec:?}"
+        ExecutionState::Paused,
+        "an unavailable report pauses the parked Execution for repair: {exec:?}"
     );
-    assert_eq!(
-        exec.terminal_code.as_deref(),
-        Some("worker_report_unavailable")
+    assert!(
+        exec.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("worker report classified unavailable")),
+        "the pause names the closed report class: {exec:?}"
+    );
+    assert!(
+        exec.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "the resume is the recorded prerequisite: {exec:?}"
+    );
+    assert!(
+        exec.terminal_code.is_none() && exec.outcome.is_none(),
+        "a repair pause is never a terminal outcome: {exec:?}"
+    );
+    let intents = store.transact(|tx| tx.recovery_intents()).unwrap();
+    assert!(
+        intents.iter().any(|i| i.execution_id.as_ref() == Some(&e)
+            && i.kind == "requeue"
+            && i.state == RecoveryIntentState::Pending),
+        "the pause schedules its potential requeue: {intents:?}"
     );
 }
 

@@ -6859,12 +6859,33 @@ fn unfulfillable_artifact(
     Ok(None)
 }
 
+/// The Execution disposition one terminal report classification maps
+/// to under the protocol's failure mapping
+/// (`docs/worker-protocol.md` §failure mapping).
+enum TerminalReport {
+    /// `failure`: permanent for this task — the Execution settles
+    /// `failed` under this terminal code and detail.
+    Failure { code: &'static str, detail: String },
+    /// `unavailable`: environment repair — the Execution pauses with
+    /// an operator prerequisite under this recovery classification
+    /// and detail.
+    RepairPause {
+        classification: &'static str,
+        detail: String,
+    },
+}
+
 /// The producing Invocation's terminal report outcome, if the accepted
 /// `WorkerReport` fact under its identity classified `failure` or
 /// `unavailable` — the report contract's two classes that authorize no
-/// automatic outer retry (v0.3 §6.1). Mapped to the Execution's typed
-/// terminal code and a detail naming only the closed classification
-/// code, never worker-writable prose. The first recorded fact for the
+/// automatic outer retry (v0.3 §6.1). A `failure` settles the
+/// Execution `failed` with the closed report code retained for
+/// diagnosis; `unavailable` covers only environment-repair conditions
+/// (`auth_unavailable`, `provider_unavailable`,
+/// `missing_required_input` — the closed §6.2 set), so it pauses with
+/// a repair prerequisite after the writer's stop proof, never a dead
+/// Execution. The detail names only the closed classification code,
+/// never worker-writable prose. The first recorded fact for the
 /// Invocation is the accepted evidence (a later differing emit is a
 /// `WorkerReportConflict`, never an overwrite), and every other
 /// classification (`success`/`negative`/`invalid`/`absent`) is the
@@ -6873,7 +6894,7 @@ fn terminal_report_outcome(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
     invocation: &Invocation,
-) -> Result<Option<(&'static str, String)>, StoreError> {
+) -> Result<Option<TerminalReport>, StoreError> {
     for observation in tx.observations_for_execution(execution_id)? {
         if let ObservationFact::WorkerReport {
             invocation_id,
@@ -6883,14 +6904,15 @@ fn terminal_report_outcome(
             && invocation_id == &invocation.id
         {
             return Ok(match classification {
-                ReportClassification::Failure { code } => Some((
-                    "worker_report_failure",
-                    format!("worker report classified failure ({code})"),
-                )),
-                ReportClassification::Unavailable => Some((
-                    "worker_report_unavailable",
-                    "worker report classified unavailable".to_string(),
-                )),
+                ReportClassification::Failure { code } => Some(TerminalReport::Failure {
+                    code: "worker_report_failure",
+                    detail: format!("worker report classified failure ({code})"),
+                }),
+                ReportClassification::Unavailable => Some(TerminalReport::RepairPause {
+                    classification: "worker_report_unavailable",
+                    detail: "worker report classified unavailable; environment repair required"
+                        .to_string(),
+                }),
                 _ => None,
             });
         }
@@ -7247,25 +7269,57 @@ fn assess_completion(
     // be satisfied: `failure`/`unavailable` are the report contract's
     // no-retry classes (v0.3 §6.1), so parked at
     // `waiting|reconciliation` the Execution would hold until the
-    // runtime bound with no lane in flight (#641). Settle `failed` so
-    // the confirmed-failure attention carries the retry/repair
-    // decision. A writer whose produce evidence already landed is
-    // left to the publish lane; any other waiting reason keeps its
-    // own bound; `success`/`negative`/`invalid`/`absent` reports stay
-    // the lane's own evidence question — an absent report's
-    // deliberate park included.
+    // runtime bound with no lane in flight (#641). The protocol's
+    // failure mapping splits the two: `failure` is permanent — settle
+    // `failed` so the confirmed-failure attention carries the
+    // retry/repair decision — while `unavailable` is environment
+    // repair, so the Execution pauses with an operator prerequisite
+    // over the writer's already-recorded stop proof. A writer whose
+    // produce evidence already landed is left to the publish lane;
+    // any other waiting reason keeps its own bound;
+    // `success`/`negative`/`invalid`/`absent` reports stay the lane's
+    // own evidence question — an absent report's deliberate park
+    // included.
     if execution.waiting_reason == Some(WaitingReason::Reconciliation)
         && let Some(writer) = producing_done.map(|i| &invocations[i])
         && artifact_digests(tx, &execution.id, writer)?.is_empty()
-        && let Some((code, detail)) = terminal_report_outcome(tx, &execution.id, writer)?
+        && let Some(outcome) = terminal_report_outcome(tx, &execution.id, writer)?
     {
-        // The same defer rule the unfulfillable refusal applies: a
-        // pending or unknown delivery-bound intent drains first,
-        // never lands under an already-recorded failure.
-        if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
-            return Ok(());
+        match outcome {
+            TerminalReport::Failure { code, detail } => {
+                // The same defer rule the unfulfillable refusal
+                // applies: a pending or unknown delivery-bound intent
+                // drains first, never lands under an already-recorded
+                // failure.
+                if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
+                    return Ok(());
+                }
+                return fail_terminal(tx, execution, code, &detail);
+            }
+            TerminalReport::RepairPause {
+                classification,
+                detail,
+            } => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    classification,
+                    &detail,
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+                // Every writer is already resolved (the check at the
+                // top of this pass), so the recorded pause settles
+                // immediately — the same writer-stop proof
+                // `pause_for_undispositioned_findings` applies.
+                if let Some(current) = tx.execution(&execution.id)?
+                    && current.state == ExecutionState::Stopping
+                {
+                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                }
+                return Ok(());
+            }
         }
-        return fail_terminal(tx, execution, code, &detail);
     }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts
