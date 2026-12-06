@@ -1705,6 +1705,9 @@ fn assess_invariants(
         ),
         complete: true,
         items,
+        // s1 works are legacy lanes: the assessment binds no
+        // `InvariantCheck` Invocation.
+        invocation_id: None,
     })
 }
 

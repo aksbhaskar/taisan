@@ -11,6 +11,7 @@ use workloop_core::work::{
     HostTemplate, IngestReceipt, IntentWriteGate, WorkloopConfig, dispatch_once, gate_intent_write,
     handle_command, handle_observation, sweep,
 };
+use workloop_core::worker_v2::ReportClassification;
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -6628,6 +6629,7 @@ fn record_unassessed_observation(store: &SqliteStore, w: &WorkId, fact: Observat
 
 fn positive_assessment(head: &str) -> ObservationFact {
     ObservationFact::Assessment {
+        invocation_id: None,
         target: target(head),
         set_digest: "invariants".into(),
         complete: true,
@@ -7363,6 +7365,7 @@ fn sweep_conflict_during_reassessment_is_deferred_not_fatal() {
 /// the lane forever before the #515 re-drive.
 fn incomplete_assessment(head: &str) -> ObservationFact {
     ObservationFact::Assessment {
+        invocation_id: None,
         target: target(head),
         set_digest: "invariants".into(),
         complete: false,
@@ -7375,6 +7378,7 @@ fn incomplete_assessment(head: &str) -> ObservationFact {
 /// the #575 `invariant_unproven` settle.
 fn inconclusive_assessment(head: &str) -> ObservationFact {
     ObservationFact::Assessment {
+        invocation_id: None,
         target: target(head),
         set_digest: "invariants".into(),
         complete: true,
@@ -7392,6 +7396,7 @@ fn inconclusive_assessment(head: &str) -> ObservationFact {
 /// conclusive evidence, never "could not evaluate".
 fn violation_assessment(head: &str) -> ObservationFact {
     ObservationFact::Assessment {
+        invocation_id: None,
         target: target(head),
         set_digest: "invariants".into(),
         complete: false,
@@ -7400,6 +7405,28 @@ fn violation_assessment(head: &str) -> ObservationFact {
             verdict: AssessmentVerdict::Negative,
             refs: vec![],
         }],
+    }
+}
+
+/// The same lane-assessment fact bound to the check Invocation that
+/// produced it — the shape `bind_invariant_check` records under a v2
+/// dispatch (#653).
+fn bound_to_check(fact: ObservationFact, check_id: &str) -> ObservationFact {
+    match fact {
+        ObservationFact::Assessment {
+            target,
+            set_digest,
+            complete,
+            items,
+            ..
+        } => ObservationFact::Assessment {
+            invocation_id: Some(InvocationId(check_id.into())),
+            target,
+            set_digest,
+            complete,
+            items,
+        },
+        other => other,
     }
 }
 
@@ -7469,17 +7496,21 @@ fn record_verification_result(
 }
 
 /// The durable v2 request body for the seeded check Invocation's
-/// request (`<eid>:inv:1`), binding `evidence` as the verification
-/// results that check judged — the fixture equivalent of the bound
-/// request a real v2 dispatch wrote before launch.
-fn bind_check_request_body(
-    store: &SqliteStore,
+/// request, binding `evidence` as the verification results that check
+/// judged — the fixture equivalent of the bound request a real v2
+/// dispatch wrote before launch. The request id and the check's
+/// subject commit are spelled out so the settlement tests can place
+/// the same bound-request record under different check dispatches and
+/// diff targets (#653).
+fn check_request_v2(
     w: &WorkId,
     eid: &ExecutionId,
+    request_id: &str,
     check_invocation_id: &str,
     artifact_id: &str,
+    produced: &str,
     evidence: &[String],
-) {
+) -> workloop_core::worker_v2::WorkerRequestV2 {
     use workloop_core::worker_v2::*;
     let repository = WireRepository {
         host: "test-host".into(),
@@ -7487,7 +7518,7 @@ fn bind_check_request_body(
     };
     let mut request = WorkerRequestV2 {
         format_version: WORKER_REQUEST_V2_FORMAT.into(),
-        request_id: format!("{}:inv:1", eid.0),
+        request_id: request_id.into(),
         invocation_id: check_invocation_id.into(),
         request_digest: String::new(),
         store_id: "store".into(),
@@ -7532,7 +7563,7 @@ fn bind_check_request_body(
             artifact: ArtifactRef {
                 artifact_id: artifact_id.into(),
                 manifest_digest: "1".repeat(64),
-                produced: "2".repeat(40),
+                produced: produced.into(),
             },
             invariant_set: InvariantSetRef {
                 id: "invariants".into(),
@@ -7550,6 +7581,67 @@ fn bind_check_request_body(
         },
     };
     request.request_digest = request.digest();
+    request
+}
+
+/// The durable body row alone — for a request the lane's own mint
+/// already recorded (a recheck the `waiting → ready` admission
+/// produced), where re-inserting the request row would conflict.
+#[allow(clippy::too_many_arguments)]
+fn bind_check_body_on(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    check_invocation_id: &str,
+    artifact_id: &str,
+    produced: &str,
+    evidence: &[String],
+) {
+    let request = check_request_v2(
+        w,
+        eid,
+        request_id,
+        check_invocation_id,
+        artifact_id,
+        produced,
+        evidence,
+    );
+    apply_effects(
+        store,
+        &[Effect::InsertWorkerRequestBody {
+            body: workloop_core::worker_v2::WorkerRequestBody {
+                request_id: request.request_id.clone(),
+                format_version: workloop_core::worker_v2::WORKER_REQUEST_V2_FORMAT.into(),
+                canonical_body: request.to_canonical_bytes(),
+                body_digest: request.digest(),
+            },
+        }],
+    );
+}
+
+/// The full bound-request record: the consumed request row a real
+/// dispatch wrote at mint, plus its exported body.
+#[allow(clippy::too_many_arguments)]
+fn bind_check_request_body_on(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    check_invocation_id: &str,
+    artifact_id: &str,
+    produced: &str,
+    evidence: &[String],
+) {
+    let request = check_request_v2(
+        w,
+        eid,
+        request_id,
+        check_invocation_id,
+        artifact_id,
+        produced,
+        evidence,
+    );
     apply_effects(
         store,
         &[
@@ -7573,7 +7665,7 @@ fn bind_check_request_body(
             Effect::InsertWorkerRequestBody {
                 body: workloop_core::worker_v2::WorkerRequestBody {
                     request_id: request.request_id.clone(),
-                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    format_version: workloop_core::worker_v2::WORKER_REQUEST_V2_FORMAT.into(),
                     canonical_body: request.to_canonical_bytes(),
                     body_digest: request.digest(),
                 },
@@ -7602,8 +7694,30 @@ fn sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence() {
         "verification_argv[0]",
         VerificationOutcome::Inconclusive,
     );
-    bind_check_request_body(&store, &w, &e1, "uc1-check", artifact, &[judged]);
-    record_unassessed_observation(&store, &w, inconclusive_assessment("sha-1"));
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc1-check",
+        artifact,
+        "sha-1",
+        &[judged],
+    );
+    // The check's accepted `success` report and its bound incomplete
+    // verdict — the v2 lane's deciding evidence (#653).
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc1-check",
+        ReportClassification::Success,
+    );
+    record_unassessed_observation(
+        &store,
+        &w,
+        bound_to_check(inconclusive_assessment("sha-1"), "uc1-check"),
+    );
     // A later verification run converged on a different requirement —
     // conclusive evidence the bound request never carried.
     record_verification_result(
@@ -7648,8 +7762,28 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         "verification_argv[0]",
         VerificationOutcome::Inconclusive,
     );
-    bind_check_request_body(&store, &w1, &e1, "uc2-check", artifact1, &[judged]);
-    record_unassessed_observation(&store, &w1, inconclusive_assessment("sha-1"));
+    bind_check_request_body_on(
+        &store,
+        &w1,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc2-check",
+        artifact1,
+        "sha-1",
+        &[judged],
+    );
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc2-check",
+        ReportClassification::Success,
+    );
+    record_unassessed_observation(
+        &store,
+        &w1,
+        bound_to_check(inconclusive_assessment("sha-1"), "uc2-check"),
+    );
 
     // A newer run that is itself still inconclusive is not conclusive
     // evidence either.
@@ -7664,8 +7798,28 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         "verification_argv[0]",
         VerificationOutcome::Inconclusive,
     );
-    bind_check_request_body(&store, &w2, &e2, "uc3-check", artifact2, &[judged]);
-    record_unassessed_observation(&store, &w2, inconclusive_assessment("sha-1"));
+    bind_check_request_body_on(
+        &store,
+        &w2,
+        &e2,
+        &format!("{}:inv:1", e2.0),
+        "uc3-check",
+        artifact2,
+        "sha-1",
+        &[judged],
+    );
+    record_check_report(
+        &store,
+        &e2,
+        &format!("{}:inv:1", e2.0),
+        "uc3-check",
+        ReportClassification::Success,
+    );
+    record_unassessed_observation(
+        &store,
+        &w2,
+        bound_to_check(inconclusive_assessment("sha-1"), "uc3-check"),
+    );
     record_verification_result(
         &store,
         &e2,
@@ -7726,8 +7880,28 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
         "verification_argv[1]",
         VerificationOutcome::Inconclusive,
     );
-    bind_check_request_body(&store, &w, &e1, "uc4-check", artifact, &[judged]);
-    record_unassessed_observation(&store, &w, inconclusive_assessment("sha-1"));
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc4-check",
+        artifact,
+        "sha-1",
+        &[judged],
+    );
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc4-check",
+        ReportClassification::Success,
+    );
+    record_unassessed_observation(
+        &store,
+        &w,
+        bound_to_check(inconclusive_assessment("sha-1"), "uc4-check"),
+    );
 
     let report = sweep(&store, &config(), NOW).unwrap();
     let e = read_execution(&store, &e1);
@@ -7769,6 +7943,7 @@ fn an_inconclusive_assessment_settles_to_invariant_unproven() {
         &store,
         &w,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -8013,11 +8188,31 @@ fn a_violation_with_unjudged_evidence_rejudges_instead_of_pausing() {
         "verification_argv[0]",
         VerificationOutcome::Inconclusive,
     );
-    bind_check_request_body(&store, &w, &e1, "iv2-check", artifact, &[judged]);
-    // …and recorded a violation — but a newer conclusive result the
-    // bound request never carried means the violation is not the
-    // freshest judgment.
-    record_unassessed_observation(&store, &w, violation_assessment("sha-1"));
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "iv2-check",
+        artifact,
+        "sha-1",
+        &[judged],
+    );
+    // …and reported `negative` — the bound violation verdict — but a
+    // newer conclusive result the bound request never carried means
+    // the violation is not the freshest judgment.
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "iv2-check",
+        ReportClassification::Negative,
+    );
+    record_unassessed_observation(
+        &store,
+        &w,
+        bound_to_check(violation_assessment("sha-1"), "iv2-check"),
+    );
     record_verification_result(
         &store,
         &e1,
@@ -8040,6 +8235,652 @@ fn a_violation_with_unjudged_evidence_rejudges_instead_of_pausing() {
             .any(|r| r.execution_id == e1 && r.role == InvocationRole::InvariantCheck),
         "a new InvariantCheck re-judges the fresher evidence: {pending:?}"
     );
+}
+
+// ---- Invariant-lane settlement without the missing-assessment wedge (#653) ----
+
+/// The accepted `WorkerReport` fact the check's collection pass
+/// records — execution-scoped, first-write-wins, minus the CAS bodies
+/// no lane decision reads.
+fn record_check_report(
+    store: &SqliteStore,
+    eid: &ExecutionId,
+    request_id: &str,
+    check_invocation_id: &str,
+    classification: ReportClassification,
+) {
+    apply_effects(
+        store,
+        &[Effect::InsertObservation {
+            observation: Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: Some(eid.clone()),
+                fact: ObservationFact::WorkerReport {
+                    invocation_id: InvocationId(check_invocation_id.into()),
+                    request_id: request_id.into(),
+                    classification,
+                    report: None,
+                    log: None,
+                },
+                observed_unix_seconds: NOW,
+            },
+        }],
+    );
+}
+
+/// The same report delivered through the observation ingest — the
+/// event-driven entry the supervisor's `report()` writes.
+fn emit_check_report(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    check_invocation_id: &str,
+    classification: ReportClassification,
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(eid.clone()),
+            fact: ObservationFact::WorkerReport {
+                invocation_id: InvocationId(check_invocation_id.into()),
+                request_id: request_id.into(),
+                classification,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// One seeded settled-check wedge: Done writer, Done+exit0
+/// invariant-check Invocation with a durable v2 request body, the
+/// applied publish intents and the sealed review facts — everything
+/// minus the check's report and its Assessment. `produced` is the
+/// subject commit the check's bound request judged.
+fn check_wedge_on(store: &SqliteStore, tag: &str, produced: &str) -> (WorkId, ExecutionId) {
+    let (w, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(tag), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(store, &w, &e1, tag);
+    bind_check_request_body_on(
+        store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        &format!("{tag}-check"),
+        &format!("{tag}-coding/artifact.json"),
+        produced,
+        &[],
+    );
+    // The seeded writer + check stand in for the dispatches `:inv:0`
+    // and `:inv:1` produced: a recheck mints under the next counter.
+    let mut e = read_execution(store, &e1);
+    let from = e.state.clone();
+    e.invocations_used = 2;
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: from,
+        }],
+    );
+    (w, e1)
+}
+
+/// `check_wedge_on` with the seeded writer's produced commit — neither
+/// the landed head nor a stale revision — as the check's subject.
+fn check_wedge(store: &SqliteStore, tag: &str) -> (WorkId, ExecutionId) {
+    check_wedge_on(store, tag, "artifact-digest")
+}
+
+/// The lane's assessment facts on a Work — `(complete, items)` — for
+/// "never mint Assessment evidence" assertions.
+fn lane_assessments(store: &SqliteStore, w: &WorkId) -> Vec<ObservationFact> {
+    store
+        .transact(|tx| tx.observations_for_work(w))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::Assessment { .. }))
+        .map(|o| o.fact)
+        .collect()
+}
+
+/// #653 — the observed producing-path wedge: the check resolved
+/// `Done` on a proven `Exited{0}` but its accepted report classified
+/// `failure` — `invalid_request` the way the T-1a schema mismatch
+/// emitted it, `internal_error` the way the adopted-path run did —
+/// the report contract's no-automatic-retry class (v0.3 §6.1).
+/// `Done`+exit0 alone was never usable evidence: the lane settles to
+/// a named repair pause instead of parking `waiting|reconciliation`
+/// until the runtime bound, and the disposition is identical whether
+/// the report lands through observation ingest or a sweep pass sees
+/// it already durable.
+#[test]
+fn a_failed_check_report_pauses_the_lane() {
+    for (entry, code) in [("ingest", "invalid_request"), ("sweep", "internal_error")] {
+        let tag = format!("fr-{entry}");
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e1) = check_wedge(&store, &tag);
+        let check_id = format!("{tag}-check");
+        let classification = ReportClassification::Failure { code: code.into() };
+        if entry == "ingest" {
+            emit_check_report(
+                &store,
+                &w,
+                &e1,
+                &format!("{}:inv:1", e1.0),
+                &check_id,
+                classification,
+            );
+        } else {
+            record_check_report(
+                &store,
+                &e1,
+                &format!("{}:inv:1", e1.0),
+                &check_id,
+                classification,
+            );
+            sweep(&store, &config(), NOW).unwrap();
+        }
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "{entry}: the failed check settles to a named operator hold"
+        );
+        assert_eq!(
+            e.repair_prerequisites,
+            vec![RepairPrerequisite::OperatorDecision],
+            "{entry}: the hold requires an operator decision"
+        );
+        let reason = e.pause_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains(code),
+            "{entry}: the pause names the closed reason code: {reason:?}"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.classification == "invariant_check_failed"),
+            "{entry}: the decision ledger names the classification: {decisions:?}"
+        );
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|r| r.role != InvocationRole::InvariantCheck),
+            "{entry}: §6.1 authorizes no automatic retry mint"
+        );
+        assert!(
+            lane_assessments(&store, &w).is_empty(),
+            "{entry}: no Assessment evidence is manufactured"
+        );
+    }
+}
+
+/// #653 — the adopted-path wedge: an `adopt`-bound Work's check ran
+/// against the adopted head and reported `failed/internal_error`.
+/// The adopted scope reads every recorded check the same way — the
+/// same named pause, through the same decision row.
+#[test]
+fn a_failed_check_report_pauses_the_adopted_lane() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &adopt("ad-fr", 'a', "cr-8"), NOW).unwrap(),
+    );
+    let check_id = "ad-fr-check".to_string();
+    let request_id = format!("{}:inv:check", e1.0);
+    let mut check = recorded_check_invocation(&e1, &check_id);
+    check.request_id = request_id.clone();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: check },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, &check_id),
+            },
+        ],
+    );
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &request_id,
+        &check_id,
+        "adopted/artifact.json",
+        &hex40('a'),
+        &[],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_check_report(
+        &store,
+        &w,
+        &e1,
+        &request_id,
+        &check_id,
+        ReportClassification::Failure {
+            code: "internal_error".into(),
+        },
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the adopted lane settles the same way"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("internal_error")),
+        "{:?}",
+        e.pause_reason
+    );
+    assert!(lane_assessments(&store, &w).is_empty());
+}
+
+/// #653 D6/D5 — `unavailable`, `absent`, and `invalid` check reports
+/// are settled non-positive evidence the lane answers with the same
+/// bounded recheck a missing check gets: `waiting → ready` under the
+/// per-produced-revision bound — never a park, never `checked`.
+#[test]
+fn nonpositive_check_reports_recheck_the_lane() {
+    for (tag, classification) in [
+        ("rc-unavail", ReportClassification::Unavailable),
+        (
+            "rc-invalid",
+            ReportClassification::Invalid {
+                reasons: vec!["report.malformed".into()],
+            },
+        ),
+        ("rc-absent", ReportClassification::Absent),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e1) = check_wedge(&store, tag);
+        emit_check_report(
+            &store,
+            &w,
+            &e1,
+            &format!("{}:inv:1", e1.0),
+            &format!("{tag}-check"),
+            classification,
+        );
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state,
+            ExecutionState::Ready,
+            "{tag}: the non-positive report re-drives the lane"
+        );
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .any(|r| r.execution_id == e1 && r.role == InvocationRole::InvariantCheck),
+            "{tag}: a fresh check is minted under the lane bound"
+        );
+        assert!(
+            lane_assessments(&store, &w).is_empty(),
+            "{tag}: no Assessment evidence is manufactured"
+        );
+    }
+}
+
+/// #653 D5/D6 exhaustion — the recheck bound is per produced
+/// revision: non-positive reports that keep resolving burn the lane
+/// bound and then pause with the classification naming the cause,
+/// never minting checks forever.
+#[test]
+fn nonpositive_check_reports_exhaust_the_lane_bound() {
+    for (tag, classification, classification_name) in [
+        (
+            "rx-absent",
+            ReportClassification::Absent,
+            "invariant_check_unsatisfied",
+        ),
+        (
+            "rx-unavail",
+            ReportClassification::Unavailable,
+            "invariant_check_unavailable",
+        ),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e1) = check_wedge(&store, tag);
+        record_check_report(
+            &store,
+            &e1,
+            &format!("{}:inv:1", e1.0),
+            &format!("{tag}-check"),
+            classification.clone(),
+        );
+        // Each re-minted check resolves `Done` on a proven exit 0 and
+        // reports the same non-positive class under its own request.
+        for seq in 1..=2 {
+            sweep(&store, &config(), NOW).unwrap();
+            assert_eq!(
+                read_execution(&store, &e1).state,
+                ExecutionState::Ready,
+                "{tag}: recheck {seq} minted"
+            );
+            let bound_request_ids: std::collections::BTreeSet<String> = store
+                .transact(|tx| {
+                    Ok(tx
+                        .invocations_for_execution(&e1)?
+                        .iter()
+                        .map(|i| i.request_id.clone())
+                        .collect())
+                })
+                .unwrap();
+            let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+            let request_id = pending
+                .iter()
+                .find(|r| {
+                    r.execution_id == e1
+                        && r.role == InvocationRole::InvariantCheck
+                        && !bound_request_ids.contains(&r.request_id)
+                })
+                .map(|r| r.request_id.clone())
+                .unwrap_or_else(|| panic!("{tag}: a check request is durable"));
+            let check_id = format!("{tag}-check-{seq}");
+            force_state(&store, &e1, ExecutionState::Waiting);
+            let mut check = recorded_check_invocation(&e1, &check_id);
+            check.request_id = request_id.clone();
+            apply_effects(
+                &store,
+                &[
+                    Effect::InsertInvocation { invocation: check },
+                    // The dispatch consumed the minted request at spawn.
+                    Effect::MarkRequestConsumed {
+                        request_id: request_id.clone(),
+                    },
+                    Effect::InsertObservation {
+                        observation: check_exit_observation(&e1, &check_id),
+                    },
+                ],
+            );
+            // The lane's mint already recorded the request row; the
+            // dispatch's exported body is what binds the subject.
+            bind_check_body_on(
+                &store,
+                &w,
+                &e1,
+                &request_id,
+                &check_id,
+                &format!("{tag}-coding/artifact.json"),
+                &hex40('9'),
+                &[],
+            );
+            record_check_report(&store, &e1, &request_id, &check_id, classification.clone());
+        }
+        // The bound is spent: two rechecks on one produced revision —
+        // the lane pauses instead of minting a third.
+        let report = sweep(&store, &config(), NOW).unwrap();
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "{tag}: the spent bound hands the lane to an operator: {report:?}"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.classification == classification_name),
+            "{tag}: exhaustion is named and observable: {decisions:?}"
+        );
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|r| r.role != InvocationRole::InvariantCheck),
+            "{tag}: no check past the bound"
+        );
+    }
+}
+
+/// #653 D3 — a `Done`+exit0 check whose report collection has not
+/// recorded a verdict yet is evidence in flight, never `checked`: the
+/// lane waits — the deferred-report sweep bounds the collection —
+/// and mints no replacement and no publish.
+#[test]
+fn a_check_awaiting_its_report_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) = check_wedge(&store, "pend");
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "collection in flight is a wait, never a settle"
+    );
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::Ci),
+        "the wait the world entered is the one it keeps: {:?}",
+        e.waiting_reason
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no duplicate check is minted over in-flight collection"
+    );
+    assert!(lane_assessments(&store, &w).is_empty());
+}
+
+/// #653 D9/D12 — a `success` report whose bound subject is neither
+/// the current target head nor the pending produced revision judges a
+/// stale artifact: evidence for a revision the lane no longer
+/// publishes, so it earns a bounded recheck — not the stale verdict.
+#[test]
+fn a_check_report_for_a_stale_subject_rechecks() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The check's bound subject is a commit that is neither the
+    // accepted head (`sha-1`) nor the produced token.
+    let (w, e1) = check_wedge_on(&store, "stale", &hex40('9'));
+    emit_check_report(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "stale-check",
+        ReportClassification::Success,
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "a stale-subject check earns a bounded recheck"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.execution_id == e1 && r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted for the live subject"
+    );
+}
+
+/// #653 D10 — a `success` report whose bound subject IS the current
+/// target head waits for the deferred bind: the binder owes the
+/// member verdicts and the lane parks on the report's pending
+/// assessment, never `checked` and never re-minted.
+#[test]
+fn a_success_report_awaiting_its_assessment_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The check's bound subject is the accepted head.
+    let (w, e1) = check_wedge_on(&store, "wait-bind", "sha-1");
+    emit_check_report(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "wait-bind-check",
+        ReportClassification::Success,
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the bind is in flight — neither settle nor recheck"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no recheck while the deferred bind owns the verdict"
+    );
+}
+
+/// #653 — the parameterized gate row: an earlier positive
+/// `Assessment` the current check never earned — stale, superseded,
+/// or unbound under a v2 lane — must NOT satisfy the gate when the
+/// check's own newer report is `failed`, `absent`, or `invalid`.
+/// Pre-fix the bare `Done`+exit0 record plus any positive fact
+/// completed the lane regardless of the report; post-fix the
+/// report's class drives the named disposition and the unearned
+/// positive never counts.
+#[test]
+fn a_stale_positive_assessment_never_satisfies_the_gate() {
+    for (tag, classification, settled) in [
+        (
+            "sp-failed",
+            ReportClassification::Failure {
+                code: "internal_error".into(),
+            },
+            ExecutionState::Paused,
+        ),
+        (
+            "sp-absent",
+            ReportClassification::Absent,
+            ExecutionState::Ready,
+        ),
+        (
+            "sp-invalid",
+            ReportClassification::Invalid {
+                reasons: vec!["report.malformed".into()],
+            },
+            ExecutionState::Ready,
+        ),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e1) = check_wedge(&store, tag);
+        // The earlier positive the current check did not earn —
+        // recorded against the same target, bound to nothing the
+        // lane's latest check produced.
+        emit_work_fact(&store, &w, positive_assessment("sha-1"));
+        emit_check_report(
+            &store,
+            &w,
+            &e1,
+            &format!("{}:inv:1", e1.0),
+            &format!("{tag}-check"),
+            classification,
+        );
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state, settled,
+            "{tag}: the newer non-positive report — not the stale positive — settles the lane: {e:?}"
+        );
+        assert_ne!(
+            e.state,
+            ExecutionState::Succeeded,
+            "{tag}: a stale positive never opens the publish gate"
+        );
+    }
+}
+
+/// #653 — late and duplicate report evidence re-derives the same
+/// disposition: the first accepted report stands, a replayed
+/// identical fact mints nothing twice, and a `WorkerReportConflict`
+/// changes no settled verdict.
+#[test]
+fn a_duplicate_or_conflicting_check_report_never_double_settles() {
+    for (tag, classification, settled) in [
+        (
+            "dup-failed",
+            ReportClassification::Failure {
+                code: "internal_error".into(),
+            },
+            ExecutionState::Paused,
+        ),
+        (
+            "dup-absent",
+            ReportClassification::Absent,
+            ExecutionState::Ready,
+        ),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e1) = check_wedge(&store, tag);
+        let check_id = format!("{tag}-check");
+        let request_id = format!("{}:inv:1", e1.0);
+        emit_check_report(
+            &store,
+            &w,
+            &e1,
+            &request_id,
+            &check_id,
+            classification.clone(),
+        );
+        assert_eq!(
+            read_execution(&store, &e1).state,
+            settled,
+            "{tag}: the first accepted report drives the named disposition"
+        );
+        // Re-deliver the identical fact — an at-least-once replay —
+        // then the conflicting-bytes marker the collector records when
+        // a second read disagrees.
+        emit_check_report(&store, &w, &e1, &request_id, &check_id, classification);
+        emit_work_fact(
+            &store,
+            &w,
+            ObservationFact::WorkerReportConflict {
+                invocation_id: InvocationId(check_id.clone()),
+                request_id: request_id.clone(),
+                accepted_report: None,
+                observed_report: None,
+            },
+        );
+        sweep(&store, &config(), NOW).unwrap();
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state, settled,
+            "{tag}: replayed and conflicting evidence re-derives the same state"
+        );
+        let checks: Vec<_> = store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.execution_id == e1 && r.role == InvocationRole::InvariantCheck)
+            .collect();
+        assert!(
+            checks.len() <= 1,
+            "{tag}: no duplicate mint over replayed evidence: {checks:?}"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+        let named = decisions
+            .iter()
+            .filter(|d| d.classification.starts_with("invariant_check_"))
+            .count();
+        assert!(
+            named <= 1,
+            "{tag}: the disposition is recorded once: {decisions:?}"
+        );
+    }
 }
 
 /// Settlement clears recorded deferrals on EVERY completion path: a
@@ -8356,6 +9197,7 @@ fn completion_requires_artifacts_publication_and_resolved_writers() {
                 occurrences: vec![],
             },
             ObservationFact::Assessment {
+                invocation_id: None,
                 target: target("head"),
                 set_digest: "invariants".into(),
                 complete: true,
@@ -8384,6 +9226,12 @@ fn completion_requires_artifacts_publication_and_resolved_writers() {
             read_execution(&store, &eid).state,
             if scenario == "complete" {
                 ExecutionState::Succeeded
+            } else if scenario == "unpublished" {
+                // The lane's gate evidence landing re-drives
+                // `maybe_publish`: no satisfied check exists, so the
+                // bounded re-mint runs — the same disposition a sweep
+                // pass reaches (#653).
+                ExecutionState::Ready
             } else {
                 ExecutionState::Waiting
             },

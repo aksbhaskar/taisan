@@ -791,6 +791,7 @@ fn head_bound_evidence_drives_success_only_for_the_current_head() {
             occurrences: vec![],
         });
         emit(ObservationFact::Assessment {
+            invocation_id: None,
             target: target("old"),
             set_digest: "invariants".into(),
             complete: true,
@@ -821,6 +822,7 @@ fn head_bound_evidence_drives_success_only_for_the_current_head() {
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("new"),
         set_digest: "invariants".into(),
         complete: true,
@@ -1326,6 +1328,7 @@ fn superseded_check_evidence_does_not_complete_the_work() {
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("sha-1"),
         set_digest: "invariants".into(),
         complete: true,
@@ -1418,6 +1421,7 @@ fn delayed_check_success_cannot_complete_the_work() {
         "assess-ok",
         NOW + 20,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -1535,6 +1539,7 @@ fn delayed_review_on_a_superseded_target_does_not_complete_the_work() {
         "assess-ok",
         NOW + 20,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,

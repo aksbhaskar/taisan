@@ -517,17 +517,27 @@ fn run_request(args: &Args, ws: &Path) {
             // `report_digest` covers the canonical body minus the
             // member, computed with the same helpers the supervisor's
             // classifier uses.
-            let (status, reason_code) = match mode {
-                "negative" => ("negative", "checks_failed"),
-                "findings" => ("negative", "findings_reported"),
-                "violated" => ("negative", "invariant_violated"),
-                "unavailable" => ("unavailable", "missing_required_input"),
-                "refused" => ("refused", "provider_refused"),
-                "limit_reached" => ("limit_reached", "deadline_reached"),
-                "failed" => ("failed", "internal_error"),
-                "oversize" => ("success", "completed"),
-                "wrong_identity" => ("success", "completed"),
-                _ => ("success", "completed"),
+            let (status, reason_code) = match mode
+                .strip_prefix("failed:")
+                .map(|code| ("failed", code))
+                .or_else(|| mode.strip_prefix("refused:").map(|code| ("refused", code)))
+            {
+                // `<status>:<code>` names the exact closed reason —
+                // the wire shape a real worker's typed refusal or
+                // failure takes.
+                Some(pair) => pair,
+                None => match mode {
+                    "negative" => ("negative", "checks_failed"),
+                    "findings" => ("negative", "findings_reported"),
+                    "violated" => ("negative", "invariant_violated"),
+                    "unavailable" => ("unavailable", "missing_required_input"),
+                    "refused" => ("refused", "provider_refused"),
+                    "limit_reached" => ("limit_reached", "deadline_reached"),
+                    "failed" => ("failed", "internal_error"),
+                    "oversize" => ("success", "completed"),
+                    "wrong_identity" => ("success", "completed"),
+                    _ => ("success", "completed"),
+                },
             };
             // `claimed_head` resolves at report time — after the
             // optional produced commit — so `HEAD` names exactly what

@@ -1802,6 +1802,7 @@ fn merge_is_outside_the_adapter_and_never_part_of_succeeded() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: opened.clone(),
                 head: rev("sha-1"),
@@ -1897,6 +1898,7 @@ fn a_superseded_positive_assessment_never_completes_the_invariant_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -1910,6 +1912,7 @@ fn a_superseded_positive_assessment_never_completes_the_invariant_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: false,
@@ -1942,11 +1945,20 @@ fn a_superseded_positive_assessment_never_completes_the_invariant_lane() {
     );
 
     let execution = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
+    // The newest assessment records a violation — the lane's honest
+    // bounded disposition is the operator pause a sweep would reach,
+    // never a `succeeded` the superseded positive would imply.
     assert_eq!(
         execution.state,
-        ExecutionState::Waiting,
+        ExecutionState::Paused,
         "the latest assessment is incomplete — a superseded positive \
          never seals the lane"
+    );
+    assert_eq!(
+        execution.pause_reason.as_deref(),
+        Some("invariant assessment recorded a violation"),
+        "{:?}",
+        execution.pause_reason
     );
 }
 
@@ -2053,6 +2065,7 @@ fn a_superseded_passed_invariant_check_never_completes_the_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: opened.clone(),
                 head: rev("sha-1"),
@@ -2368,6 +2381,7 @@ fn review_findings_from_the_host_block_the_review_lane_until_dispositioned() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: change.clone(),
                 head: rev("head-1"),
@@ -2939,6 +2953,7 @@ fn an_empty_review_stream_seals_a_complete_round_and_passes_the_review_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: change.clone(),
                 head: rev("head-1"),

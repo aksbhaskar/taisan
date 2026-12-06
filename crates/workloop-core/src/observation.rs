@@ -330,6 +330,16 @@ pub enum ObservationFact {
         set_digest: String,
         complete: bool,
         items: Vec<AssessmentItem>,
+        /// The `InvariantCheck` Invocation this assessment binds (#653):
+        /// the v2 binder stamps the Invocation whose report it judged,
+        /// so the lane can count only the verdict the *latest* check
+        /// earned — a stale or externally emitted fact can never
+        /// satisfy the gate for a check that did not produce it.
+        /// `None` on every fact that did not come through the v2
+        /// binder (s1 emissions, external ingest, v1 lanes); under a
+        /// v2 check an unbound fact never counts.
+        #[serde(default)]
+        invocation_id: Option<InvocationId>,
     },
     /// One durable stage-pipeline record. The loop writes an entry record
     /// when it enters a stage and terminal records as evidence arrives;
