@@ -459,7 +459,6 @@ where
     payloads.push(finalize);
 
     let leg_count = payloads.len();
-    let mut prepared_id = None;
     for (leg_index, payload) in payloads.into_iter().enumerate() {
         // The end of this leg's covered range — the `pending`
         // receipt's `next_offset` is the item's journaled position,
@@ -502,15 +501,22 @@ where
                     }
                 }
             }
-            ("prepared", true) => {
-                prepared_id = Some(
-                    receipt
-                        .result
-                        .get("prepared_id")
-                        .and_then(|p| p.as_str())
-                        .map(str::to_string)
-                        .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
-                );
+            ("prepared", _) => {
+                // Any leg may answer `prepared`: once the endpoint
+                // has committed this request, its bound-request
+                // shortcut answers `prepared` for every op bound to
+                // the identical digest/invocation/launch-config —
+                // e.g. a re-driven declare after a crash between the
+                // endpoint's finalize commit and the start mint.
+                // That verdict is bound to this request's content, so
+                // it ends the prepare phase — no later leg needs
+                // re-driving.
+                return receipt
+                    .result
+                    .get("prepared_id")
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()));
             }
             ("refused", _) => {
                 return Err(unavailable(format!(
@@ -525,7 +531,9 @@ where
             }
         }
     }
-    prepared_id.ok_or_else(|| fault("chunked prepare ended without a prepared answer".into()))
+    Err(fault(
+        "chunked prepare ended without a prepared answer".into(),
+    ))
 }
 
 impl RemoteDispatch for ProtocolDriver {

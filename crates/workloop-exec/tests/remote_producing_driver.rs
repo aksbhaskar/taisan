@@ -306,6 +306,10 @@ struct Shared {
     /// endpoint's journaled position never covered the chunk's
     /// bytes (`OutOfOrder`/lost journal).
     chunk_underreport: u32,
+    /// The endpoint already committed this request: every
+    /// transfer leg answers `prepared`, the bound-request shortcut
+    /// an `op_prepare` hits once the request record is `prepared`.
+    endpoint_committed: bool,
 }
 
 #[derive(Clone)]
@@ -342,6 +346,7 @@ impl ScriptedFactory {
                 finalize_pending: false,
                 finalize_unknown: 0,
                 chunk_underreport: 0,
+                endpoint_committed: false,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -375,6 +380,13 @@ impl ScriptedFactory {
     /// staged — the journaled position never covered its bytes.
     fn chunk_underreport(&self) {
         self.shared.lock().unwrap().chunk_underreport += 1;
+    }
+
+    /// The endpoint committed this request: every transfer leg
+    /// answers `prepared` from here on, the same bound-request
+    /// shortcut a committed request record gives `op_prepare`.
+    fn endpoint_committed(&self) {
+        self.shared.lock().unwrap().endpoint_committed = true;
     }
 }
 
@@ -433,49 +445,59 @@ impl RemoteTransport for ScriptedTransport {
         // the endpoint's pending/prepared vocabulary for any chunk
         // count, so the script only feeds the non-transfer ops.
         let transfer = &command.payload["transfer"];
-        let answer = match transfer["phase"].as_str() {
-            Some("declare") | Some("chunk") => Some(json!({
-                "status": "pending",
-                "transfer_id": transfer
-                    .get("manifest")
-                    .or_else(|| transfer.get("chunk"))
-                    .and_then(|c| c.get("transfer_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                // The honest per-item position an `Accepted` chunk
-                // reports — `next_offset` past the covered end.
-                "next_offset": if transfer["phase"].as_str() == Some("chunk")
-                    && shared.chunk_underreport > 0
-                {
-                    shared.chunk_underreport -= 1;
-                    json!(0)
-                } else {
-                    json!(transfer["chunk"]["offset"].as_u64().unwrap_or_default()
-                        + transfer["chunk"]["bytes"].as_u64().unwrap_or_default())
-                },
-            })),
-            Some("finalize") if shared.finalize_unknown > 0 => {
-                shared.finalize_unknown -= 1;
-                Some(json!({
-                    "status": "unknown",
-                    "reason": "unavailable",
-                }))
-            }
-            Some("finalize") => Some(if shared.finalize_pending {
-                json!({
+        let answer = if shared.endpoint_committed && transfer.get("phase").is_some() {
+            // The endpoint's bound-request shortcut: once the
+            // request record is `prepared` every bound leg answers
+            // `prepared` before the transfer phase even dispatches.
+            Some(json!({
+                "status": "prepared",
+                "prepared_id": "prep-1",
+            }))
+        } else {
+            match transfer["phase"].as_str() {
+                Some("declare") | Some("chunk") => Some(json!({
                     "status": "pending",
-                    "transfer_id": transfer["manifest"]["transfer_id"]
-                        .as_str()
+                    "transfer_id": transfer
+                        .get("manifest")
+                        .or_else(|| transfer.get("chunk"))
+                        .and_then(|c| c.get("transfer_id"))
+                        .and_then(|v| v.as_str())
                         .unwrap_or_default(),
-                    "next_offset": 0,
-                })
-            } else {
-                json!({
-                    "status": "prepared",
-                    "prepared_id": "prep-1",
-                })
-            }),
-            _ => shared.script.pop_front(),
+                    // The honest per-item position an `Accepted` chunk
+                    // reports — `next_offset` past the covered end.
+                    "next_offset": if transfer["phase"].as_str() == Some("chunk")
+                        && shared.chunk_underreport > 0
+                    {
+                        shared.chunk_underreport -= 1;
+                        json!(0)
+                    } else {
+                        json!(transfer["chunk"]["offset"].as_u64().unwrap_or_default()
+                            + transfer["chunk"]["bytes"].as_u64().unwrap_or_default())
+                    },
+                })),
+                Some("finalize") if shared.finalize_unknown > 0 => {
+                    shared.finalize_unknown -= 1;
+                    Some(json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                    }))
+                }
+                Some("finalize") => Some(if shared.finalize_pending {
+                    json!({
+                        "status": "pending",
+                        "transfer_id": transfer["manifest"]["transfer_id"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        "next_offset": 0,
+                    })
+                } else {
+                    json!({
+                        "status": "prepared",
+                        "prepared_id": "prep-1",
+                    })
+                }),
+                _ => shared.script.pop_front(),
+            }
         };
         match answer {
             Some(result) => ExecutorReceiptV1::new(
@@ -2712,4 +2734,56 @@ fn a_chunked_gap_pending_re_drives_and_refills() {
             format!("{}:prepare:{ordinal}", seeded.request_id)
         );
     }
+}
+
+/// The endpoint's bound-request shortcut answers `prepared` for
+/// every leg once the request record is committed — a crash
+/// between the endpoint's finalize commit and this pass's start
+/// mint re-drives legs that all answer `prepared`. The first such
+/// answer ends the prepare phase: the start mints under it, never
+/// a re-drive of the remaining upload legs (which would fault on
+/// `prepared` and wedge the request forever).
+#[test]
+fn a_committed_endpoint_answers_prepared_on_any_leg() {
+    let mut rig = rig("coding-chunked-committed");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-committed");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.finalize_pending();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // Pass 1: the legs land `pending`, the fresh finalize stays
+    // unproven — the pass faults without a recorded verdict.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "a pending finalize is an unproven fault: {err:?}"
+    );
+    let legs = factory.sent().len();
+
+    // The endpoint committed anyway — its finalize ran but the
+    // receipt never reached this driver. Every bound leg now
+    // answers `prepared` from the bound-request shortcut.
+    factory.endpoint_committed();
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        legs + 2,
+        "one fresh leg proves the commit, then the start mints — no upload re-drive"
+    );
+    assert_eq!(sent[legs].operation_kind, OperationKind::Prepare);
+    assert_eq!(
+        sent[legs].operation_id,
+        format!("{}:prepare:{}", seeded.request_id, legs + 1),
+        "the first unproven leg re-mints in its series"
+    );
+    assert_eq!(
+        sent[legs + 1].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
 }

@@ -73,7 +73,13 @@
   accepting the recorded answer as replay-complete, so a faulted
   leg never wedges the request on a verbatim `unknown`, and a
   recorded mid-stream position never pins a gap — the re-sent
-  chunks refill the journal in order.
+  chunks refill the journal in order. A `prepared` answer on any
+  leg ends the prepare phase outright: past the endpoint's commit,
+  its bound-request shortcut answers `prepared` for every op bound
+  to the identical request content
+  (`crates/workloop-executor/src/service.rs` `op_prepare`), so a
+  crash between the endpoint's finalize commit and the start mint
+  resumes by minting the start, never by re-driving the upload.
 - **Reclamation follows the verdict, not the error class.**
   `retire_on_refusal`
   (`crates/workloop-executor/src/service.rs`) removes the staging
@@ -107,7 +113,7 @@
 
 | Finding | Disposition | Settling code |
 | --- | --- | --- |
-| `unknown`/`pending` finalize comment described a replay-retry that the durable receipt makes unreachable (round 1, FIND-001) | Resolved in-change — comment corrected; wedge pinned by `a_chunked_finalize_pending_faults_and_replays_honestly` | `crates/workloop-executor/src/service.rs` Ok arm comment |
+| `unknown`/`pending` finalize comment described a replay-retry that the durable receipt makes unreachable (round 1, FIND-001) | Resolved in-change — comment corrected; wedge pinned by `a_chunked_finalize_pending_re_drives_and_stays_unproven` | `crates/workloop-executor/src/service.rs` Ok arm comment |
 | Op ordering by `operation_id` text hid the finalize's `prepared` receipt past nine chunk legs — crash between chunked prepare and start was unrecoverable (verdict `743ade89c81a`, FIND-005) | Resolved in-change — `ORDER BY rowid`; regression `ensure_started_finds_prepared_past_nine_chunked_legs` fails on the old ordering | `crates/workloop-store/src/sqlite.rs` `executor_operations_for_request` |
 | Faulted finalize (`Fault`/`Corrupt` → `unknown`) dropped the only staged copy; a re-issued finalize wedged at `Incomplete` (same verdict, FIND-006) | Resolved in-change — `pending`/`unknown` keep the staging; regression `a_chunked_finalize_keeps_staging_through_a_retryable_fault` | `crates/workloop-executor/src/service.rs` finalize Err arm |
 | Terminally refused chunks orphaned the staging dir forever (round-2 verdict) | Resolved in-change — `retire_on_refusal` drops the staging dir on `refused` only, shared by the chunk and finalize Err arms | `crates/workloop-executor/src/service.rs` `retire_on_refusal` |
@@ -120,6 +126,8 @@
 | Missing per-change security-review record for a required-tier diff | Resolved by this document | `docs/security/reviews/` |
 | Recorded `pending` receipts replayed verbatim — a mid-stream gap or an `Incomplete` finalize could never resume (round-5 verdict `8a32724bce74`) | Resolved in-change — a recorded `pending` joins `unknown` in the unproven class (`issue_prepare_leg` re-mints fresh; re-sent chunks repair the journal in order), and a fresh `pending` must report `next_offset` covering the leg's sent range | `crates/workloop-exec/src/remote_driver.rs` `issue_prepare_leg` / `chunked_prepare` |
 | Chunked finalize committed the payload manifest's item set without binding it to the declared manifest (same verdict) | Resolved in-change — `finalize` compares the payload's canonical bytes to `staging/<tid>/manifest.json`: different is `conflicting_replay`, absent is `input_invalid` (`Foreign`); regression `a_chunked_finalize_refuses_a_manifest_unequal_to_the_declared` | `crates/workloop-exec/src/remote_transfer.rs` `finalize` |
+| `prepared` accepted only on the finalize leg — a crash between the endpoint's commit and the start mint made every re-driven leg hit the bound-request `prepared` shortcut and fault forever (round-6 verdict `81861e018e7c`, blocker) | Resolved in-change — `prepared` on any leg ends the prepare phase (the shortcut's answer is bound to this request's digest/invocation/launch-config), so the start mints instead of re-driving the upload; regression `a_committed_endpoint_answers_prepared_on_any_leg` fails on the old arm | `crates/workloop-exec/src/remote_driver.rs` `chunked_prepare` |
+| Findings table cited a renamed regression `a_chunked_finalize_pending_faults_and_replays_honestly` (same verdict) | Resolved in-change — citation corrected to `a_chunked_finalize_pending_re_drives_and_stays_unproven` | this document |
 
 ## Residual risk
 
