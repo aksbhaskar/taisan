@@ -319,6 +319,9 @@ struct Shared {
     /// The next chunk legs drop: a transport fault — the command was
     /// sent, no receipt ever existed.
     collect_chunk_faults: u32,
+    /// The next chunk legs answer `unknown` — a retryable
+    /// `unavailable` answer the endpoint records as a real receipt.
+    collect_chunk_unknowns: u32,
 }
 
 /// The retained collection a `chunked_collect` fixture endpoint
@@ -377,6 +380,7 @@ impl ScriptedFactory {
                 endpoint_committed: false,
                 collection: None,
                 collect_chunk_faults: 0,
+                collect_chunk_unknowns: 0,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -436,6 +440,12 @@ impl ScriptedFactory {
     /// receipted.
     fn collect_chunk_fault(&self) {
         self.shared.lock().unwrap().collect_chunk_faults += 1;
+    }
+
+    /// The next collect chunk leg answers `unknown` — an unproven
+    /// answer that still records a receipt.
+    fn collect_chunk_unknown(&self) {
+        self.shared.lock().unwrap().collect_chunk_unknowns += 1;
     }
 }
 
@@ -519,6 +529,10 @@ fn collect_leg_answer(
             if shared.collect_chunk_faults > 0 {
                 shared.collect_chunk_faults -= 1;
                 return None;
+            }
+            if shared.collect_chunk_unknowns > 0 {
+                shared.collect_chunk_unknowns -= 1;
+                return Some(json!({"status": "unknown", "reason": "unavailable"}));
             }
             let item_id = transfer["item_id"].as_str().expect("chunk item_id");
             let offset = transfer["offset"].as_u64().expect("chunk offset") as usize;
@@ -3566,6 +3580,135 @@ fn a_chunked_collect_resume_resends_the_recorded_leg() {
         resent[0].payload["transfer"]["phase"].as_str(),
         Some("chunk"),
         "the faulted leg is the resent one"
+    );
+}
+
+/// A chunk leg answered `unknown` is a receipted-but-unproven answer:
+/// the pass ends on the bounded fault with every collect op
+/// receipted, and the next pass must resume the recorded pull — the
+/// skipped `unknown` leg's retry mints at the series end under the
+/// same payload — never re-mint the bare inline form, whose
+/// `incomplete` the walk would seal as a terminal `limit_exceeded`
+/// over a deliverable collection.
+#[test]
+fn a_chunked_collect_resume_after_an_unproven_leg() {
+    let rig = rig("chunked-collect-unknown-resume");
+    let seeded = seed_remote_coding(&rig, "remote-chunked-collect-unknown-resume");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "ccu",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    let big_log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+    // The first chunk leg answers `unknown` — a recorded receipt,
+    // so the halted pass leaves every collect op receipted.
+    factory.collect_chunk_unknown();
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    // The halted walk minted the `unknown` leg but no collection row.
+    let recorded = ops(&rig.store, &seeded.request_id)
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded.len(), 3, "inline + declare + the unproven leg");
+    assert!(
+        recorded.iter().all(|o| o.receipt_body.is_some()),
+        "every leg receipted — the resume is journaled state alone"
+    );
+    assert_eq!(collection_state(&rig.store, &seeded.request_id), None);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    // The resumed pass minted transfer legs only — never a second
+    // bare collect whose `incomplete` would seal the pull.
+    let sent = factory.sent();
+    let collects: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .collect();
+    assert!(
+        collects
+            .iter()
+            .skip(1)
+            .all(|c| c.payload.get("transfer").is_some()),
+        "every collect after the inline probe is a transfer leg"
+    );
+    let retried = collects
+        .iter()
+        .filter(|c| {
+            c.payload["transfer"]["phase"].as_str() == Some("chunk")
+                && c.payload["transfer"]["item_id"].as_str() == Some("handoff.json")
+        })
+        .count();
+    assert_eq!(
+        retried, 2,
+        "the unproven first slice is re-pulled under a fresh op id"
     );
 }
 

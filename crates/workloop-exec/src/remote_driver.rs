@@ -1465,6 +1465,30 @@ fn drive_collection(
         // attempts; a fresh id only once every recorded collect is
         // receipted.
         None => {
+            // A series already carrying §6 transfer legs is a pull in
+            // flight halted with every leg receipted — an `unknown`
+            // answer or a bounded fault. Resuming the walk is the
+            // journaled store's whole purpose: a bare mint here would
+            // answer `incomplete` over the same over-bound collection
+            // and the walk would read that stray receipt as a leg's
+            // answer, sealing `limit_exceeded` over a collection the
+            // endpoint still serves (#650).
+            if collect_transfer_in_flight(&ops) {
+                return drive_collect_transfer(
+                    store,
+                    config,
+                    transport,
+                    env,
+                    fields,
+                    &request,
+                    &invocation,
+                    &terminal,
+                    &policy,
+                    max_faults,
+                    now_unix_seconds,
+                    &mut local_report,
+                );
+            }
             let ordinal = count_kind(&ops, OperationKind::Collect);
             let mut payload = deadline_payload(fields, now_unix_seconds);
             payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
@@ -1659,6 +1683,19 @@ fn drive_collection(
             Ok(false)
         }
     }
+}
+
+/// True when the recorded `collect` series already carries a §6
+/// transfer leg (#650) — a pull in flight the next pass must resume
+/// from the journaled store and the receipted series, never re-enter
+/// through the bare inline form. The leg membership lives in the
+/// recorded command's own `transfer` member, so a replayed ledger
+/// alone decides it.
+fn collect_transfer_in_flight(ops: &[ExecutorOperation]) -> bool {
+    ops.iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .filter_map(|o| ExecutorCommandV1::parse(&o.command_body).ok())
+        .any(|c| c.payload.get("transfer").is_some())
 }
 
 /// The recorded `collect` receipt that committed this durable row —
