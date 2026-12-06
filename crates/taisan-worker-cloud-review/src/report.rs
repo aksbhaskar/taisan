@@ -180,9 +180,26 @@ fn finalize(request: &WorkerRequestV2, out_dir: &Path, report: &mut Value) -> Re
     Ok(())
 }
 
-/// Truncate a findings vec to the closed member bound.
+/// Truncate a findings vec to the closed member bound. A verdict
+/// carrying more than the bound is reported as truncated evidence —
+/// the retained set keeps `MAX_REPORT_MEMBERS - 1` findings plus a
+/// marker claim naming the drop, never a silent cut.
 pub fn cap_findings(findings: Vec<Value>) -> Vec<Value> {
-    findings.into_iter().take(MAX_REPORT_MEMBERS).collect()
+    if findings.len() <= MAX_REPORT_MEMBERS {
+        return findings;
+    }
+    let total = findings.len();
+    let keep = MAX_REPORT_MEMBERS - 1;
+    let mut kept: Vec<Value> = findings.into_iter().take(keep).collect();
+    kept.push(json!({
+        "key": "cap:verdict-findings-truncated",
+        "summary": format!(
+            "verdict carried {total} findings; the report member bound retains \
+             {keep} — {} findings dropped",
+            total - keep
+        ),
+    }));
+    kept
 }
 
 // ----------------------------------------------------------------------
@@ -192,6 +209,21 @@ pub fn cap_findings(findings: Vec<Value>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_findings_marks_a_truncated_set() {
+        let big: Vec<Value> = (0..MAX_REPORT_MEMBERS + 5)
+            .map(|i| json!({"key": format!("f{i}"), "summary": "s"}))
+            .collect();
+        let capped = cap_findings(big);
+        assert_eq!(capped.len(), MAX_REPORT_MEMBERS);
+        let marker = capped.last().unwrap();
+        assert_eq!(marker["key"], "cap:verdict-findings-truncated");
+        assert!(marker["summary"].as_str().unwrap().contains("dropped"));
+        let small = vec![json!({"key": "a", "summary": "s"})];
+        assert_eq!(cap_findings(small).len(), 1);
+    }
+
     use workloop_core::worker_v2::WorkerRequestV2;
 
     fn parsed_request() -> WorkerRequestV2 {

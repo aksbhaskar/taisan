@@ -13,14 +13,21 @@ use std::{
 };
 
 const POLL: Duration = Duration::from_millis(50);
+/// Bound on the retained end-of-stream diagnostic window.
+const TAIL_CAP: usize = 16 * 1024;
 /// Grace between SIGTERM and SIGKILL on the child process group.
 const KILL_GRACE: Duration = Duration::from_secs(3);
 
 pub struct Outcome {
     pub success: bool,
     pub code: Option<i32>,
+    /// The first `out_cap` bytes — the parse surface.
     pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    /// The actual end of each stream (bounded) — the diagnostic tail
+    /// `tail()` reports; for output under `TAIL_CAP` these equal the
+    /// full streams.
+    pub stdout_tail: Vec<u8>,
+    pub stderr_tail: Vec<u8>,
     pub timed_out: bool,
 }
 
@@ -28,13 +35,16 @@ impl Outcome {
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
-    pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
-    }
-    /// A bounded tail of stderr+stdout for the runtime log — evidence
-    /// text, never echoed into report reason members.
+    /// A bounded tail of stderr+stdout for the runtime log — the real
+    /// end of the child's output (the head-bounded parse buffers
+    /// truncate at `out_cap`), evidence text never echoed into report
+    /// reason members.
     pub fn tail(&self, max: usize) -> String {
-        let text = format!("{}{}", self.stderr_text(), self.stdout_text());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&self.stderr_tail),
+            String::from_utf8_lossy(&self.stdout_tail)
+        );
         let text = text.trim();
         if text.len() <= max {
             return text.to_string();
@@ -99,7 +109,8 @@ fn run_inner(
             success: false,
             code: None,
             stdout: vec![],
-            stderr: vec![],
+            stdout_tail: vec![],
+            stderr_tail: vec![],
             timed_out: true,
         });
     }
@@ -147,14 +158,32 @@ fn run_inner(
             thread::spawn(move || {
                 // Drain to EOF even past the capture cap: closing the
                 // read end early would EPIPE-kill a verbose child.
+                // Forwarded bytes stay bounded (`left`); the tail ring
+                // always holds the last TAIL_CAP bytes read so the
+                // process can report the real end of the stream.
                 let mut left = out_cap + 8192;
+                let mut tail: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send((tag | 2, tail));
+                            return;
+                        }
                         Ok(n) => {
+                            let b = &chunk[..n];
+                            if b.len() >= TAIL_CAP {
+                                tail.clear();
+                                tail.extend_from_slice(&b[b.len() - TAIL_CAP..]);
+                            } else {
+                                let over = (tail.len() + b.len()).saturating_sub(TAIL_CAP);
+                                if over > 0 {
+                                    tail.drain(..over.min(tail.len()));
+                                }
+                                tail.extend_from_slice(b);
+                            }
                             if left > 0 {
-                                if tx.send((tag, chunk[..n].to_vec())).is_err() {
+                                if tx.send((tag, b.to_vec())).is_err() {
                                     return;
                                 }
                                 left = left.saturating_sub(n);
@@ -168,7 +197,8 @@ fn run_inner(
     drop(tx);
 
     let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+    let mut stdout_tail = Vec::new();
+    let mut stderr_tail = Vec::new();
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -189,16 +219,18 @@ fn run_inner(
                     stdout.extend_from_slice(&b);
                 }
             }
-            Ok((_, b)) => {
-                if stderr.len() < out_cap {
-                    stderr.extend_from_slice(&b);
-                }
-            }
+            Ok((2, b)) => stdout_tail = b,
+            Ok((3, b)) => stderr_tail = b,
+            Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Ok(Some(s)) = child.try_wait() {
                     break Some(s);
                 }
+                // Both pipes closed but the child still runs —
+                // recv_timeout would return Disconnected instantly,
+                // so poll on the cadence instead of spinning.
+                thread::sleep(POLL);
             }
         }
     };
@@ -212,23 +244,21 @@ fn run_inner(
                     stdout.extend_from_slice(&b);
                 }
             }
-            Ok((_, b)) => {
-                if stderr.len() < out_cap {
-                    stderr.extend_from_slice(&b);
-                }
-            }
+            Ok((2, b)) => stdout_tail = b,
+            Ok((3, b)) => stderr_tail = b,
+            Ok(_) => {}
             Err(mpsc::TryRecvError::Empty) => thread::sleep(POLL),
             Err(mpsc::TryRecvError::Disconnected) => break,
         }
     }
     stdout.truncate(out_cap);
-    stderr.truncate(out_cap);
     let code = status.and_then(|s| s.code());
     Ok(Outcome {
         success: status.map(|s| s.success()).unwrap_or(false),
         code,
         stdout,
-        stderr,
+        stdout_tail,
+        stderr_tail,
         timed_out,
     })
 }
@@ -356,7 +386,8 @@ mod tests {
             success: true,
             code: Some(0),
             stdout: "xyz".as_bytes().to_vec(),
-            stderr: "マルチバイト".as_bytes().to_vec(), // 18 bytes
+            stdout_tail: "xyz".as_bytes().to_vec(),
+            stderr_tail: "マルチバイト".as_bytes().to_vec(),
             timed_out: false,
         };
         // 21 bytes total; byte 11 lands mid-バ so the boundary steps
@@ -364,5 +395,27 @@ mod tests {
         let tail = out.tail(10);
         assert!(tail.len() <= 10);
         assert_eq!(tail, "イトxyz");
+    }
+
+    /// R5-F3: `tail()` reports the real end of the stream — the
+    /// head-bounded parse buffer truncates at out_cap, the tail
+    /// window holds the actual last bytes.
+    #[cfg(unix)]
+    #[test]
+    fn tail_reports_the_end_of_oversized_output() {
+        let out = run(
+            &["/bin/sh".to_string()],
+            &[
+                "-c".into(),
+                "head -c 65536 /dev/zero | tr '\\0' 'x'; printf 'FINAL-MARKER'".into(),
+            ],
+            &[],
+            Duration::from_secs(10),
+            1024,
+        )
+        .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout.len(), 1024); // head-bounded parse surface
+        assert!(out.tail(64).ends_with("FINAL-MARKER"));
     }
 }

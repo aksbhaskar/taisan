@@ -383,19 +383,8 @@ fn run_delegate(
         request.budget.max_runtime_seconds,
         Instant::now(),
     );
-    let outcome = procutil::run_with_env_deadline(
-        &cfg.delegate,
-        &[
-            "run".into(),
-            "--request".into(),
-            request_path.to_string_lossy().into_owned(),
-            "--out".into(),
-            out_dir.to_string_lossy().into_owned(),
-        ],
-        &env,
-        deadline,
-        0,
-    );
+    let tail = delegate_tail(cfg, request_path, out_dir);
+    let outcome = procutil::run_with_env_deadline(&cfg.delegate, &tail, &env, deadline, 0);
     match outcome {
         Ok(out) if out.timed_out => {
             // The delegate may have written its report in the kill
@@ -418,6 +407,29 @@ fn run_delegate(
 // ----------------------------------------------------------------------
 // shared helpers
 // ----------------------------------------------------------------------
+
+/// The delegate's argv tail — `run` plus the request/out paths, and
+/// the configured staging paths when a launch overrode the /taisan/
+/// defaults so the delegate does not silently fall back to defaults
+/// the supervisor never intended.
+fn delegate_tail(cfg: &Config, request_path: &Path, out_dir: &Path) -> Vec<String> {
+    let mut tail = vec![
+        "run".into(),
+        "--request".into(),
+        request_path.to_string_lossy().into_owned(),
+        "--out".into(),
+        out_dir.to_string_lossy().into_owned(),
+    ];
+    if cfg.runtime_auth != Path::new(SANDBOX_RUNTIME_AUTH) {
+        tail.push("--runtime-auth".into());
+        tail.push(cfg.runtime_auth.to_string_lossy().into_owned());
+    }
+    if cfg.provider_config != Path::new(SANDBOX_PROVIDER_CONFIG) {
+        tail.push("--provider-config".into());
+        tail.push(cfg.provider_config.to_string_lossy().into_owned());
+    }
+    tail
+}
 
 /// `true` when `out/report.json` holds a complete `report/2` body the
 /// delegate finished writing — classified against this request's
@@ -815,6 +827,28 @@ mod tests {
         // a spent deadline yields now, never a negative duration
         let d = request_deadline(1, 3600, started).unwrap();
         assert!(d <= Instant::now());
+    }
+
+    #[test]
+    fn delegate_tail_forwards_overridden_staging_paths() {
+        let tmp = env::temp_dir().join(format!("cr-tail-{}", std::process::id()));
+        let mut cfg = test_cfg(&tmp);
+        cfg.runtime_auth = PathBuf::from(SANDBOX_RUNTIME_AUTH);
+        cfg.provider_config = PathBuf::from(SANDBOX_PROVIDER_CONFIG);
+        // Defaults ride the delegate's own defaults — nothing extra.
+        assert_eq!(
+            delegate_tail(&cfg, Path::new("/r"), Path::new("/o")),
+            args(&["run", "--request", "/r", "--out", "/o"])
+        );
+        // Overridden staging paths are forwarded, never dropped.
+        cfg.runtime_auth = PathBuf::from("/x/auth");
+        cfg.provider_config = PathBuf::from("/x/bindings.json");
+        let t = delegate_tail(&cfg, Path::new("/r"), Path::new("/o"));
+        assert!(t.windows(2).any(|w| w == ["--runtime-auth", "/x/auth"]));
+        assert!(
+            t.windows(2)
+                .any(|w| w == ["--provider-config", "/x/bindings.json"])
+        );
     }
 
     #[test]

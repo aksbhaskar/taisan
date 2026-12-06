@@ -245,6 +245,10 @@ struct LaneCreds {
     gcp_key_json: Option<String>,
     /// Path to an operator-staged SA file already bound into the sandbox.
     gcp_key_path: Option<String>,
+    /// `CW_REVIEW_GH_*` mint material (repo_checkout only) — staged in
+    /// the same env file and forwarded only to the cwctl child;
+    /// ambient names stay deny-listed.
+    review_gh: Vec<(String, String)>,
 }
 
 fn load_creds(path: &Path) -> Result<LaneCreds, String> {
@@ -255,6 +259,7 @@ fn load_creds(path: &Path) -> Result<LaneCreds, String> {
         gh_token: None,
         gcp_key_json: None,
         gcp_key_path: None,
+        review_gh: Vec::new(),
     };
     for line in text.lines() {
         let line = line.trim();
@@ -270,6 +275,9 @@ fn load_creds(path: &Path) -> Result<LaneCreds, String> {
                 creds.gcp_key_json = Some(v.trim().to_string())
             }
             "GOOGLE_APPLICATION_CREDENTIALS" => creds.gcp_key_path = Some(v.trim().to_string()),
+            k if k.starts_with("CW_REVIEW_GH_") => {
+                creds.review_gh.push((k.to_string(), v.trim().to_string()))
+            }
             _ => {}
         }
     }
@@ -305,6 +313,9 @@ fn cwctl_env(
     }
     if let Some(dir) = &cc.cloudsdk_config {
         env.push(("CLOUDSDK_CONFIG".into(), dir.clone()));
+    }
+    for kv in &creds.review_gh {
+        env.push(kv.clone());
     }
     if let Some(p) = key_file {
         env.push((
@@ -709,19 +720,30 @@ fn interpret_collected(
     if result != "completed" {
         return Err(LaneFail::unavailable(format!("verdict result '{result}'")));
     }
+    // `findings` is a required array on a completed verdict — an
+    // absent or non-array member is a malformed cloud response, not
+    // zero findings.
+    let Some(arr) = verdict.get("findings").and_then(|v| v.as_array()) else {
+        return Err(LaneFail::unavailable(
+            "verdict.completed lacks the required findings array",
+        ));
+    };
     let mut findings = Vec::new();
-    if let Some(arr) = verdict.get("findings").and_then(|v| v.as_array()) {
-        for f in arr {
-            if f.get("disposition").and_then(|v| v.as_str()) != Some("finding") {
-                continue;
-            }
-            match report::map_finding(f)
-                .and_then(|m| ReportFinding::parse_member(&m).ok().map(|_| m))
-            {
-                Some(m) => findings.push(m),
-                None => log.note("dropping a finding that fails the report member schema"),
-            }
+    let mut skipped = 0usize;
+    for f in arr {
+        if f.get("disposition").and_then(|v| v.as_str()) != Some("finding") {
+            skipped += 1;
+            continue;
         }
+        match report::map_finding(f).and_then(|m| ReportFinding::parse_member(&m).ok().map(|_| m)) {
+            Some(m) => findings.push(m),
+            None => log.note("dropping a finding that fails the report member schema"),
+        }
+    }
+    if skipped > 0 {
+        log.note(format!(
+            "verdict carried {skipped} non-finding candidates (inconclusive or unresolved)"
+        ));
     }
     let findings = report::cap_findings(findings);
     log.note(format!("verdict completed; findings={}", findings.len()));
@@ -1067,6 +1089,9 @@ struct CapturedFile {
     status: Option<String>,
     additions: Option<u64>,
     deletions: Option<u64>,
+    /// The measured patch byte size (pass A); the retained text
+    /// (pass B) lands in `patch` only for the budget-retained set.
+    patch_bytes: Option<usize>,
     patch: Option<String>,
 }
 
@@ -1273,6 +1298,10 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
     }
     let mut files: Vec<CapturedFile> = Vec::with_capacity(listed.len());
     let mut total_patch_bytes = 0usize;
+    // Pass A — measure each file's patch byte size without retaining
+    // it: a 200-file diff times the per-call output cap is never
+    // buffered at once. Only the ≤CAPTURE_MAX_PATCH_BYTES retained
+    // set is read a second time below.
     for (path, status) in &listed {
         let (adds, dels) = stats.get(path).copied().unwrap_or((None, None));
         let mut file = CapturedFile {
@@ -1280,6 +1309,7 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
             status: status_name(status.chars().next().unwrap_or('?')),
             additions: adds,
             deletions: dels,
+            patch_bytes: None,
             patch: None,
         };
         // Binary entries (no line counts) and any per-file hunk over
@@ -1293,9 +1323,8 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
             if out.stdout.len() >= OUT_CAP {
                 missing.push(format!("diff_hunk:{path}"));
             } else {
-                let patch = String::from_utf8_lossy(&out.stdout).into_owned();
-                total_patch_bytes += patch.len();
-                file.patch = Some(patch);
+                file.patch_bytes = Some(out.stdout.len());
+                total_patch_bytes += out.stdout.len();
             }
         } else {
             missing.push(format!("diff_hunk:{path}"));
@@ -1303,29 +1332,43 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         files.push(file);
     }
 
-    // Patch-byte budget degrade — upstream `filesFromRaw` semantics:
-    // stats stay on every file; patch-bearing files are kept
-    // risk-first (changed lines descending, path ascending), the rest
-    // go stat-only, and the coverage marker records the degrade.
-    let mut coverage = Value::Null;
-    if total_patch_bytes > CAPTURE_MAX_PATCH_BYTES {
+    // Patch-byte budget — upstream `filesFromRaw` semantics: stats
+    // stay on every file; when the total exceeds the bound the files
+    // order risk-first (changed lines descending, path ascending) and
+    // the greedy fit keeps the most-changed hunks, the rest go
+    // stat-only and the coverage marker records the degrade.
+    let degraded = total_patch_bytes > CAPTURE_MAX_PATCH_BYTES;
+    if degraded {
         files.sort_by(|a, b| {
             b.changed_lines()
                 .cmp(&a.changed_lines())
                 .then_with(|| a.path.cmp(&b.path))
         });
-        let mut reviewed_bytes = 0usize;
-        let mut reviewed_files = 0usize;
-        for f in &mut files {
-            let Some(p) = &f.patch else { continue };
-            if reviewed_bytes + p.len() <= CAPTURE_MAX_PATCH_BYTES {
-                reviewed_bytes += p.len();
-                reviewed_files += 1;
-            } else {
-                missing.push(format!("diff_hunk:{}", f.path));
-                f.patch = None;
-            }
+    }
+    // Pass B — fetch the text only for patches that fit the budget.
+    let mut reviewed_bytes = 0usize;
+    let mut reviewed_files = 0usize;
+    for f in &mut files {
+        let Some(size) = f.patch_bytes else { continue };
+        if reviewed_bytes + size > CAPTURE_MAX_PATCH_BYTES {
+            missing.push(format!("diff_hunk:{}", f.path));
+            continue;
         }
+        let out = git(
+            "git diff file",
+            &["diff", &target.base, &target.head, "--", &f.path],
+        )?;
+        if out.stdout.len() >= OUT_CAP {
+            missing.push(format!("diff_hunk:{}", f.path));
+            continue;
+        }
+        let patch = String::from_utf8_lossy(&out.stdout).into_owned();
+        reviewed_bytes += patch.len();
+        reviewed_files += 1;
+        f.patch = Some(patch);
+    }
+    let mut coverage = Value::Null;
+    if degraded {
         coverage = json!({
             "total_files": files.len(),
             "reviewed_files": reviewed_files,
@@ -1426,7 +1469,8 @@ fn cwctl(
         success: false,
         code: None,
         stdout: vec![],
-        stderr: b"deadline".to_vec(),
+        stdout_tail: vec![],
+        stderr_tail: vec![],
         timed_out: true,
     })?;
     log.note(format!("$ cwctl {}", args.join(" ")));
@@ -1443,7 +1487,8 @@ fn cwctl(
                 success: false,
                 code: None,
                 stdout: vec![],
-                stderr: e.into_bytes(),
+                stdout_tail: vec![],
+                stderr_tail: e.into_bytes(),
                 timed_out: false,
             })
         }
@@ -1673,6 +1718,12 @@ mod tests {
         assert_eq!(c.gh_token.as_deref(), Some("tok123"));
         assert!(c.gcp_key_json.is_some());
 
+        // The CW_REVIEW_GH_* mint trio rides the same env file and is
+        // forwarded only to cwctl — ambient names stay deny-listed.
+        fs::write(&p, "CW_REVIEW_GH_APP_ID=42\nCW_REVIEW_GH_SECRET=s\n").unwrap();
+        let c = load_creds(&p).unwrap();
+        assert_eq!(c.review_gh.len(), 2);
+
         // malformed line refuses
         fs::write(&p, "NOEQUALS\n").unwrap();
         assert!(load_creds(&p).is_err());
@@ -1688,6 +1739,7 @@ mod tests {
             gh_token: Some("ghtok".into()),
             gcp_key_json: None,
             gcp_key_path: Some("/taisan/sa.json".into()),
+            review_gh: Vec::new(),
         };
         let gh = gh_env(&creds);
         assert_eq!(
@@ -1782,6 +1834,18 @@ mod tests {
         .unwrap();
         assert_eq!((s, r), ("success", "completed"));
         assert!(f.is_empty());
+
+        // `findings` is required on a completed verdict — absent or
+        // non-array is a malformed cloud response, never success.
+        for verdict in [
+            json!({"result": "completed"}),
+            json!({"result": "completed", "findings": "n/a"}),
+        ] {
+            assert!(
+                interpret_collected(&cc, &json!({"outcome": "completed"}), &verdict, &mut log)
+                    .is_err()
+            );
+        }
 
         for (status_doc, verdict, want) in [
             // timed out → limit_reached/deadline_reached
@@ -1902,7 +1966,8 @@ mod tests {
             success: false,
             code: None,
             stdout: vec![],
-            stderr: vec![],
+            stdout_tail: vec![],
+            stderr_tail: vec![],
             timed_out: true,
         };
         let f = cwctl_fail(
@@ -1933,7 +1998,8 @@ mod tests {
                 success: false,
                 code: Some(2),
                 stdout: vec![],
-                stderr: vec![],
+                stdout_tail: vec![],
+                stderr_tail: vec![],
                 timed_out: false,
             },
             None,
@@ -1971,6 +2037,7 @@ mod tests {
             gh_token: None,
             gcp_key_json: None,
             gcp_key_path: None,
+            review_gh: Vec::new(),
         };
         let cfg = crate::tests::test_cfg(&tmpdir("fakecfg"));
         let dir = tmpdir("fakebind");

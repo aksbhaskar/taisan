@@ -221,10 +221,13 @@ then sets `CLOUDSDK_CONFIG` on `cwctl`'s environment. Ambient
 `CLOUDSDK*` names stay deny-listed, so the fallback can only observe
 the explicitly configured directory, never operator config.
 
-`repo_checkout: true` additionally needs the `CW_REVIEW_GH_*` mint trio
-or a **pre-staged GH_TOKEN secret version** on the Cloud Run job's
-secret binding (preferred — the trio plus the SA key exceeds the
-4096-byte runtime-auth bound).
+`repo_checkout: true` additionally needs either a **pre-staged GH_TOKEN
+secret version** on the Cloud Run job's secret binding (preferred) or
+the `CW_REVIEW_GH_*` mint trio (`APP_KEY`/`APP_ID`/`SECRET`, optional
+`INSTALLATION_ID`) — when used, stage them as extra `KEY=VALUE` lines
+in the runtime-auth file and the shim forwards them to `cwctl`
+(ambient `CW_REVIEW_GH_*` names stay deny-listed; note the trio plus
+the SA key can exceed the 4096-byte runtime-auth bound).
 
 ### Sandbox tool visibility
 
