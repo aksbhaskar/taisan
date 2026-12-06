@@ -1,7 +1,11 @@
 //! The Cloud Run review lane: build the portable review bundle
-//! (contract `docs/review-pilot/contract.md` §3), dispatch it through
-//! `cwctl review-pilot`, poll to a terminal remote state, collect the
-//! results, and translate the verdict into a `report/2`.
+//! (bundle/request/verdict schemas per the infra repo's review-pilot
+//! contract — private, owner-verifiable locator `docs/review-pilot/
+//! contract.md` §3; the cwctl CLI surface this lane drives is
+//! `review-pilot verify-bundle|submit|status|cancel|collect`),
+//! dispatch it through `cwctl review-pilot`, poll to a terminal
+//! remote state, collect the results, and translate the verdict into
+//! a `report/2`.
 //!
 //! Submission happens entirely inside containment — every network
 //! call is a child tool (`gh`, `coding-worker`, `cwctl` → `gcloud`/
@@ -700,8 +704,11 @@ fn resolve_pull(
     deadline: Option<Instant>,
     log: &mut report::RuntimeLog,
 ) -> Result<PullRef, LaneFail> {
-    let query =
-        "query($id:ID!){node(id:$id){__typename ... on PullRequest{number baseRefOid headRefOid}}}";
+    // The node→repository binding is part of the identity check: a
+    // node id minted on another repository must never resolve through
+    // this repository's pull namespace (mirrors the reference
+    // resolver in workloop-github).
+    let query = "query($id:ID!){node(id:$id){__typename ... on PullRequest{number baseRefOid headRefOid repository{nameWithOwner}}}}";
     let out = tool(
         "gh api graphql",
         &[gh.to_string()],
@@ -720,10 +727,25 @@ fn resolve_pull(
     )?;
     let v: Value = serde_json::from_str(out.stdout_text().trim())
         .map_err(|e| LaneFail::unavailable(format!("graphql response parse: {e}")))?;
-    let node = &v["data"]["node"];
+    pull_ref_from_node(&v["data"]["node"], repo)
+}
+
+/// Interpret the resolved `node` as this repository's pull request. A
+/// node id minted on another repository — or on a non-PR object — is a
+/// typed refusal, never a number to bundle (INV-002).
+fn pull_ref_from_node(node: &Value, repo: &str) -> Result<PullRef, LaneFail> {
     if node.get("__typename").and_then(|t| t.as_str()) != Some("PullRequest") {
         return Err(LaneFail::missing(format!(
             "change id does not resolve to a PullRequest on {repo}"
+        )));
+    }
+    let nwo = node
+        .pointer("/repository/nameWithOwner")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if !nwo.eq_ignore_ascii_case(repo) {
+        return Err(LaneFail::missing(format!(
+            "change id resolves to {nwo}, not {repo}"
         )));
     }
     let number = node
@@ -926,7 +948,15 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String, u64)>) -> Result
             let data = fs::read(entry.path()).map_err(|e| e.to_string())?;
             let mut h = Sha256::new();
             h.update(&data);
-            out.push((rel, format!("{:x}", h.finalize()), data.len() as u64));
+            use std::fmt::Write;
+            let hex = h
+                .finalize()
+                .iter()
+                .fold(String::with_capacity(64), |mut s, b| {
+                    let _ = write!(s, "{b:02x}");
+                    s
+                });
+            out.push((rel, hex, data.len() as u64));
         } else {
             return Err(format!(
                 "special file in bundle: {}",
@@ -1412,6 +1442,45 @@ mod tests {
             (err.status, err.reason),
             ("unavailable", "missing_required_input")
         );
+    }
+
+    /// INV-002 / shadow-review F1: a `node(id:)` result must be bound
+    /// to the request's repository — a node minted elsewhere is a
+    /// typed refusal, never a pull number.
+    #[test]
+    fn node_resolution_refuses_a_cross_repo_pull() {
+        let node = serde_json::json!({
+            "__typename": "PullRequest",
+            "number": 42,
+            "baseRefOid": "a".repeat(40),
+            "headRefOid": "b".repeat(40),
+            "repository": {"nameWithOwner": "other-owner/other-repo"},
+        });
+        let err = pull_ref_from_node(&node, "ttbc-dev/taisan").err().unwrap();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "missing_required_input")
+        );
+
+        let own = pull_ref_from_node(
+            &serde_json::json!({
+                "__typename": "PullRequest",
+                "number": 42,
+                "baseRefOid": "a".repeat(40),
+                "headRefOid": "b".repeat(40),
+                "repository": {"nameWithOwner": "TTBC-DEV/TAISAN"},
+            }),
+            "ttbc-dev/taisan",
+        )
+        .unwrap();
+        assert_eq!(own.number, 42);
+        assert_eq!(own.base_oid, "a".repeat(40));
+
+        let not_pr = pull_ref_from_node(
+            &serde_json::json!({"__typename": "Issue", "number": 42}),
+            "ttbc-dev/taisan",
+        );
+        assert!(not_pr.is_err());
     }
 
     #[test]

@@ -39,10 +39,13 @@ impl Outcome {
         if text.len() <= max {
             return text.to_string();
         }
-        // Keep the tail — mid-string slicing would panic on a non-ASCII
-        // char boundary, so count chars.
-        let skip = text.chars().count() - max;
-        text.chars().skip(skip).collect()
+        // Keep the last `max` bytes — step forward to a UTF-8 char
+        // boundary so multi-byte text is never mid-sliced.
+        let mut idx = text.len() - max;
+        while !text.is_char_boundary(idx) {
+            idx += 1;
+        }
+        text[idx..].to_string()
     }
     pub fn status_text(&self) -> String {
         match self.code {
@@ -343,5 +346,23 @@ mod tests {
         .unwrap();
         assert!(out.success);
         assert!(out.stdout.is_empty());
+    }
+
+    /// Shadow-review F2: tail bounds bytes, never chars — multi-byte
+    /// text trims on a UTF-8 boundary and stays inside `max` bytes.
+    #[test]
+    fn tail_bounds_bytes_on_char_boundaries() {
+        let out = Outcome {
+            success: true,
+            code: Some(0),
+            stdout: "xyz".as_bytes().to_vec(),
+            stderr: "マルチバイト".as_bytes().to_vec(), // 18 bytes
+            timed_out: false,
+        };
+        // 21 bytes total; byte 11 lands mid-バ so the boundary steps
+        // forward — the tail keeps the newest end inside `max`.
+        let tail = out.tail(10);
+        assert!(tail.len() <= 10);
+        assert_eq!(tail, "イトxyz");
     }
 }

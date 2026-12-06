@@ -106,11 +106,15 @@ Only `disposition == "finding"` verdict members map to `findings[]`:
 
 ## Endpoint configuration (Track B)
 
-`endpoint.toml`:
+The change touches two sides: the endpoint's `endpoint.toml`
+(`EndpointConfig`, `deny_unknown_fields` — flat keys only) and the
+coordinator's installation record (where `worker_credential_ref` /
+`worker_provider_config` / `worker_model_api_hosts` live, as top-level
+installation fields — `docs/v0.4-acceptance-plan.md` §config).
+
+`endpoint.toml` — relevant keys (alongside the existing identity keys):
 
 ```toml
-[placement]
-# ... existing placement
 worker_argv = [
   "/usr/local/bin/taisan-worker-cloud-review",
   "--provider-config", "/taisan/provider-config",
@@ -129,13 +133,27 @@ worker_argv = [
 worker_model_api_hosts = [
   "api.anthropic.com",          # existing delegate/model egress
   "api.github.com",             # gh api (graphql + shadow fetch)
-  "oauth2.googleapis.com",      # GCP token endpoints
   "iamcredentials.googleapis.com",
+  "oauth2.googleapis.com",      # GCP token endpoints
   "run.googleapis.com",         # gcloud run jobs
   "storage.googleapis.com",     # GCS JSON-API bundle/results IO
 ]
+```
+
+`worker_model_api_hosts` entries must be bare lowercase host names,
+sorted and deduplicated, and the endpoint's `isolation_profile_id`
+must resolve to a profile carrying a sandbox primitive — an
+uncontained profile refuses a launch declaring egress or runtime-auth
+at prepare (`capability_missing`).
+
+Coordinator installation record — top-level fields:
+
+```toml
 worker_credential_ref = "file:/home/taisan/secrets/cloud-review.env"
 worker_provider_config = "/home/taisan/worker-bindings.json"
+worker_model_api_hosts = [
+  # must be a subset of the endpoint's worker_model_api_hosts
+]
 ```
 
 `/home/taisan/worker-bindings.json` (`taisan.worker.bindings/1`):

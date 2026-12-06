@@ -168,6 +168,13 @@ fn finalize(request: &WorkerRequestV2, out_dir: &Path, report: &mut Value) -> Re
         report["invariant_items"] = json!([]);
         report["report_digest"] = json!(report_v2_digest(&report_canonical_body(report)));
         body = canonical_json(report);
+        if body.len() as u64 > request.budget.max_report_bytes {
+            // Even the minimal echo cannot fit the declared bound — no
+            // schema-valid report exists under it. Refuse the write:
+            // absent classifies honestly, while a knowingly oversized
+            // file would be truncated into `invalid` and never parsed.
+            return Err("report.json cannot fit the declared max_report_bytes bound".into());
+        }
     }
     fs::write(out_dir.join("report.json"), &body).map_err(|e| format!("report.json: {e}"))?;
     Ok(())
@@ -238,7 +245,6 @@ mod tests {
     #[test]
     fn oversize_report_degrades_to_typed_failure() {
         let mut req = parsed_request();
-        req.budget.max_report_bytes = 200; // smaller than even a bare report
         let dir = std::env::temp_dir().join(format!("cr-rep2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -248,12 +254,16 @@ mod tests {
             }))
             .unwrap(),
         ];
+
+        // Bound that fits the degraded echo but not the member claims:
+        // a typed failure is written.
+        req.budget.max_report_bytes = 1024;
         write_final(
             &req,
             &dir,
             "negative",
             "findings_reported",
-            findings,
+            findings.clone(),
             serde_json::json!(null),
             serde_json::json!(null),
         )
@@ -263,6 +273,22 @@ mod tests {
         assert_eq!(report["status"], "failed");
         assert_eq!(report["reason"]["code"], "internal_error");
         assert_eq!(report["findings"].as_array().unwrap().len(), 0);
+
+        // Bound smaller than even the minimal echo: refuse — a
+        // knowingly oversized file classifies `invalid` and parses
+        // nowhere.
+        req.budget.max_report_bytes = 200;
+        let err = write_final(
+            &req,
+            &dir,
+            "negative",
+            "findings_reported",
+            findings,
+            serde_json::json!(null),
+            serde_json::json!(null),
+        )
+        .unwrap_err();
+        assert!(err.contains("max_report_bytes"));
         let _ = fs::remove_dir_all(&dir);
     }
 
