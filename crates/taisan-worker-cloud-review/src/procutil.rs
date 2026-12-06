@@ -294,29 +294,20 @@ fn kill_tree(child: &mut Child) {
 /// this filter is belt on top of the supervisor's allowlist, stripping
 /// anything a delegated role must not observe.
 pub fn ambient_env_sanitized() -> Vec<(String, String)> {
+    // Prefix classes match the documented deny surface — an
+    // enumerated list leaks every new name in a class (e.g.
+    // `CLOUDSDK_AUTH_ACCESS_TOKEN`, future `CW_REVIEW_GH_*` names).
+    // Explicit child env is overlaid after this baseline, so denying
+    // a class here never blocks the shim's own forwarding channels.
+    const DENY_PREFIX: &[&str] = &["GH_", "GITHUB_", "CLOUDSDK_", "CW_", "CWCTL_"];
     const DENY: &[&str] = &[
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_CONFIG_DIR",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_APPLICATION_CREDENTIALS_JSON",
-        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
-        "CLOUDSDK_CONFIG",
-        "CW_COORD_ROOT",
-        "CWCTL_CLOUD_TRANSPORT",
-        "CWCTL_CLOUD_FAKE_ROOT",
-        "CW_REVIEW_GCP_PROJECT",
-        "CW_REVIEW_REGION",
-        "CW_REVIEW_JOB",
-        "CW_REVIEW_BUNDLE_URI",
-        "CW_REVIEW_RESULTS_URI",
-        "CW_REVIEW_GH_APP_KEY",
-        "CW_REVIEW_GH_APP_ID",
-        "CW_REVIEW_GH_SECRET",
-        "CW_REVIEW_GH_INSTALLATION_ID",
     ];
     env::vars()
-        .filter(|(k, _)| !DENY.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            !DENY.contains(&k.as_str()) && !DENY_PREFIX.iter().any(|p| k.starts_with(p))
+        })
         .collect()
 }
 
@@ -337,6 +328,11 @@ mod tests {
         unsafe {
             std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", "/leak/me.json");
             std::env::set_var("GH_TOKEN", "leaktok");
+            // Prefix-class members not on any enumerated list must be
+            // denied too — the documented deny classes are prefix-wide.
+            std::env::set_var("CLOUDSDK_AUTH_ACCESS_TOKEN", "leaktok2");
+            std::env::set_var("GH_HOST", "evil.example");
+            std::env::set_var("CW_REVIEW_GH_FUTURE", "x");
         }
         let out = run(
             &["/usr/bin/env".to_string()],
@@ -349,11 +345,17 @@ mod tests {
         unsafe {
             std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
             std::env::remove_var("GH_TOKEN");
+            std::env::remove_var("CLOUDSDK_AUTH_ACCESS_TOKEN");
+            std::env::remove_var("GH_HOST");
+            std::env::remove_var("CW_REVIEW_GH_FUTURE");
         }
         assert!(out.success);
         let text = out.stdout_text();
         assert!(!text.contains("GOOGLE_APPLICATION_CREDENTIALS"));
         assert!(!text.contains("GH_TOKEN"));
+        assert!(!text.contains("CLOUDSDK_AUTH_ACCESS_TOKEN"));
+        assert!(!text.contains("GH_HOST"));
+        assert!(!text.contains("CW_REVIEW_GH_FUTURE"));
         // And the sanitized base still carries PATH so tools resolve.
         assert!(text.contains("PATH="));
     }

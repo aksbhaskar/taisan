@@ -735,10 +735,20 @@ fn interpret_collected(
             skipped += 1;
             continue;
         }
-        match report::map_finding(f).and_then(|m| ReportFinding::parse_member(&m).ok().map(|_| m)) {
-            Some(m) => findings.push(m),
-            None => log.note("dropping a finding that fails the report member schema"),
+        // A finding member that cannot map to the report member shape
+        // fails closed — a malformed verdict is a typed unavailable,
+        // never a silently-degraded completed.
+        let Some(m) = report::map_finding(f) else {
+            return Err(LaneFail::unavailable(
+                "verdict finding member lacks path/category/claim",
+            ));
+        };
+        if ReportFinding::parse_member(&m).is_err() {
+            return Err(LaneFail::unavailable(
+                "verdict finding fails the report member schema",
+            ));
         }
+        findings.push(m);
     }
     if skipped > 0 {
         log.note(format!(
@@ -773,6 +783,21 @@ struct PullRef {
     head_oid: String,
 }
 
+/// `gh api graphql` argv for the node-id resolution — every
+/// request-supplied value rides `-f` (a raw string field). `-F`
+/// would read an `@`-prefixed value as a FILENAME and send the file's
+/// contents to api.github.com — a credential path, not an option.
+fn graphql_node_args(query: &str, node_id: &str) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("id={node_id}"),
+    ]
+}
+
 /// `target.change` is the GitHub PR node/database id — resolve it to
 /// the display number + ref pins in one bounded GraphQL call.
 fn resolve_pull(
@@ -787,18 +812,11 @@ fn resolve_pull(
     // node id minted on another repository must never resolve through
     // this repository's pull namespace (mirrors the reference
     // resolver in workloop-github).
-    let query = "query($id:ID!){node(id:$id){__typename ... on PullRequest{number baseRefOid headRefOid repository{nameWithOwner}}}}";
+    const QUERY: &str = "query($id:ID!){node(id:$id){__typename ... on PullRequest{number baseRefOid headRefOid repository{nameWithOwner}}}}";
     let out = tool(
         "gh api graphql",
         &[gh.to_string()],
-        &[
-            "api".into(),
-            "graphql".into(),
-            "-f".into(),
-            format!("query={query}"),
-            "-F".into(),
-            format!("id={node_id}"),
-        ],
+        &graphql_node_args(QUERY, node_id),
         env,
         GRAPHQL_TIMEOUT,
         deadline,
@@ -1081,6 +1099,13 @@ fn verify_review_source(
     Ok(())
 }
 
+/// Per-file `git diff` argv — `--literal-pathspecs` because a leading
+/// `:` in a repo filename is pathspec magic even after `--`; a file
+/// named `:(exclude)*` must name itself, never a magic pattern.
+fn diff_file_args<'a>(base: &'a str, head: &'a str, path: &'a str) -> [&'a str; 6] {
+    ["--literal-pathspecs", "diff", base, head, "--", path]
+}
+
 /// One capture file member — the same names upstream `filesFromRaw`
 /// emits for `live-pr-capture` v1 (`status`/`additions`/`deletions`/
 /// `patch` all optional in the schema).
@@ -1318,7 +1343,7 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         if file.additions.is_some() || file.deletions.is_some() {
             let out = git(
                 "git diff file",
-                &["diff", &target.base, &target.head, "--", path],
+                &diff_file_args(&target.base, &target.head, path),
             )?;
             if out.stdout.len() >= OUT_CAP {
                 missing.push(format!("diff_hunk:{path}"));
@@ -1356,7 +1381,7 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         }
         let out = git(
             "git diff file",
-            &["diff", &target.base, &target.head, "--", &f.path],
+            &diff_file_args(&target.base, &target.head, &f.path),
         )?;
         if out.stdout.len() >= OUT_CAP {
             missing.push(format!("diff_hunk:{}", f.path));
@@ -1840,6 +1865,11 @@ mod tests {
         for verdict in [
             json!({"result": "completed"}),
             json!({"result": "completed", "findings": "n/a"}),
+            // FIND-035: a `finding` member missing its evidence fields
+            // fails closed — never dropped into a clean completed.
+            json!({"result": "completed", "findings": [
+                {"disposition": "finding", "line": 1},
+            ]}),
         ] {
             assert!(
                 interpret_collected(&cc, &json!({"outcome": "completed"}), &verdict, &mut log)
@@ -1955,6 +1985,28 @@ mod tests {
             "ttbc-dev/taisan",
         );
         assert!(not_pr.is_err());
+    }
+
+    /// FIND-033: a request-supplied node id must ride `-f` (raw
+    /// string) — `-F` reads `@`-prefixed values as filenames and would
+    /// exfiltrate the staged credential file to api.github.com.
+    #[test]
+    fn graphql_node_id_is_a_raw_string_field() {
+        let args = graphql_node_args("query{}", "@/taisan/runtime-auth");
+        assert!(!args.iter().any(|a| a == "-F"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-f", "id=@/taisan/runtime-auth"])
+        );
+    }
+
+    /// FIND-034: the per-file diff keeps repo filenames literal — a
+    /// `:`-leading name is pathspec magic otherwise, even after `--`.
+    #[test]
+    fn diff_file_argv_disables_pathspec_magic() {
+        let a = diff_file_args("b", "h", ":(exclude)*");
+        assert_eq!(a[0], "--literal-pathspecs");
+        assert_eq!(&a[4..], ["--", ":(exclude)*"]);
     }
 
     /// Shadow-review R2-F1: a cwctl call hitting only its own bound is

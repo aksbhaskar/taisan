@@ -52,14 +52,22 @@ impl RuntimeLog {
 
 /// One mapped cloud finding → report `findings[]` member. Bounds are
 /// enforced at construction: an over-bound field is truncated, never
-/// dropped silently — a member that still cannot satisfy the closed
-/// shape is refused by `ReportFinding::parse_member` downstream and
-/// counts as `member_error`.
+/// dropped silently. `None` means the verdict member is malformed —
+/// the caller refuses the verdict rather than degrading to a clean
+/// completed outcome.
 pub fn map_finding(f: &Value) -> Option<Value> {
     let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let line = f.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
     let category = f.get("category").and_then(|v| v.as_str()).unwrap_or("");
     let claim = f.get("claim").and_then(|v| v.as_str()).unwrap_or("");
+
+    // A `finding` verdict member must carry its evidence — a member
+    // missing path/category/claim is malformed cloud output, and the
+    // caller fails closed rather than emitting a fabricated
+    // `":0:"`-keyed member.
+    if path.is_empty() || category.is_empty() || claim.is_empty() {
+        return None;
+    }
 
     // Source-stable key: the same claim at the same spot keys the same
     // across rounds; `:` separators keep it human-legible in the
@@ -68,12 +76,7 @@ pub fn map_finding(f: &Value) -> Option<Value> {
         .chars()
         .take(MAX_MEMBER_KEY)
         .collect();
-    let summary = if claim.is_empty() {
-        format!("{category} at {path}:{line}")
-    } else {
-        claim.to_string()
-    };
-    let summary: String = summary.chars().take(MAX_MEMBER_SUMMARY).collect();
+    let summary: String = claim.chars().take(MAX_MEMBER_SUMMARY).collect();
     let position = if path.is_empty() {
         None
     } else {
@@ -209,6 +212,19 @@ pub fn cap_findings(findings: Vec<Value>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FIND-035: a `finding` member missing path/category/claim is
+    /// malformed, never a fabricated `":0:"` member.
+    #[test]
+    fn map_finding_refuses_evidenceless_members() {
+        for f in [
+            json!({"line": 1, "category": "bug", "claim": "x"}),
+            json!({"path": "a.rs", "category": "bug"}),
+            json!({"path": "a.rs", "claim": "x"}),
+        ] {
+            assert!(map_finding(&f).is_none());
+        }
+    }
 
     #[test]
     fn cap_findings_marks_a_truncated_set() {

@@ -29,9 +29,10 @@
 
 - **Credential fan-out is least-privilege and never inherited.**
   `procutil::run_inner` spawns with `env_clear()` plus the
-  `ambient_env_sanitized()` denylist base (`GH_TOKEN`, `GITHUB_TOKEN`,
-  `GH_CONFIG_DIR`, `GOOGLE_APPLICATION_CREDENTIALS{,_JSON}`,
-  `CLOUDSDK_*`, `CW_*` lane/mint names), then overlays the per-child
+  `ambient_env_sanitized()` denylist base (`GH_*`, `GITHUB_*`,
+  `GOOGLE_APPLICATION_CREDENTIALS{,_JSON}`,
+  `CLOUDSDK_*`, `CW_*`/`CWCTL_*` lane/mint names — prefix classes, so
+  new names in a class are denied too), then overlays the per-child
   additions: `GH_TOKEN` only for `gh`/`coding-worker` children;
   `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`/`GOOGLE_APPLICATION_CREDENTIALS`
   (pointing at the scratch file, not the value) plus the `CW_*`
