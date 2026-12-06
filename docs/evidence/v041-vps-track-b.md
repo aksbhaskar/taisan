@@ -1,9 +1,21 @@
 # Taisan v0.4.1 — VPS Integration Track B evidence (issue #636, G3)
 
 Session branch: `issue-636-vps-track-b` (base `origin/main` = `9e966bd`, post-#637).
-Target: `ssh taisan-vps` (root @ 13.140.251.64, Contabo Ubuntu 24.04, 8 vCPU / 23 GiB).
+Target: the VPS endpoint host over the `taisan-vps` ssh alias (x86_64,
+Ubuntu 24.04). Provider, network address, sizing, and login detail live
+in the operator's private run record — this document names hosts by
+role only, per the Track A convention.
 This document is the independent evidence record for Track B. All credentials are
 referenced by path only — values are never recorded.
+Private repositories and owner-local paths are cited by role, not by
+name: "the worker repo" (abbreviated `cw`) and "the private acceptance
+repository" (abbreviated `smoke`) are owner-only private repositories —
+the issue/PR numbers cited with them are owner-verifiable evidence
+locators that 404 publicly (AGENTS.md §Source references,
+docs/provenance.md). Owner-local file paths are likewise cited as
+operator-private locators, and owner-recorded runtime identities (the
+`actor-*` id quoted from store output below) remain verbatim as
+owner-run record data.
 
 ## Phase 1 — current-state reconnaissance (2026-12-06)
 
@@ -25,7 +37,7 @@ referenced by path only — values are never recorded.
 - `/home/taisan/secrets/` — `github.token`, `taisan-review-app.{json,pem}` present; **`model-api.key` MISSING** (`worker_credential_ref` target).
 - `/home/taisan/.ssh/` — only `authorized_keys`; the loopback keypair `taisan_executor_ed25519` missing ⇒ `finalize` never ran; `expected_identity_digest` still the all-zeros placeholder in `workloop.config.json`.
 - Transport creds + keypair are **locally generatable** per runbook §"Owner bootstrap" (`openssl rand`, `ssh-keygen`) — not owner-supplied secrets.
-- `model-api.key` = the model API key — owner-supplied; the proven Pi lane credential is `OPENCODE_API_KEY` at `/Users/shin/.secrets/opencode-api-key` (Mac side).
+- `model-api.key` = the model API key — owner-supplied; the proven Pi lane credential is `OPENCODE_API_KEY` at an owner-local secrets path on the Mac control host (owner-local locator — operator's private record).
 
 ### Deployed config (as found — Claude-flavored)
 
@@ -33,7 +45,7 @@ referenced by path only — values are never recorded.
 - `workloop.config.json`: same worker_argv in store record; `worker_credential_ref = file:.../model-api.key`; `worker_provider_config = /home/taisan/worker-bindings.json`; `worker_model_api_hosts = ["api.anthropic.com"]`; placement → ssh `taisan-vps-endpoint`, roles coding/fix/invariant_check/review all remote, verification remote.
 - `worker-bindings.json`: `{"format_version":"taisan.worker.bindings/1","model":"claude-opus-5-5","endpoint":"https://api.anthropic.com"}`.
 - `endpoint.toml`: `worker_argv = [wrap.sh, taisan-worker-claude, --runtime, ...]`; `isolation_profile_id = taisan-reference-v0.1` (bwrap); `worker_model_api_hosts = ["api.anthropic.com"]`; `[verification]` armed (taisan-verifier, npm egress).
-- `worker_dispatch.source_path = /home/taisan/src/coding-worker` = git mirror of the repo under work (`shimpeiws/coding-worker`), NOT the worker code install.
+- `worker_dispatch.source_path = /home/taisan/src/coding-worker` = git mirror of the worker repo under work (`cw`, private — owner-only), NOT the worker code install.
 
 ### Proven kanban Pi configuration (the reuse target)
 
@@ -89,13 +101,16 @@ From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `c
 - Coordinator ops: `taisan --db <db> --config workloop.config.json submit|run` —
   the store record is read live per command.
 - rui ingest: `rui init` + `rui source add taisan --bin <taisan> --config
-  <config.toml>` + `rui sync` — sync drives `taisan evidence export` over the
-  coordinator store. Needs a v0.4-compatible taisan CLI (runbook flag: verify
-  `rui sync` before retiring v0.3 db backup).
+  <workloop.config.json>` + `rui sync` — sync drives `taisan evidence export`
+  over the coordinator store. `--config` names the taisan JSON installation
+  record, not the TOML profile; the spawned `taisan` resolves `workloop.db`
+  relative to rui's working directory, so sync runs from `/home/taisan`
+  (verified in the run log below). Needs a v0.4-compatible taisan CLI
+  (runbook flag: verify `rui sync` before retiring v0.3 db backup).
 
 ---
 
-## Run log — 2025-12-06 (continued): Pi invocation end-to-end under remote custody
+## Run log — 2026-12-06 (continued): Pi invocation end-to-end under remote custody
 
 ### Blockers resolved this session
 
@@ -109,15 +124,15 @@ From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `c
    cw (`src/managed/remote-custody.ts`): `taisan.worker.artifact/1` manifest into
    the workspace before residue finalization, force-add past `.gitignore`,
    `taisan.remote.handoff/1` into `out/`; gated on `TAISAN_REMOTE_INVOCATION`.
-   PR shimpeiws/coding-worker#509.
+   Worker-repo PR #509 (private — owner-only).
 3. **Endpoint-seeded `info/exclude` refusal (cw#512)** — taisan workspace staging
    seeds `.git/info/exclude` with `__pycache__/`, `*.pyc`, `*.pyo`
    (`workloop-exec` `RESIDUE_EXCLUDE_PATTERNS`); cw's `workspaceGitIn` refused any
    active line → `unavailable/missing_required_input` (e-27:inv:0). Allowlist
-   extended (`ENDPOINT_RESIDUE_EXCLUDE_PATTERNS`). PR shimpeiws/coding-worker#513.
+   extended (`ENDPOINT_RESIDUE_EXCLUDE_PATTERNS`). Worker-repo PR #513 (private — owner-only).
 4. **Pi adapter on managed path (cw#506, earlier session)** — bindings/1
    `adapter`/`pi_bin` extension members select PiAdapter; describe probes the pi
-   binary. PR shimpeiws/coding-worker#507.
+   binary. Worker-repo PR #507 (private — owner-only).
 
 ### Evidence — e-28 / inv-33 (coding, smoke#107 ACCPROBE-R6)
 
@@ -125,7 +140,8 @@ From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `c
   **`handoff.json`**, **`objects.bundle`**
   (`194826e25ace58ab0efd61177e7ac72c6b95f7cb..23bf539eea15b3e0eb01d41c0582d87f0c73651c`).
 - Produced commit `23bf539` imported coordinator-side and pushed as `work/w-28`;
-  change request created: shimpeiws/coding-worker-smoke **PR #121** containing
+  change request created on the private acceptance repository — **PR #121**
+  (private — owner-only) — containing
   `ACCPROBE-R6.txt` ("v0.4 acceptance run r6 settle-binding probe" — the agent's
   actual work via the Pi runtime) and `artifact.json` (bound
   `taisan.worker.artifact/1`, `worker:"coding-worker"`, `status:"success"`).
@@ -155,9 +171,16 @@ instead of parking — possible coordinator-side follow-up issue.
 Runbook item "rui ingest — v0.4 store への rui sync 未実施" (G3) —
 executed this session. **Result: FAIL — a contract-strictness divergence
 between the producer and rui 0.1.0's wire validator, recorded verbatim
-below.** Nothing was committed to the rui index; the coordinator store
-was untouched (all access read-only, as the `taisan` user, so no
-root-owned WAL/journal could be left beside the store).
+below.** Nothing was committed to the rui index and no logical writes were
+issued against the coordinator store — every command ran a read-path query.
+The store is still opened read-write by `SqliteStore::open` (whose `init`
+runs `PRAGMA journal_mode=WAL`), so `-wal`/`-shm` sidecars and journal-mode
+stamps are possible filesystem effects of the open itself:
+`workloop.db-wal`/`-shm` are present on the host post-run, owned
+`taisan:taisan` like the store (whether this run created or merely updated
+them is not distinguishable — coordinator ops share the same open path).
+Running all probes as the `taisan` user keeps any such sidecar
+owner-consistent with the store.
 
 ### Binary surface
 
