@@ -1,12 +1,21 @@
 # Per-change security review — issue #644 (cloud-review worker shim)
 
-- **Reviewed head**: `3d1a769` (branch `issue-644-cloud-review-shim`,
-  two commits: the shim, then the manifest-review finding fixes).
+- **Reviewed head**: `6205806` (branch `issue-644-cloud-review-shim` —
+  the shim, the manifest-review finding fixes `3d1a769`, and the
+  shadow-review convergence commits `12877b8`/`6205806`). The record
+  was originally pinned at `3d1a769`; the later convergence deltas
+  were re-reviewed against the same checklist and the pin advanced —
+  re-verified surface: cwctl timeout classification (`cwctl_fail`),
+  bounded bundle-member reads (`walk`), `read_bounded` symlink/
+  regular-file gate, and the bindings-member `fake_root` forwarding.
+  This record file itself is the only content not covered by the pin
+  (it cannot name its own hash).
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, scoped to the new crate; an
   independent manifest-match pass (OpenCode `reviewer`, six findings,
-  all closed in `3d1a769`) is recorded in the review-loop findings
-  ledger.
+  all closed in `3d1a769`) and two shadow-review rounds (six + five
+  findings, all closed in `12877b8`/`6205806`) are recorded in the
+  review-loop findings ledger.
 - **Scope**: the new crate `crates/taisan-worker-cloud-review`
   (`main.rs`, `lane.rs`, `procutil.rs`, `report.rs`), `Cargo.lock`,
   and `docs/cloud-review-shim.md`. No existing production crate or
