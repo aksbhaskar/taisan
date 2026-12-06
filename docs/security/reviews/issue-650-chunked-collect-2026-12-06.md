@@ -1,6 +1,6 @@
 # Per-change security review — issue #650 / PR #651 (chunked collect pull for over-bound collections)
 
-- **Reviewed head**: `77210f2` (branch `issue-650-agent`, plus the
+- **Reviewed head**: `b25c09c` (branch `issue-650-agent`, plus the
   review-round fixes recorded below; this document rides one commit
   later and reviews the same code).
 - **Reviewer**: conv651 converge pass against PR verdicts
@@ -21,13 +21,19 @@
   the `transfer`-member dispatch and `chunked_collect` capability
   in `crates/workloop-executor/src/service.rs`
   (`BASE_CAPABILITIES`), the `invalid{limit_exceeded}` →
-  `RepairPause` settle arm in `crates/workloop-exec/src/work.rs`,
-  and the contract text in `docs/executor-transport-contract.md`.
+  `RepairPause` settle arm in `crates/workloop-core/src/work.rs`
+  (`terminal_report_outcome`), the collect scratch reclamation in
+  `crates/workloop-exec/src/isolation.rs` (`sweep_children`) plus
+  `remote_driver.rs` (`sweep_collect_scratch`), and the contract
+  text in `docs/executor-transport-contract.md`.
 - **Required tier**: `review-policy.md` "Review required" —
   `crates/workloop-executor/src/service.rs` and `runner.rs` are
   named surfaces (operation dispatch, staging and lifecycle), and
   the diff adds a new collect-direction wire extension plus a new
   read path over the Worker-visible `out/` tree.
+- **Verdict**: **approved-with-findings** — every finding below is
+  resolved in-change with regression coverage; the residual-risk
+  items are the accepted remainders, each named with its bound.
 
 ## Invariants checked at the settling code
 
@@ -96,6 +102,7 @@
 | Over-bound gather reclaimed `out/` but recorded no verdict — a pull `declare` re-gathered the stripped tree and answered `collection_incomplete`, misclassifying over-bound output as `Absent` and losing the `RepairPause` arm (verdict `bd3343a70916`, line 1541) | Resolved in-change — `COLLECTION_OVER_BOUND` tombstone; regression `an_overbound_reclaim_replays_limit_exceeded` | `crates/workloop-executor/src/runner.rs` `ensure_collection` |
 | `pending` collect answer entered the transfer walk without the `chunked_collect` capability check (same verdict, line 1604) | Resolved in-change — `drive_collect_transfer` gates the live session's declared capabilities before any resend or mint; regression `a_pending_collect_on_a_non_capable_endpoint_mints_no_transfer_legs` fails on the ungated code | `crates/workloop-exec/src/remote_driver.rs` `drive_collect_transfer` |
 | Missing per-change security-review record for a required-tier diff (same verdict, docs tier) | Resolved by this document | `docs/security/reviews/` |
+| `remote-collect`/`remote-collect-transfer` scratch trees had no reclaim path — bounded per request but unbounded over time (verdict `bd3343a70916`, `remote_driver.rs:1965`) | Resolved in-change — the pass-end `sweep_collect_scratch` keeps only requests whose collect question is open (report uncollected or acknowledge owed) and reclaims the rest, fenced cursors included; regression `a_finished_collect_reclaims_its_scratch_trees` fails on the un-swept code | `crates/workloop-exec/src/remote_driver.rs` `sweep_collect_scratch`, `crates/workloop-exec/src/isolation.rs` `sweep_children` |
 
 ## Residual risk
 
@@ -104,12 +111,12 @@
   mints fresh every pass — bounded per pass, unbounded in count,
   so the honest terminal remains deadline-abandon, identical to
   the inline `unknown` arm and to #648's prepare-direction note.
-- **Abandoned pulls leave scratch residue**: a pull the
-  coordinator never drives to a verdict leaves its
-  `remote-collect-transfer` staging under the sweep scratch root —
-  journaled, inert, and outside every Worker-visible tree; a
-  periodic sweep is the documented follow-up, same class as #648's
-  spool note.
+- **Live pulls hold their scratch for the life of the question**:
+  a pull that stays open (endpoint silent, verdict never landed)
+  keeps its `remote-collect*` trees — bounded per request by
+  `max_output_bytes`, reclaimed by the pass-end sweep once the
+  request's drive closes or fences; residue now requires an open
+  collect question, which is already the bounded retry surface.
 - **The tombstone is best-effort**: the marker write is
   `let _ =`-ignored by construction — a lost marker degrades to the
   pre-fix misclassification (`collection_incomplete`) rather than a
