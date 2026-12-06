@@ -40,6 +40,7 @@ use workloop_store::sqlite::{SqliteStore, StoreProbe};
 #[command(
     name = "taisan",
     bin_name = "taisan",
+    version,
     about = "taisan work orchestration loop (slice 0)"
 )]
 struct Cli {
