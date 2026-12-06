@@ -26,8 +26,8 @@ owner-run record data.
 | taisan v0.4.0 release tree | `/opt/taisan/v0.4.0/bin/`, `current -> v0.4.0` | release-shipped: `taisan`, `public-issue-selector`, `workloop-fixture-worker`, `taisan-worker-claude` (claude 2.1.334); source-built: `taisan-executor`, `taisan-verifier` (workloop-executor has no release asset) |
 | legacy helpers | `/opt/taisan/bin/` | `rui 0.1.0`, `mint-review-token`, stale v0.3.0 binaries (untouched, rollback only) |
 | rui | `/opt/taisan/bin/rui` + source `/home/taisan/src/rui` (not a git checkout; has `target/release/rui`) | `rui 0.1.0` — R0–R4 surface; "live interop with a real taisan CLI is separately gated" |
-| coding-worker | `/home/taisan/src/coding-worker` @ `49668e1` | **stale** — predates `src/pi/`; this is the dispatch `source_path` mirror, not the worker install |
-| pi runtime | not on host rootfs | exists only inside worker image `/root/cw-worker-a5afac5.tar.gz` (`rootfs/opt/pi-coding-agent`, `rootfs/etc/pi-agent-seed`) and build context `/root/cw-infra-git/scripts/worker/pi-seed/` |
+| worker code (cw) | stale source mirror under `/home/taisan/src/` @ `49668e1` | **stale** — predates the Pi-adapter source tree; this is the dispatch `source_path` mirror, not the worker install (dir name in the operator's record) |
+| pi runtime | not on host rootfs | exists only inside the cw-coord worker image (tarball path, image-internal rootfs locations, and the infra-repo build context recorded in the operator's record) |
 | systemd units | `/etc/systemd/system/taisan-{executor,coordinator}.service` | installed, enabled? — **inactive dead**; `ConditionPathExists` on both cred files ⇒ armed-dormant |
 | node | `/usr/local/bin/node` | v24.12.0 |
 
@@ -45,40 +45,44 @@ owner-run record data.
 - `workloop.config.json`: same worker_argv in store record; `worker_credential_ref = file:.../model-api.key`; `worker_provider_config = /home/taisan/worker-bindings.json`; `worker_model_api_hosts = ["api.anthropic.com"]`; placement → ssh `taisan-vps-endpoint`, roles coding/fix/invariant_check/review all remote, verification remote.
 - `worker-bindings.json`: `{"format_version":"taisan.worker.bindings/1","model":"claude-opus-5-5","endpoint":"https://api.anthropic.com"}`.
 - `endpoint.toml`: `worker_argv = [wrap.sh, taisan-worker-claude, --runtime, ...]`; `isolation_profile_id = taisan-reference-v0.1` (bwrap); `worker_model_api_hosts = ["api.anthropic.com"]`; `[verification]` armed (taisan-verifier, npm egress).
-- `worker_dispatch.source_path = /home/taisan/src/coding-worker` = git mirror of the worker repo under work (`cw`, private — owner-only), NOT the worker code install.
+- `worker_dispatch.source_path` points at the stale mirror dir named above — a git mirror of the worker repo under work (`cw`, private — owner-only), NOT the worker code install.
 
-### Proven kanban Pi configuration (the reuse target)
+### Proven ops-lane Pi configuration (the reuse target)
 
-From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `cw-automation-vps1`, a *different* cw-coord stack — NOT this taisan endpoint):
+From the ops-lane config on the control host (owner-local config path — operator's record): the worker lane targets a *different* cw-coord stack (its remote-executor host name recorded in the operator's record — NOT this taisan endpoint). Lane config key names are recorded in the operator's record; values:
 
-- `remote_adapter: pi` (dsh→pi 2026-12-03; pi restored 2026-12-05 after opencode-go provider added to seed)
-- `remote_image: cw-worker-unvalidated-20261204T225730Z-1071480`, fingerprint `53ef0f39…`, manifest_head `a5afac5`, receipt `/root/receipt-a5afac5.json` on taisan-vps — all-18-checks ok, `eligible_for_selection: true`
-- `remote_model_provider: opencode-go`, `remote_model_id: deepseek-v4.1-flash`
-- `remote_env_credentials`: `CMD_API_KEY=…/commandcode-api-key, OPENCODE_API_KEY=…/opencode-api-key` — resolves `${VAR}` apiKey templates in the seed catalog
-- pi-seed wrapper (`scripts/worker/pi-seed/pi` → `/usr/local/bin/pi` in image): seeds `/etc/pi-agent-seed/*` into the per-dispatch `--agent-dir` (copy-never-overwrites), then `exec /opt/pi-coding-agent/dist/bundle/cli.js "$@"`
-- `models.json` providers: `commandcode` (`api.commandcode.ai`, `${CMD_API_KEY}`) and `opencode-go` (`opencode.ai/inference/go/openai/v1`, `${OPENCODE_API_KEY}`), both openai-completions, model `deepseek-v4.1-flash`
+- remote adapter: `pi` (dsh→pi 2026-12-03; pi restored 2026-12-05 after a second model provider was added to the image seed)
+- remote image: a validated cw worker image — image id, fingerprint, manifest head, and its receipt path recorded in the operator's record — all-18-checks ok, `eligible_for_selection: true`
+- model provider / model id set per lane config (values in the operator's record)
+- env credentials: `OPENCODE_API_KEY` plus a second provider key (secret paths in the operator's record) — resolves `${VAR}` apiKey templates in the seed catalog
+- The image's pi-seed wrapper (source path and install path in the operator's record): seeds a pre-configured agent-config dir into the per-dispatch `--agent-dir` (copy-never-overwrites), then execs the bundled pi CLI inside the image
+- The seed `models.json` declares two openai-completions providers — one keyed by `${OPENCODE_API_KEY}` (provider names, endpoint URLs, and model id in the operator's record)
 
 ### Confirmed blockers (verified against real code, not hypotheses)
 
 1. **cw#459 bindings-format mismatch — REAL, still OPEN.** taisan producer mounts
    `format_version: "taisan.worker.bindings/1"` (`crates/workloop-exec/src/bindings.rs`,
-   `BINDINGS_FORMAT_VERSION`); cw consumer `src/managed/binding.ts` requires
-   `taisan.worker.provider-config/1` ⇒ every managed `run`/`describe` would refuse
+   `BINDINGS_FORMAT_VERSION`); the worker repo's managed-path binding consumer
+   requires `taisan.worker.provider-config/1` (consumer file:symbol locators in
+   the operator's record) ⇒ every managed `run`/`describe` would refuse
    `provider_config.*` before dispatch.
-2. **Managed path is opencode-hardcoded — REAL.** `managed run` calls
-   `resolveRuntimeBinding(env, "dsh"|"opencode")` and `managedOpenCodeOpener`;
-   `managed describe` probes `opencode --version`. No `--adapter` surface; PiAdapter
-   (`src/pi/adapter.ts`) is unreachable from `managed`. This is the "managed-path Pi
+2. **Managed path is opencode-hardcoded — REAL.** `managed run` hardcodes the
+   opencode runtime binding/opener (the consumer-side file:symbol locators are
+   recorded in the operator's record); `managed describe` probes
+   `opencode --version`. No `--adapter` surface; the Pi adapter module is
+   unreachable from `managed`. This is the "managed-path Pi
    selection + credential delivery" hypothesis → confirmed a cw-owned gap.
 3. **Pi runtime absent on host** — `pi` binary/bundle/seed exist only inside the
    cw-coord worker image tarball; the taisan supervisor runs the worker via bwrap
    containment on the host rootfs, so pi must be installed host-side.
-4. **Credential/env name mismatch** — managed `bindingSecrets` yields
-   `ctx.secrets = {runtime_auth: <cred>}`; the pi adapter overlays secret keys
-   verbatim into child env, so pi's `${OPENCODE_API_KEY}` template can never resolve
-   unless the managed path maps runtime-auth → the provider's declared env name.
+4. **Credential/env name mismatch** — the managed path's secret binding yields
+   the staged credential under a `runtime_auth` key; the pi adapter overlays
+   secret keys verbatim into child env, so pi's `${OPENCODE_API_KEY}` template
+   can never resolve unless the managed path maps runtime-auth → the provider's
+   declared env name.
 5. **Egress allowlist** — `worker_model_api_hosts = ["api.anthropic.com"]` on both
-   record and endpoint; pi+opencode-go needs `opencode.ai` (CONNECT proxy allowlist).
+   record and endpoint; the lane's configured model provider needs its API host
+   added to the CONNECT proxy allowlist (host in the operator's record).
 6. **Seed catalog visibility** — sandbox does not bind `/etc` (`SYSTEM_BINDS =
    /usr /bin /sbin /lib /lib64`; `/etc`, `/opt` excluded). Only absolute-path argv
    elements get per-arg binds (+ profile `ca_trust_paths`). Pi runtime/seed must
@@ -86,8 +90,8 @@ From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `c
 
 ### Wire/architecture facts verified
 
-- Managed entry surface: `coding-worker managed describe` / `managed run --request
-  --out` — argv-v2 transport (`taisan.worker.request/2`, `report/2`,
+- Managed entry surface: the cw binary's `managed describe` / `managed run
+  --request --out` — argv-v2 transport (`taisan.worker.request/2`, `report/2`,
   `declaration/1`); supervisor appends the subcommand to `worker_argv`.
 - `extra_binds()` binds absolute-path argv elements that exist on the host, ro at
   own path — directories bind whole trees.
@@ -112,27 +116,49 @@ From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `c
 
 ## Run log — 2026-12-06 (continued): Pi invocation end-to-end under remote custody
 
+### Credential bootstrap (run this session, between the Phase-1 snapshot and the live run)
+
+The Phase-1 state above (empty `creds/`, no loopback keypair, all-zeros
+`expected_identity_digest`, units dormant) was a snapshot of the host
+*before* owner bootstrap. The live run required — and this session
+executed — the runbook §"Owner bootstrap" steps first:
+
+- Transport creds generated and staged: `/home/taisan/executor/creds/`
+  now holds `endpoint.cred` + `coordinator.cred` (mode 0600, created
+  Dec 6 03:46) — satisfying the units' `ConditionPathExists` gate.
+- Loopback keypair `~taisan/.ssh/taisan_executor_ed25519{,.pub}`
+  generated and authorized (03:46–03:47).
+- `install finalize` ran: `workloop.config.json` now carries a real
+  `expected_identity_digest` (sha256, `f3fd9211d25c5b0a…`) replacing the
+  all-zeros placeholder (updated 04:18); the ssh Host block and
+  forced-command `authorized_keys` line are installed.
+- Units activated post-staging: `taisan-executor` and
+  `taisan-coordinator` are `active (running)` — executor up since
+  Dec 6 04:19:41, before the first managed dispatch below.
+
 ### Blockers resolved this session
 
 1. **`worker-stderr-wrap.sh` freshness collision** — the wrapper pre-wrote
-   `out/shim-stderr.log`, tripping cw's `assertFreshOutDir`. Fixed: stderr now
+   `out/shim-stderr.log`, tripping cw's fresh-output-dir assertion. Fixed: stderr now
    stages in tmpfs and lands in `out/` only after shim exit. Verified e-26:inv:0
    collected `report.json` + `runtime.log` (`status:"collected"`).
 2. **`artifact_json` capability missing (cw#508)** — taisan v2 dispatch requires
-   `artifact_json` for producing roles; cw `DECLARED_CAPABILITIES` lacked it →
+   `artifact_json` for producing roles; cw's declared-capability list lacked it →
    `failed/unsupported_role` (e-26:inv:0). Implemented remote-custody evidence in
-   cw (`src/managed/remote-custody.ts`): `taisan.worker.artifact/1` manifest into
+   cw (a managed-path module — file path in the operator's record):
+   `taisan.worker.artifact/1` manifest into
    the workspace before residue finalization, force-add past `.gitignore`,
    `taisan.remote.handoff/1` into `out/`; gated on `TAISAN_REMOTE_INVOCATION`.
    Worker-repo PR #509 (private — owner-only).
 3. **Endpoint-seeded `info/exclude` refusal (cw#512)** — taisan workspace staging
    seeds `.git/info/exclude` with `__pycache__/`, `*.pyc`, `*.pyo`
-   (`workloop-exec` `RESIDUE_EXCLUDE_PATTERNS`); cw's `workspaceGitIn` refused any
-   active line → `unavailable/missing_required_input` (e-27:inv:0). Allowlist
-   extended (`ENDPOINT_RESIDUE_EXCLUDE_PATTERNS`). Worker-repo PR #513 (private — owner-only).
+   (`workloop-exec` `RESIDUE_EXCLUDE_PATTERNS`); cw's workspace-git ingestion
+   refused any active line → `unavailable/missing_required_input` (e-27:inv:0).
+   Its endpoint-residue allowlist was extended (identifiers in the operator's
+   record). Worker-repo PR #513 (private — owner-only).
 4. **Pi adapter on managed path (cw#506, earlier session)** — bindings/1
-   `adapter`/`pi_bin` extension members select PiAdapter; describe probes the pi
-   binary. Worker-repo PR #507 (private — owner-only).
+   `adapter`/`pi_bin` extension members select the Pi adapter; describe probes
+   the pi binary. Worker-repo PR #507 (private — owner-only).
 
 ### Evidence — e-28 / inv-33 (coding, smoke#107 ACCPROBE-R6)
 
@@ -144,13 +170,16 @@ From `~/.hermes/devin-kanban.yaml` `coding_worker:` lane (remote executor → `c
   (private — owner-only) — containing
   `ACCPROBE-R6.txt` ("v0.4 acceptance run r6 settle-binding probe" — the agent's
   actual work via the Pi runtime) and `artifact.json` (bound
-  `taisan.worker.artifact/1`, `worker:"coding-worker"`, `status:"success"`).
+  `taisan.worker.artifact/1`, `worker:"coding-worker"` (worker-id field verbatim
+  — owner-run record data, same convention as the `actor-*` id above),
+  `status:"success"`).
 - inv-34 (`invariant_check`) ran and completed — read-only lane, no custody
   evidence, as designed. Execution then parked `waiting/ci` pending external
   PR signals (normal settle behavior, not a defect).
-- Deployed worker build: merged dist of cw branches `issue-506-managed-pi` +
-  `issue-508-remote-custody` + `issue-512-residue-excludes` at
-  `/usr/local/coding-worker/dist` (deploy-only branch `deploy-508-pi`);
+- Deployed worker build: merged dist of the cw feature branches behind PRs
+  #507/#509/#513 (branch names and the deploy-only merge branch recorded in
+  the operator's record), installed at the worker-dist path on taisan-vps
+  (path in the operator's record);
   `managed describe` on VPS declares `runtime:{product:"pi",version:"1.7.0"}`
   and `capabilities:[..., "artifact_json", ...]`.
 
@@ -352,9 +381,9 @@ The intended consumer is "a human or an agent" invoking
 `rui history|recall|explain` during investigation/repair
 (`docs/proposal-rui-evidence-export.md`; the proposal explicitly adds no
 callback from ship/review/converge, and no taisan crate invokes rui).
-coding-worker carries no rui references anywhere — `origin/main`, the
-deployed dist at `/usr/local/coding-worker/dist`, and the VPS source
-mirror all searched clean — so agent-level use is the only path, and it
+The worker repo (`cw`) carries no rui references anywhere — its mainline
+tree, the deployed dist (host path in the operator's record), and the
+VPS source mirror all searched clean — so agent-level use is the only path, and it
 is doubly unreachable today:
 
 1. **Empty index** — with sync failing, the committed index is zero and
