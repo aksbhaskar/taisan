@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 use workloop_core::domain::{ExecutionId, InvocationId, InvocationRole, sha256_hex};
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCommandV1, ExecutorIdentity,
-    ExecutorReceiptV1, OperationKind, collection_digest, endpoint_identity_digest,
-    executor_canonical_json, item_content_digest, launch_config_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1,
+    ExecutorIdentity, ExecutorReceiptV1, ExecutorTransferV1, OperationKind, TransferItemV1,
+    collection_digest, endpoint_identity_digest, executor_canonical_json, item_content_digest,
+    launch_config_digest,
 };
 use workloop_core::identity::AdapterId;
 use workloop_core::ports::ProbeOutcome;
@@ -3557,4 +3558,556 @@ fn verify_evidence_naming_a_foreign_identity_invalidates_the_collection() {
     .expect("collect");
     assert_eq!(receipt.result["status"], "invalid");
     assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+// ---------------------------------------------------------------------
+// Chunked input transfer (contract §6, #642): declare/chunk/finalize
+// inside `prepare` ops — the wire path an oversized export rides.
+// ---------------------------------------------------------------------
+
+/// A chunked `prepare` leg's payload — the launch config every op
+/// carries plus the phase member.
+fn transfer_payload(config: &serde_json::Value, transfer: serde_json::Value) -> serde_json::Value {
+    json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(config),
+        "transfer": transfer,
+    })
+}
+
+/// A manifest over literal bodies — `(item_id, path, body)` rows in
+/// the export's item-id grammar, chunked small enough to exercise
+/// multiple segments.
+fn test_manifest(
+    transfer_id: &str,
+    collection_id: &str,
+    items: &[(&str, &str, &[u8])],
+) -> ExecutorTransferV1 {
+    ExecutorTransferV1::declared(
+        transfer_id,
+        collection_id,
+        64,
+        items
+            .iter()
+            .map(|(item_id, path, body)| TransferItemV1 {
+                item_id: item_id.to_string(),
+                path: path.to_string(),
+                bytes: body.len() as u64,
+                digest: item_content_digest(body),
+            })
+            .collect(),
+    )
+    .expect("manifest declares")
+}
+
+/// One `declare` leg.
+fn send_declare(
+    service: &ExecutorService,
+    op: &str,
+    manifest: &ExecutorTransferV1,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        transfer_payload(
+            config,
+            json!({
+                "phase": "declare",
+                "manifest": serde_json::to_value(manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("declare receipt")
+}
+
+/// One `finalize` leg.
+fn send_finalize(
+    service: &ExecutorService,
+    op: &str,
+    manifest: &ExecutorTransferV1,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        transfer_payload(
+            config,
+            json!({
+                "phase": "finalize",
+                "manifest": serde_json::to_value(manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("finalize receipt")
+}
+
+/// One `chunk` leg with an explicit header — callers build the chunk
+/// so out-of-order and conflicting offsets are mintable.
+fn send_chunk(
+    service: &ExecutorService,
+    op: &str,
+    chunk: &ExecutorChunkV1,
+    body: &[u8],
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        transfer_payload(
+            config,
+            json!({
+                "phase": "chunk",
+                "chunk": serde_json::to_value(chunk).unwrap(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(body),
+            }),
+        ),
+    )
+    .expect("chunk receipt")
+}
+
+/// A chunked `prepare` stages the exact surface an inline `prepare`
+/// does — the same request record, the same `prepared/` layout.
+#[test]
+fn a_chunked_prepare_stages_the_inline_layout() {
+    let fx = fixture("chunked-prepare");
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let request = request_body();
+    let input: Vec<u8> = b"chunked-input-body".repeat(8);
+    let manifest = test_manifest(
+        "tr-in-test",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-seed.txt", "input/seed.txt", &input),
+            ("source-bundle", "source.bundle", b"bundle-bytes"),
+        ],
+    );
+
+    let receipt = send_declare(&fx.service, "op-declare", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["transfer_id"], "tr-in-test");
+    assert_eq!(receipt.result["next_offset"], 0);
+
+    // Every chunk lands `pending` with the journaled offset — the
+    // transfer's only durable form mid-sequence is the staging.
+    for (item_id, _, body) in [
+        ("request", "", request.as_slice()),
+        ("input-seed.txt", "", input.as_slice()),
+        ("source-bundle", "", b"bundle-bytes".as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+            assert_eq!(receipt.result["transfer_id"], "tr-in-test");
+        }
+    }
+    // No request record exists until the finalize op commits one —
+    // an interrupted transfer never half-binds the request.
+    assert!(fx.state.request(REQUEST_ID).expect("read").is_none());
+
+    let receipt = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(receipt.result["status"], "prepared");
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/request.json")).unwrap(),
+        request
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/input/seed.txt")).unwrap(),
+        input
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/workspace-items/source.bundle")).unwrap(),
+        b"bundle-bytes"
+    );
+    // The completed transfer's spool is reclaimed — the request owns
+    // the staged bodies from here on.
+    assert!(!fx._dir.join("state/transfers/complete/tr-in-test").exists());
+}
+
+/// A replayed declare and a replayed chunk are the contract's resume:
+/// byte-identical content answers `pending` at the journaled offset,
+/// a different digest at an occupied offset refuses
+/// `conflicting_replay` — and the terminal refusal retires the staged
+/// prefix, which no honest sequence can still resume.
+#[test]
+fn a_chunked_transfer_replays_and_conflicts_by_the_contract() {
+    let fx = fixture("chunked-replay");
+    let config = launch_config(now_seconds() + 3600);
+    let body: Vec<u8> = (0u8..200).collect();
+    let manifest = test_manifest(
+        "tr-in-replay",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request_body()),
+            ("input-a", "input/a", &body),
+        ],
+    );
+    send_declare(&fx.service, "op-declare-1", &manifest, &config);
+    // A byte-identical redeclare is the resume, not a conflict.
+    let receipt = send_declare(&fx.service, "op-declare-2", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+
+    let (first, first_body) =
+        workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &body)
+            .into_iter()
+            .next()
+            .expect("first chunk");
+    let receipt = send_chunk(&fx.service, "op-chunk-1", &first, first_body, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["next_offset"].as_u64().unwrap(), first.bytes);
+    // The same chunk again is a replay — answered at the same offset.
+    let receipt = send_chunk(&fx.service, "op-chunk-1b", &first, first_body, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    // A different body at an occupied offset is a conflicting replay —
+    // the header is well-formed over a same-size foreign body, and the
+    // staged bytes disagree with it.
+    let alt = vec![9u8; first.bytes as usize];
+    let mut other = first.clone();
+    other.chunk_digest = workloop_core::executor::chunk_body_digest(&alt);
+    let receipt = send_chunk(&fx.service, "op-chunk-2", &other, &alt, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+    // The terminal refusal retires the staging — the recorded verdict
+    // ends the sender's sequence and the journaled prefix cannot be
+    // resumed by it. A further op finds no declared session.
+    assert!(
+        !fx._dir
+            .join("state/transfers/staging/tr-in-replay")
+            .exists()
+    );
+    let (third, third_body) =
+        workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &body)
+            .into_iter()
+            .nth(2)
+            .expect("third chunk");
+    let receipt = send_chunk(&fx.service, "op-chunk-3", &third, third_body, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// A chunk naming an undeclared transfer, a manifest naming another
+/// request's collection, and a manifest over the bound limits all
+/// refuse — nothing stages for them.
+#[test]
+fn a_chunked_prepare_refuses_foreign_and_over_bound_transfers() {
+    let fx = fixture("chunked-refusals");
+    let config = launch_config(now_seconds() + 3600);
+    let manifest = test_manifest(
+        "tr-in-a",
+        REQUEST_ID,
+        &[("request", "request.json", &request_body())],
+    );
+
+    // A chunk for a transfer never declared has no staging to land in.
+    let body_value = request_body();
+    let (chunk, body) =
+        workloop_exec::remote_transfer::item_chunks(&manifest, "request", &body_value)
+            .into_iter()
+            .next()
+            .expect("chunk");
+    let receipt = send_chunk(&fx.service, "op-chunk-undeclared", &chunk, body, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+
+    // A manifest claiming another request's collection never binds —
+    // the transfer id alone cannot graft foreign input onto this
+    // request.
+    let foreign = test_manifest(
+        "tr-in-foreign",
+        "other-request",
+        &[("request", "request.json", &request_body())],
+    );
+    let receipt = send_declare(&fx.service, "op-declare-foreign", &foreign, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    // A manifest over the bound's declared limits refuses before a
+    // single byte stages.
+    let big = vec![0u8; 2 * 1024 * 1024];
+    let over = test_manifest(
+        "tr-in-over",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request_body()),
+            ("source-bundle", "source.bundle", &big),
+        ],
+    );
+    let receipt = send_declare(&fx.service, "op-declare-over", &over, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
+/// A finalize over an incomplete transfer is `pending` — the sender
+/// resumes, never retries into a different outcome; a tampered body
+/// refuses before anything stages.
+#[test]
+fn a_chunked_finalize_is_pending_until_every_byte_verifies() {
+    let fx = fixture("chunked-incomplete");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let input = vec![7u8; 128];
+    let manifest = test_manifest(
+        "tr-in-incomplete",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-a", "input/a", &input),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+
+    let receipt = send_finalize(&fx.service, "op-finalize-early", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    assert!(fx.state.request(REQUEST_ID).expect("read").is_none());
+
+    // A chunk body the declared digest does not cover refuses — the
+    // journaled offset never advances for it, and the terminal verdict
+    // retires the staging.
+    let (chunk, _) = workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &input)
+        .into_iter()
+        .next()
+        .expect("first chunk");
+    let tampered = vec![0u8; chunk.bytes as usize];
+    let receipt = send_chunk(&fx.service, "op-chunk-tampered", &chunk, &tampered, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+    assert!(
+        !fx._dir
+            .join("state/transfers/staging/tr-in-incomplete")
+            .exists()
+    );
+}
+
+/// The recorded-op replay covers the chunked sequence end to end:
+/// the same finalize op answers from its durable receipt, and a new
+/// finalize op after the record commits replays `prepared` — never a
+/// second stage.
+#[test]
+fn a_chunked_finalize_replays_through_the_recorded_receipt() {
+    let fx = fixture("chunked-finalize-replay");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-in-done",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    let (chunk, body) = workloop_exec::remote_transfer::item_chunks(&manifest, "request", &request)
+        .into_iter()
+        .next()
+        .expect("chunk");
+    send_chunk(&fx.service, "op-chunk", &chunk, body, &config);
+    let receipt = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(receipt.result["status"], "prepared");
+
+    // The same op id returns the recorded receipt verbatim.
+    let replay = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(replay.receipt_digest, receipt.receipt_digest);
+    // A fresh op after the binding exists replays `prepared` — the
+    // immutable-record rule, never a re-stage.
+    let again = send_finalize(&fx.service, "op-finalize-again", &manifest, &config);
+    assert_eq!(again.result["status"], "prepared");
+}
+
+/// A retryable fault at finalize — the store cannot traverse its own
+/// staging — answers `unknown` and keeps the journaled bytes: a
+/// re-issued finalize must retry against the same staged copy, not
+/// find a dropped directory and wedge at `Incomplete`.
+#[test]
+#[cfg(unix)]
+fn a_chunked_finalize_keeps_staging_through_a_retryable_fault() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        // Root ignores file modes; the fault path needs EACCES.
+        return;
+    }
+    let fx = fixture("chunked-fault-retry");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let input: Vec<u8> = b"retryable-fault-body".repeat(4);
+    let manifest = test_manifest(
+        "tr-in-fault",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-a", "input/a", &input),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (item_id, body) in [
+        ("request", request.as_slice()),
+        ("input-a", input.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+
+    // The staging directory becomes untraversable between the last
+    // chunk and the finalize — a retryable store fault, not a
+    // verdict on the staged bytes.
+    let staging = fx._dir.join("state/transfers/staging/tr-in-fault");
+    let saved = std::fs::metadata(&staging).expect("staging").permissions();
+    let mut locked = saved.clone();
+    locked.set_mode(0o000);
+    std::fs::set_permissions(&staging, locked).expect("lock staging");
+    let faulted = send_finalize(&fx.service, "op-finalize-1", &manifest, &config);
+    std::fs::set_permissions(&staging, saved).expect("restore staging");
+
+    assert_eq!(faulted.result["status"], "unknown");
+    assert!(
+        staging.is_dir(),
+        "an unknown finalize keeps the journaled staging"
+    );
+
+    // A fresh finalize op re-runs the faulted step and commits
+    // against the kept bytes — the only recovery path a coordinator
+    // has when the first receipt never recorded.
+    let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
+    assert_eq!(retried.result["status"], "prepared");
+}
+
+/// A retryable `unavailable` at `runner.stage` is an unproven
+/// `unknown`, not a recorded `refused` — the verdict would
+/// tombstone the request and the finalize arm would drop the
+/// finalized transfer, killing a fully-uploaded request on a
+/// transient IO error.
+#[test]
+fn a_chunked_finalize_maps_a_retryable_stage_fault_to_unknown() {
+    let fx = fixture("chunked-stage-fault");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-stage-fault",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (n, (chunk, body)) in
+        workloop_exec::remote_transfer::item_chunks(&manifest, "request", &request)
+            .into_iter()
+            .enumerate()
+    {
+        send_chunk(&fx.service, &format!("op-chunk-{n}"), &chunk, body, &config);
+    }
+
+    // A torn file where `runner.stage` must create its staging dir —
+    // the first durable write of the commit fails `unavailable`.
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(&request_dir).expect("request dir");
+    let blocker = request_dir.join("staging");
+    std::fs::write(&blocker, b"torn").expect("blocker");
+    let faulted = send_finalize(&fx.service, "op-finalize-1", &manifest, &config);
+    std::fs::remove_file(&blocker).expect("clear blocker");
+
+    assert_eq!(faulted.result["status"], "unknown");
+    assert_eq!(faulted.result["reason"], "unavailable");
+    assert!(
+        fx._dir
+            .join("state/transfers/complete/tr-stage-fault")
+            .is_dir(),
+        "an unknown finalize keeps the finalized transfer for the retry"
+    );
+
+    let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
+    assert_eq!(retried.result["status"], "prepared");
+}
+
+/// A finalize carrying a different manifest under the same
+/// `transfer_id` is `conflicting_replay` — the declared manifest is
+/// the session's identity, never the payload's own item set. A
+/// subset manifest would otherwise commit a `prepared` tree missing
+/// declared bytes.
+#[test]
+fn a_chunked_finalize_refuses_a_manifest_unequal_to_the_declared() {
+    let fx = fixture("chunked-manifest-conflict");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let workspace = b"workspace-body".to_vec();
+    let manifest = test_manifest(
+        "tr-mismatch",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("workspace", "workspace.bin", &workspace),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (item_id, body) in [("request", &request), ("workspace", &workspace)] {
+        for (n, (chunk, chunk_body)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                chunk_body,
+                &config,
+            );
+        }
+    }
+
+    // A finalize that drops the workspace item — the payload's own
+    // item set would stage a request missing declared bytes.
+    let subset = test_manifest(
+        "tr-mismatch",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    let refused = send_finalize(&fx.service, "op-finalize", &subset, &config);
+    assert_eq!(refused.result["status"], "refused");
+    assert_eq!(refused.result["reason"], "conflicting_replay");
+    assert!(
+        !fx._dir.join("state/transfers/staging/tr-mismatch").exists(),
+        "a refused verdict retires the staged bytes"
+    );
+}
+
+/// A finalize for a `transfer_id` that was never declared is
+/// `input_invalid` — no declared session exists to prove the item
+/// set against, so it can never commit.
+#[test]
+fn a_chunked_finalize_without_a_declare_is_refused_foreign() {
+    let fx = fixture("chunked-undeclared-finalize");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-undeclared",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    let refused = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(refused.result["status"], "refused");
+    assert_eq!(refused.result["reason"], "input_invalid");
 }

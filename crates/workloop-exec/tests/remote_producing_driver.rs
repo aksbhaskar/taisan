@@ -49,7 +49,7 @@ use workloop_exec::remote_driver::{
 };
 use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
 use workloop_exec::request_v2::{InvariantSetConfig, V2BudgetBounds, V2Dispatch};
-use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
+use workloop_exec::supervisor::{ExecError, PosixProcessControl, Supervisor};
 use workloop_exec::workspace::RepositorySource;
 use workloop_store::sqlite::SqliteStore;
 
@@ -296,21 +296,57 @@ fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<Posix
 struct Shared {
     script: VecDeque<Value>,
     sent: Vec<ExecutorCommandV1>,
+    /// The finalize leg answers `pending` — the endpoint journaled
+    /// fewer bytes than the manifest declares.
+    finalize_pending: bool,
+    /// The next finalize legs answer `unknown` — a retryable
+    /// `unavailable` fault at the endpoint's commit step.
+    finalize_unknown: u32,
+    /// The next chunk legs answer `pending` at offset zero — the
+    /// endpoint's journaled position never covered the chunk's
+    /// bytes (`OutOfOrder`/lost journal).
+    chunk_underreport: u32,
+    /// The endpoint already committed this request: every
+    /// transfer leg answers `prepared`, the bound-request shortcut
+    /// an `op_prepare` hits once the request record is `prepared`.
+    endpoint_committed: bool,
 }
 
 #[derive(Clone)]
 struct ScriptedFactory {
     incarnation: String,
+    capabilities: Vec<String>,
     shared: Arc<Mutex<Shared>>,
 }
 
 impl ScriptedFactory {
     fn up(script: Vec<Value>) -> (Arc<ProtocolDriver>, Self) {
+        Self::with_caps(script, vec!["workspace_read_only".to_string()])
+    }
+
+    /// An endpoint declaring the chunked-prepare mechanism — the
+    /// capability the oversized dispatch gates on.
+    fn up_chunked(script: Vec<Value>) -> (Arc<ProtocolDriver>, Self) {
+        Self::with_caps(
+            script,
+            vec![
+                "workspace_read_only".to_string(),
+                "chunked_prepare".to_string(),
+            ],
+        )
+    }
+
+    fn with_caps(script: Vec<Value>, capabilities: Vec<String>) -> (Arc<ProtocolDriver>, Self) {
         let factory = Self {
             incarnation: INCARNATION.into(),
+            capabilities,
             shared: Arc::new(Mutex::new(Shared {
                 script: script.into(),
                 sent: Vec::new(),
+                finalize_pending: false,
+                finalize_unknown: 0,
+                chunk_underreport: 0,
+                endpoint_committed: false,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -327,6 +363,31 @@ impl ScriptedFactory {
     fn sent(&self) -> Vec<ExecutorCommandV1> {
         self.shared.lock().unwrap().sent.clone()
     }
+
+    /// The finalize leg answers `pending` — the endpoint's honest
+    /// "journaled bytes are missing" answer.
+    fn finalize_pending(&self) {
+        self.shared.lock().unwrap().finalize_pending = true;
+    }
+
+    /// The next finalize leg answers `unknown` — the endpoint's
+    /// unproven answer when a retryable fault hits its commit step.
+    fn finalize_unknown(&self) {
+        self.shared.lock().unwrap().finalize_unknown += 1;
+    }
+
+    /// The next chunk leg answers `pending` reporting nothing
+    /// staged — the journaled position never covered its bytes.
+    fn chunk_underreport(&self) {
+        self.shared.lock().unwrap().chunk_underreport += 1;
+    }
+
+    /// The endpoint committed this request: every transfer leg
+    /// answers `prepared` from here on, the same bound-request
+    /// shortcut a committed request record gives `op_prepare`.
+    fn endpoint_committed(&self) {
+        self.shared.lock().unwrap().endpoint_committed = true;
+    }
 }
 
 impl RemoteSessionFactory for ScriptedFactory {
@@ -337,7 +398,7 @@ impl RemoteSessionFactory for ScriptedFactory {
     ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError> {
         Ok(Box::new(ScriptedTransport {
             incarnation: self.incarnation.clone(),
-            capabilities: vec!["workspace_read_only".to_string()],
+            capabilities: self.capabilities.clone(),
             shared: self.shared.clone(),
         }))
     }
@@ -380,7 +441,65 @@ impl RemoteTransport for ScriptedTransport {
     ) -> Result<ExecutorReceiptV1, TransportError> {
         let mut shared = self.shared.lock().unwrap();
         shared.sent.push(command.clone());
-        match shared.script.pop_front() {
+        // A chunked prepare leg answers by phase — the fixture mirrors
+        // the endpoint's pending/prepared vocabulary for any chunk
+        // count, so the script only feeds the non-transfer ops.
+        let transfer = &command.payload["transfer"];
+        let answer = if shared.endpoint_committed && transfer.get("phase").is_some() {
+            // The endpoint's bound-request shortcut: once the
+            // request record is `prepared` every bound leg answers
+            // `prepared` before the transfer phase even dispatches.
+            Some(json!({
+                "status": "prepared",
+                "prepared_id": "prep-1",
+            }))
+        } else {
+            match transfer["phase"].as_str() {
+                Some("declare") | Some("chunk") => Some(json!({
+                    "status": "pending",
+                    "transfer_id": transfer
+                        .get("manifest")
+                        .or_else(|| transfer.get("chunk"))
+                        .and_then(|c| c.get("transfer_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
+                    // The honest per-item position an `Accepted` chunk
+                    // reports — `next_offset` past the covered end.
+                    "next_offset": if transfer["phase"].as_str() == Some("chunk")
+                        && shared.chunk_underreport > 0
+                    {
+                        shared.chunk_underreport -= 1;
+                        json!(0)
+                    } else {
+                        json!(transfer["chunk"]["offset"].as_u64().unwrap_or_default()
+                            + transfer["chunk"]["bytes"].as_u64().unwrap_or_default())
+                    },
+                })),
+                Some("finalize") if shared.finalize_unknown > 0 => {
+                    shared.finalize_unknown -= 1;
+                    Some(json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                    }))
+                }
+                Some("finalize") => Some(if shared.finalize_pending {
+                    json!({
+                        "status": "pending",
+                        "transfer_id": transfer["manifest"]["transfer_id"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        "next_offset": 0,
+                    })
+                } else {
+                    json!({
+                        "status": "prepared",
+                        "prepared_id": "prep-1",
+                    })
+                }),
+                _ => shared.script.pop_front(),
+            }
+        };
+        match answer {
             Some(result) => ExecutorReceiptV1::new(
                 command_identity(command),
                 self.incarnation.clone(),
@@ -2170,4 +2289,501 @@ fn the_remote_handoff_drives_the_claim_check_and_republishes() {
     // `ClaimedHeadCheck` is the durable fence against re-emission.
     sup.drive_handoffs(&rig.store).unwrap();
     assert_eq!(claim_checks(&rig.store, &seeded.execution_id).len(), 1);
+}
+
+// =====================================================================
+// Dispatch past the inline bound: the §6 chunked prepare (#642)
+// =====================================================================
+
+/// Decode the URL-safe no-pad base64 `data_b64` members carry — the
+/// same alphabet `b64` produces.
+fn b64d(s: &str) -> Vec<u8> {
+    fn val(b: u8) -> u32 {
+        match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("not base64url: {b}"),
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3 + 3);
+    for chunk in bytes.chunks(4) {
+        let n: u32 = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (val(*b) << (18 - 6 * i)));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    out
+}
+
+/// Commit a file large enough that the exported source bundle can
+/// never fit one `prepare` command — the production-size shape the
+/// inline bound refused (#642). The bytes must be incompressible: a
+/// patterned blob deflates inside the bundle and the export would
+/// still fit inline.
+fn commit_oversized_source(rig: &mut Rig) {
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let big: Vec<u8> = (0..1500 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    std::fs::write(rig.source.join("big.bin"), &big).unwrap();
+    git(&rig.source, &["add", "."]);
+    git(&rig.source, &["commit", "-qm", "a production-size tree"]);
+    rig.head = git(&rig.source, &["rev-parse", "HEAD"]);
+}
+
+/// A remote dispatch whose exported input exceeds the 1 MiB inline
+/// bound rides the chunked sequence — `declare`, one `chunk` op per
+/// journaled segment, `finalize` — every leg a recorded `prepare` of
+/// the same request under deterministic ordinals, then `start`.
+#[test]
+fn a_remote_dispatch_past_the_inline_bound_prepares_chunked() {
+    let mut rig = rig("coding-chunked");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    let sent = factory.sent();
+    let (prepares, last) = sent.split_at(sent.len() - 1);
+    assert_eq!(last[0].operation_kind, OperationKind::Start);
+    // declare + request/goal/bundle segments + finalize — never the
+    // one inline prepare an oversized export cannot mint.
+    assert!(prepares.len() >= 5, "chunked legs: {} ops", prepares.len());
+    let phases: Vec<&str> = prepares
+        .iter()
+        .map(|c| c.payload["transfer"]["phase"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(phases[0], "declare");
+    assert_eq!(*phases.last().unwrap(), "finalize");
+    assert!(
+        phases[1..phases.len() - 1]
+            .iter()
+            .all(|phase| *phase == "chunk"),
+        "phases: {phases:?}"
+    );
+
+    // The deterministic ordinals the resume re-mints — prepare:1..N
+    // then start:1, all recorded before anything sent.
+    for (i, command) in prepares.iter().enumerate() {
+        assert_eq!(
+            command.operation_id,
+            format!("{}:prepare:{}", seeded.request_id, i + 1)
+        );
+    }
+    assert_eq!(
+        last[0].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(op_kinds(&rig.store, &seeded.request_id).len(), sent.len());
+
+    // Every leg is self-verifying and wire-legal: each op fits the
+    // command bound, each chunk body digests to its header, and the
+    // carried segments tile exactly the declared items.
+    let mut declared: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut carried: std::collections::BTreeMap<String, u64> = Default::default();
+    for command in prepares {
+        assert!(
+            command.to_canonical_bytes().unwrap().len()
+                <= workloop_core::executor::MAX_COMMAND_BYTES as usize,
+            "op {} exceeds the wire bound",
+            command.operation_id
+        );
+        let transfer = &command.payload["transfer"];
+        match transfer["phase"].as_str().unwrap() {
+            "declare" | "finalize" => {
+                assert_eq!(
+                    transfer["manifest"]["collection_id"],
+                    json!(seeded.request_id)
+                );
+                for item in transfer["manifest"]["items"].as_array().unwrap() {
+                    declared.insert(
+                        item["item_id"].as_str().unwrap().to_string(),
+                        item["bytes"].as_u64().unwrap(),
+                    );
+                }
+            }
+            _ => {
+                let chunk = &transfer["chunk"];
+                let body = b64d(transfer["data_b64"].as_str().unwrap());
+                assert_eq!(body.len() as u64, chunk["bytes"].as_u64().unwrap());
+                assert_eq!(
+                    workloop_core::executor::chunk_body_digest(&body),
+                    chunk["chunk_digest"].as_str().unwrap()
+                );
+                *carried
+                    .entry(chunk["item_id"].as_str().unwrap().to_string())
+                    .or_default() += body.len() as u64;
+            }
+        }
+    }
+    assert_eq!(carried, declared, "chunks tile the declared manifest");
+
+    // The request advanced under the chunked prepared id the same
+    // way an inline prepare commits it.
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.executor_operations_for_request(&seeded.request_id))
+            .unwrap()
+            .iter()
+            .all(|o| o.receipt_body.is_some()),
+        "every minted op carries its durable receipt"
+    );
+}
+
+/// An endpoint that never declared `chunked_prepare` refuses the
+/// oversized dispatch before any operation is recorded — the same
+/// terminal placement verdict the inline bound itself produced, so
+/// an undeclared wire shape is never sent.
+#[test]
+fn a_remote_dispatch_past_the_inline_bound_refuses_without_the_capability() {
+    let mut rig = rig("coding-chunked-nocap");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-nocap");
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+
+    assert!(
+        factory.sent().is_empty(),
+        "no command crosses before the capability check"
+    );
+    assert!(op_kinds(&rig.store, &seeded.request_id).is_empty());
+    assert!(
+        invocation_for(&rig.store, &seeded.request_id).is_none(),
+        "a refused prepare commits no Invocation"
+    );
+    let refused = execution_facts(&rig.store, &seeded.execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::DispatchRefused { code, detail, .. } => {
+                Some((code.clone(), detail.clone()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused[0].1.contains("chunked_prepare"),
+        "the refusal names the missing mechanism: {}",
+        refused[0].1
+    );
+}
+
+/// A finalize answered `pending` — the endpoint journaled fewer bytes
+/// than the manifest declares — is an unproven outcome, not a
+/// terminal verdict: the dispatch faults into the bounded-retry class
+/// rather than recording a refusal. A recorded `pending` is not
+/// replay-complete either: every later pass re-mints every leg under
+/// a fresh op id, so the endpoint's journaled position is re-proven
+/// from the wire on each pass until the commit lands or the deadline
+/// abandons the request.
+#[test]
+fn a_chunked_finalize_pending_re_drives_and_stays_unproven() {
+    let mut rig = rig("coding-chunked-pending");
+    commit_oversized_source(&mut rig);
+    let _seeded = seed_remote_coding(&rig, "remote-coding-chunked-pending");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![]);
+    factory.finalize_pending();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "pending finalize is an unproven fault, never a verdict: {err:?}"
+    );
+    let legs = factory.sent().len();
+
+    // The next pass re-drives every leg once — recorded `pending`
+    // answers are unproven, never replay-complete — and the finalize
+    // still answers unproven, so the dispatch faults again.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "the re-driven pending answer keeps the same class: {err:?}"
+    );
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        2 * legs,
+        "each leg re-mints fresh once per pass — no verbatim pending replay"
+    );
+    assert!(
+        sent[legs..]
+            .iter()
+            .all(|c| c.operation_kind == OperationKind::Prepare),
+        "the re-drive is all prepare legs under fresh op ids"
+    );
+    assert!(
+        sent[legs..]
+            .iter()
+            .zip(sent[..legs].iter())
+            .all(|(retry, first)| retry.operation_id != first.operation_id),
+        "every re-driven leg mints a fresh op id"
+    );
+}
+
+/// A recorded `unknown` finalize is unproven, never replay-complete:
+/// the next pass re-mints the leg under a fresh op id — the retry
+/// series `finalize + k·legs` — and the fresh command re-runs the
+/// endpoint's commit against the kept transfer. Without the retry
+/// mint the recorded `unknown` replayed verbatim forever and the
+/// kept bytes were never committed.
+#[test]
+fn a_chunked_finalize_unknown_retries_under_a_fresh_op_id() {
+    let mut rig = rig("coding-chunked-unknown");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-unknown");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.finalize_unknown();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // Pass 1: every leg lands, the fresh finalize answers `unknown` —
+    // this pass's one wire attempt is spent and the dispatch faults
+    // honestly rather than recording a verdict.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "a fresh unknown finalize is an unproven fault: {err:?}"
+    );
+    let legs = factory.sent().len();
+
+    // Pass 2: every recorded `pending`/`unknown` is unproven, so all
+    // legs re-mint fresh and re-send — the re-run finalize commits
+    // `prepared` against the kept transfer, then start.
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        2 * legs + 1,
+        "every leg re-driven once plus the start — no verbatim replay"
+    );
+    let retry = &sent[2 * legs - 1];
+    assert_eq!(retry.operation_kind, OperationKind::Prepare);
+    assert_eq!(
+        retry.payload["transfer"]["phase"].as_str(),
+        Some("finalize")
+    );
+    assert_eq!(
+        retry.operation_id,
+        format!("{}:prepare:{}", seeded.request_id, 2 * legs),
+        "the retry mints the next ordinal of the finalize leg's series"
+    );
+    assert_eq!(
+        sent[2 * legs].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+
+    // Both finalize attempts are durable: the recorded `unknown` and
+    // the retry's `prepared` — the last prepare receipt is the commit.
+    let ops = rig
+        .store
+        .transact(|tx| tx.executor_operations_for_request(&seeded.request_id))
+        .unwrap();
+    let prepare_receipts: Vec<String> = ops
+        .iter()
+        .filter(|o| o.operation_kind == OperationKind::Prepare)
+        .map(|o| {
+            ExecutorReceiptV1::parse(o.receipt_body.as_ref().unwrap())
+                .unwrap()
+                .result["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        prepare_receipts.last().map(String::as_str),
+        Some("prepared"),
+        "the last prepare receipt is the retried commit: {prepare_receipts:?}"
+    );
+    assert!(
+        prepare_receipts.contains(&"unknown".to_string()),
+        "the faulted attempt stays recorded: {prepare_receipts:?}"
+    );
+}
+
+/// The single-leg path retries the same way: a recorded `unknown`
+/// prepare is not replay-complete, so the next pass mints the next
+/// ordinal (`prepare:2` — the same per-attempt fresh mint
+/// `remote_verify`'s `op_counts` performs) and the fresh prepare
+/// commits.
+#[test]
+fn an_inline_prepare_unknown_retries_under_a_fresh_op_id() {
+    let rig = rig("coding-inline-unknown");
+    let seeded = seed_remote_coding(&rig, "remote-coding-inline-unknown");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        json!({"status": "unknown", "reason": "unavailable"}),
+        prepared(),
+        started(),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "a fresh unknown prepare is an unproven fault: {err:?}"
+    );
+    assert_eq!(factory.sent().len(), 1, "the single prepare leg");
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        3,
+        "the recorded leg replays untouched; the retry and the start cross the wire"
+    );
+    assert_eq!(
+        sent[1].operation_id,
+        format!("{}:prepare:2", seeded.request_id),
+        "the retry mints the next prepare ordinal"
+    );
+    assert_eq!(
+        sent[2].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+}
+
+/// A chunk leg answered `pending` at a staged position short of the
+/// bytes the leg covered — `OutOfOrder`/lost-journal truth on the
+/// wire — is unproven, not progress: the pass faults, and the next
+/// pass re-drives the legs under fresh op ids so the re-sent chunks
+/// refill the journal. Before `pending` joined the unproven class,
+/// the recorded receipt replayed verbatim and the transfer could
+/// never resume mid-stream.
+#[test]
+fn a_chunked_gap_pending_re_drives_and_refills() {
+    let mut rig = rig("coding-chunked-gap");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-gap");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.chunk_underreport();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // Pass 1: the first chunk leg's `pending` reports 0 staged of
+    // the covered end — a fresh underreport is this pass's spent
+    // attempt, so the dispatch faults unproven.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "an underreported pending is unproven, not progress: {err:?}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        2,
+        "declare plus the underreported chunk leg"
+    );
+    let sent_pass_one = 2;
+
+    // Pass 2: recorded `pending` answers re-mint fresh, the
+    // endpoint now accepts at the journaled offsets, and the
+    // sequence runs to `prepared` + start.
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+    assert_eq!(
+        sent.last().unwrap().operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    // The tail is every leg re-driven once: a recorded leg's retry
+    // mints the next ordinal of its series (`leg + legs`), a leg
+    // first sent this pass keeps its static id.
+    let n_legs = sent.len() - sent_pass_one - 1;
+    for (j, c) in sent[sent_pass_one..sent.len() - 1].iter().enumerate() {
+        assert_eq!(c.operation_kind, OperationKind::Prepare);
+        let ordinal = if j < sent_pass_one {
+            j + n_legs + 1
+        } else {
+            j + 1
+        };
+        assert_eq!(
+            c.operation_id,
+            format!("{}:prepare:{ordinal}", seeded.request_id)
+        );
+    }
+}
+
+/// The endpoint's bound-request shortcut answers `prepared` for
+/// every leg once the request record is committed — a crash
+/// between the endpoint's finalize commit and this pass's start
+/// mint re-drives legs that all answer `prepared`. The first such
+/// answer ends the prepare phase: the start mints under it, never
+/// a re-drive of the remaining upload legs (which would fault on
+/// `prepared` and wedge the request forever).
+#[test]
+fn a_committed_endpoint_answers_prepared_on_any_leg() {
+    let mut rig = rig("coding-chunked-committed");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-committed");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.finalize_pending();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // Pass 1: the legs land `pending`, the fresh finalize stays
+    // unproven — the pass faults without a recorded verdict.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "a pending finalize is an unproven fault: {err:?}"
+    );
+    let legs = factory.sent().len();
+
+    // The endpoint committed anyway — its finalize ran but the
+    // receipt never reached this driver. Every bound leg now
+    // answers `prepared` from the bound-request shortcut.
+    factory.endpoint_committed();
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        legs + 2,
+        "one fresh leg proves the commit, then the start mints — no upload re-drive"
+    );
+    assert_eq!(sent[legs].operation_kind, OperationKind::Prepare);
+    assert_eq!(
+        sent[legs].operation_id,
+        format!("{}:prepare:{}", seeded.request_id, legs + 1),
+        "the first unproven leg re-mints in its series"
+    );
+    assert_eq!(
+        sent[legs + 1].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
 }

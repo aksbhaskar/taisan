@@ -1542,6 +1542,53 @@ fn ensure_started_refuses_a_foreign_incarnation() {
     assert!(transport.sent.is_empty());
 }
 
+/// A chunked prepare's op ids do not sort by ordinal —
+/// `prepare:12` precedes `prepare:9` textually — so the recorded
+/// `prepared` receipt on the finalize leg must be found by issue
+/// order, not by the largest id bytes. A crash between a
+/// many-chunked prepare and the start mint still recovers.
+#[test]
+fn ensure_started_finds_prepared_past_nine_chunked_legs() {
+    let store = rig("ensure-chunked");
+    let seeded = seed(&store, "ensure-chunked", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    // Twelve legs: declare/chunks answered `pending`, the finalize
+    // answered `prepared`. `prepare:12` sorts before `prepare:9`
+    // lexicographically, so id-order picks a `pending` leg.
+    for ordinal in 1..=11 {
+        let command = record_command(&store, &seeded, OperationKind::Prepare, ordinal, json!({}));
+        attach_receipt(
+            &store,
+            &command,
+            INCARNATION,
+            json!({"status": "pending", "transfer_id": "tr-1", "next_offset": 64}),
+        );
+    }
+    let finalize = record_command(&store, &seeded, OperationKind::Prepare, 12, json!({}));
+    attach_receipt(
+        &store,
+        &finalize,
+        INCARNATION,
+        json!({"status": "prepared", "prepared_id": "prep-1"}),
+    );
+
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }))],
+    );
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        matches!(outcome, StartOutcome::Started { .. }),
+        "the recorded prepare sequence must yield its prepared answer: {outcome:?}"
+    );
+    assert_eq!(transport.sent.len(), 1);
+}
+
 /// No `prepared` receipt — no start may be minted.
 #[test]
 fn ensure_started_requires_prepared() {

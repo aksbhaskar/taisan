@@ -21,13 +21,16 @@
 //!   feeds the same `WorkerReport` fact pipeline a local finish
 //!   delivers.
 //!
-//! The minted command shape is the deployed service's inline wire
-//! form (`docs/remote-executor-endpoint.md` §4): one `prepare` op
-//! carrying the launch configuration and every staged item's body in
-//! the command payload, bounded by `MAX_COMMAND_BYTES` on the wire;
-//! the endpoint answers `prepared{prepared_id}` or a typed refusal.
-//! The contract §6 chunked sequence stays with `remote_transfer`'s
-//! `TransferStore` — resumable transfer is outside this slice.
+//! The minted command shape follows the exported input's size: an
+//! export that fits one `prepare` command crosses inline (the
+//! deployed service's wire form, `docs/remote-executor-endpoint.md`
+//! §4 — every staged item's body in the command payload, bounded by
+//! `MAX_COMMAND_BYTES`); past that bound the same input crosses as
+//! the contract §6 chunked sequence — a `declare` op binding the
+//! manifest, one `chunk` op per journaled segment, a `finalize` op
+//! that materializes the same prepared layout. Every leg is a
+//! recorded `prepare` of this request, so the receipt layer's
+//! persist-before-send resume is the transfer's resume.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -64,12 +67,14 @@ use crate::remote_reconcile::{
 };
 use crate::supervisor::ExecError;
 
-/// The chunk size the transfer manifests declare — the canonical
-/// layout parameter `ExecutorTransferV1` carries; actual delivery is
-/// the inline `prepare`/`collected` payloads the deployed endpoint
-/// speaks (chunked resumable transfer is `remote_transfer`'s, outside
-/// this slice).
+/// The chunk size the transfer manifests declare — also the body
+/// bound one `chunk` op carries inline: 384 KiB keeps every chunked
+/// op inside `MAX_COMMAND_BYTES` after base64 expansion.
 const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
+/// The capability the chunked prepare path requires the endpoint to
+/// declare — an endpoint that only speaks the inline wire form
+/// refuses before any operation is recorded.
+const CHUNKED_PREPARE_CAPABILITY: &str = "chunked_prepare";
 /// The stop grace the minted launch config grants — the bounded
 /// escalation window a `request_stop` runs before SIGKILL.
 const STOP_GRACE_MS: u64 = 5_000;
@@ -258,6 +263,277 @@ fn prepare_payload(
     }
     payload["items"] = Value::Array(items);
     Ok(payload)
+}
+
+/// What issuing one leg produced — the prepare sequence must tell a
+/// durable replay apart from a wire answer because a *recorded*
+/// `unknown` is retryable under a fresh op id while a fresh wire
+/// `unknown` is this pass's one attempt.
+enum LegReply {
+    /// A durable receipt replayed verbatim — the wire was not touched.
+    Replayed(ExecutorReceiptV1),
+    /// The command crossed the wire this pass (first issue or an
+    /// unreceipted record replayed over the wire); `None` on a
+    /// transport fault.
+    Issued(Option<ExecutorReceiptV1>),
+}
+
+/// Issue one deterministic prepare leg — and its retry series. A
+/// recorded `unknown` or `pending` receipt is an unproven answer,
+/// never replay-complete — only `prepared`/`refused` are terminal
+/// enough to replay verbatim. The leg re-mints at the next ordinal
+/// of its own series (`leg_ordinal + k·leg_count` — disjoint per
+/// leg, so one leg's retries can never replay another leg's
+/// recorded retry) and the fresh command re-runs the endpoint step
+/// against the kept state — for a journaled chunk that re-send is
+/// the resume: `accept_chunk` re-verifies the range (`Replayed`),
+/// accepts it at the staged offset (`Accepted`), or reports the
+/// journaled position (`OutOfOrder`), so re-driving the legs in
+/// order repairs any mid-stream gap. This is the same
+/// mint-fresh-per-attempt rule `remote_verify`'s persisted
+/// `op_counts` gives the single-leg path; here the durable op
+/// ledger is the attempt counter, so a crash replays the recorded
+/// series back to exactly this point. A fresh send that still
+/// answers unproven ends the pass — the next pass walks the
+/// recorded series past it and tries once more, bounding wire
+/// attempts to one per leg per pass.
+fn issue_prepare_leg<F>(
+    fields: &ExecutorBindingFields,
+    leg_ordinal: usize,
+    leg_count: usize,
+    payload: Value,
+    issue: &mut F,
+) -> Result<ExecutorReceiptV1, RemoteDispatchError>
+where
+    F: FnMut(ExecutorOperation) -> Result<LegReply, RemoteDispatchError>,
+{
+    let fault = |detail: String| RemoteDispatchError::Fault(detail);
+    let mut mint_ordinal = leg_ordinal;
+    loop {
+        let command = mint_command(
+            fields,
+            OperationKind::Prepare,
+            mint_ordinal,
+            payload.clone(),
+        )
+        .map_err(|e| fault(e.to_string()))?;
+        // A transfer op must still fit the command bound — the
+        // manifest's chunk size guarantees it, so an oversize here is
+        // a minting defect, never a verdict to relay.
+        if command
+            .to_canonical_bytes()
+            .map_err(|e| fault(format!("prepare command: {e}")))?
+            .len() as u64
+            > workloop_core::executor::MAX_COMMAND_BYTES
+        {
+            return Err(fault(format!(
+                "prepare op {} exceeds the {}-byte command bound",
+                mint_ordinal + 1,
+                workloop_core::executor::MAX_COMMAND_BYTES
+            )));
+        }
+        let op = ExecutorOperation::new(&command)
+            .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
+        let (receipt, replayed) = match issue(op)? {
+            LegReply::Replayed(r) => (r, true),
+            LegReply::Issued(Some(r)) => (r, false),
+            LegReply::Issued(None) => {
+                return Err(fault("prepare answer could not be delivered".into()));
+            }
+        };
+        let status = receipt
+            .result
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+        // A recorded `pending` is no more replay-complete than a
+        // recorded `unknown`: the wire answer was true when it
+        // recorded, but replaying it verbatim can never resume a
+        // mid-stream gap or commit a kept transfer — the leg
+        // re-mints fresh and the endpoint's journaled position
+        // decides the honest answer again.
+        if matches!(status, "unknown" | "pending") && replayed {
+            mint_ordinal += leg_count;
+            continue;
+        }
+        return Ok(receipt);
+    }
+}
+
+/// Drive the §6 chunked-input sequence for an export that cannot fit
+/// the inline `prepare` command: a `declare` op binds the manifest
+/// (the provider contract folded in as one digested item), one
+/// `chunk` op per manifest segment lands a journaled body, and
+/// `finalize` materializes the staged transfer into the same prepared
+/// layout the inline op mints. Every leg is a recorded `prepare` of
+/// this request — deterministic ordinals, replayed receipts — so a
+/// later dispatch pass resumes the transfer at the first unreceipted
+/// op without new machinery. Returns the prepared id the start mints
+/// under.
+#[allow(clippy::too_many_arguments)]
+fn chunked_prepare<F>(
+    fields: &ExecutorBindingFields,
+    launch_config: &Value,
+    lc_digest: &str,
+    exported: &crate::remote_export::ExportedTransfer,
+    provider_item: Option<&[u8]>,
+    launch: &RemoteLaunch<'_>,
+    mut issue: F,
+) -> Result<String, RemoteDispatchError>
+where
+    F: FnMut(ExecutorOperation) -> Result<LegReply, RemoteDispatchError>,
+{
+    let unavailable = |detail: String| RemoteDispatchError::Unavailable { detail };
+    let fault = |detail: String| RemoteDispatchError::Fault(detail);
+
+    // The provider contract folds into the transfer as one item —
+    // the manifest's own bytes/digest cover it, and the endpoint maps
+    // it to the same `provider` destination an inline item names.
+    let mut items = exported.items.clone();
+    let mut manifest_items = exported.manifest.items.clone();
+    if let Some(bytes) = provider_item {
+        items.push(crate::remote_export::ExportedItem {
+            item_id: crate::remote_export::PROVIDER_ITEM.into(),
+            path: crate::remote_export::PROVIDER_ITEM.into(),
+            body: bytes.to_vec(),
+        });
+        manifest_items.push(TransferItemV1 {
+            item_id: crate::remote_export::PROVIDER_ITEM.into(),
+            path: crate::remote_export::PROVIDER_ITEM.into(),
+            bytes: bytes.len() as u64,
+            digest: item_content_digest(bytes),
+        });
+    }
+    let manifest = ExecutorTransferV1::declared(
+        exported.manifest.transfer_id.clone(),
+        exported.manifest.collection_id.clone(),
+        exported.manifest.chunk_size,
+        manifest_items,
+    )
+    .map_err(|e| {
+        fault(format!(
+            "provider item cannot join the transfer manifest: {e}"
+        ))
+    })?;
+    let manifest_json = serde_json::to_value(&manifest)
+        .map_err(|e| fault(format!("transfer manifest cannot serialize: {e}")))?;
+
+    let base_payload = || {
+        let mut payload = deadline_payload(fields, launch.now_unix_seconds);
+        payload["launch_config"] = launch_config.clone();
+        payload["launch_config_digest"] = json!(lc_digest);
+        payload
+    };
+
+    // declare → one chunk op per journaled segment → finalize. The
+    // minted sequence is deterministic for one binding: a replayed
+    // dispatch re-derives the identical op identities.
+    let mut payloads: Vec<Value> = Vec::new();
+    let mut declare = base_payload();
+    declare["transfer"] = json!({
+        "phase": "declare",
+        "manifest": manifest_json,
+    });
+    payloads.push(declare);
+    for item in &items {
+        for (chunk, body) in
+            crate::remote_transfer::item_chunks(&manifest, &item.item_id, &item.body)
+        {
+            let mut payload = base_payload();
+            payload["transfer"] = json!({
+                "phase": "chunk",
+                "chunk": serde_json::to_value(&chunk).map_err(|e| {
+                    fault(format!("chunk header cannot serialize: {e}"))
+                })?,
+                "data_b64": base64_encode(body),
+            });
+            payloads.push(payload);
+        }
+    }
+    let finalize_ordinal = payloads.len();
+    let mut finalize = base_payload();
+    finalize["transfer"] = json!({
+        "phase": "finalize",
+        "manifest": manifest_json,
+    });
+    payloads.push(finalize);
+
+    let leg_count = payloads.len();
+    for (leg_index, payload) in payloads.into_iter().enumerate() {
+        // The end of this leg's covered range — the `pending`
+        // receipt's `next_offset` is the item's journaled position,
+        // so anything short of the end is the endpoint asking for
+        // bytes this leg was supposed to land.
+        let chunk_end = payload["transfer"]["chunk"]
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .zip(
+                payload["transfer"]["chunk"]
+                    .get("bytes")
+                    .and_then(|v| v.as_u64()),
+            )
+            .map(|(offset, bytes)| offset + bytes);
+        let receipt = issue_prepare_leg(fields, leg_index, leg_count, payload, &mut issue)?;
+        let status = receipt
+            .result
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+        match (status, leg_index == finalize_ordinal) {
+            ("pending", false) => {
+                if receipt.result.get("transfer_id").and_then(|v| v.as_str())
+                    != Some(manifest.transfer_id.as_str())
+                {
+                    return Err(fault(
+                        "pending receipt names a foreign transfer — outcome unproven".into(),
+                    ));
+                }
+                if let Some(end) = chunk_end {
+                    let reported = receipt
+                        .result
+                        .get("next_offset")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if reported < end {
+                        return Err(fault(format!(
+                            "pending receipt reports {reported} staged of {end} covered — outcome unproven"
+                        )));
+                    }
+                }
+            }
+            ("prepared", _) => {
+                // Any leg may answer `prepared`: once the endpoint
+                // has committed this request, its bound-request
+                // shortcut answers `prepared` for every op bound to
+                // the identical digest/invocation/launch-config —
+                // e.g. a re-driven declare after a crash between the
+                // endpoint's finalize commit and the start mint.
+                // That verdict is bound to this request's content, so
+                // it ends the prepare phase — no later leg needs
+                // re-driving.
+                return receipt
+                    .result
+                    .get("prepared_id")
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()));
+            }
+            ("refused", _) => {
+                return Err(unavailable(format!(
+                    "remote prepare refused: {}",
+                    receipt_reason(Some(&receipt))
+                )));
+            }
+            (other, _) => {
+                return Err(fault(format!(
+                    "prepare answered {other} — outcome unproven"
+                )));
+            }
+        }
+    }
+    Err(fault(
+        "chunked prepare ended without a prepared answer".into(),
+    ))
 }
 
 impl RemoteDispatch for ProtocolDriver {
@@ -497,7 +773,8 @@ impl RemoteDispatch for ProtocolDriver {
                 )));
             }
 
-            // --- the single inline prepare op ------------------------
+            // --- prepare: inline when the command fits, §6 chunked
+            // when it does not ---------------------------------------
             let mut payload = prepare_payload(
                 &fields,
                 &launch_config,
@@ -523,64 +800,97 @@ impl RemoteDispatch for ProtocolDriver {
                         "data_b64": base64_encode(bytes),
                     }));
             }
-            let command = mint_command(&fields, OperationKind::Prepare, 0, payload)
+            let inline_command = mint_command(&fields, OperationKind::Prepare, 0, payload.clone())
                 .map_err(|e| fault(e.to_string()))?;
-            // The inline wire shape bounds the whole command — an
-            // export that cannot fit one `prepare` can never reach this
-            // endpoint, a terminal verdict for the request, never a
-            // retry.
-            if command
+            let chunked = inline_command
                 .to_canonical_bytes()
                 .map_err(|e| fault(format!("prepare command: {e}")))?
                 .len() as u64
-                > workloop_core::executor::MAX_COMMAND_BYTES
+                > workloop_core::executor::MAX_COMMAND_BYTES;
+            // The chunked sequence is the endpoint's declared
+            // mechanism — an endpoint that only speaks the inline
+            // shape refuses before any operation is recorded, the
+            // same terminal verdict the inline bound itself was.
+            if chunked
+                && !transport
+                    .capabilities()
+                    .iter()
+                    .any(|c| c == CHUNKED_PREPARE_CAPABILITY)
             {
                 return Err(unavailable(format!(
-                    "exported input exceeds the {}-byte inline prepare bound",
+                    "exported input exceeds the {}-byte inline prepare bound and the endpoint does not declare chunked_prepare",
                     workloop_core::executor::MAX_COMMAND_BYTES
                 )));
             }
-            let op = ExecutorOperation::new(&command)
-                .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
-            let ops = remote_read(store, |tx| {
-                tx.executor_operations_for_request(&request.request_id)
-            })
-            .map_err(|e| fault(e.to_string()))?;
-            let receipt = match ops.iter().find(|o| o.operation_id == op.operation_id) {
-                Some(recorded) => match issue_or_replay(store, &mut *transport, recorded)
-                    .map_err(|e| fault(e.to_string()))?
-                {
-                    Answer::Receipt(r) => Some(*r),
-                    Answer::Fault => None,
-                },
-                None => record_and_issue(store, &mut *transport, op)
-                    .map_err(|e| fault(e.to_string()))?,
-            };
-            let Some(receipt) = receipt else {
-                return Err(fault("prepare answer could not be delivered".into()));
-            };
-            let status = receipt
-                .result
-                .get("status")
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown");
-            let prepared_id = match status {
-                "prepared" => receipt
-                    .result
-                    .get("prepared_id")
-                    .and_then(|p| p.as_str())
-                    .map(str::to_string)
-                    .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
-                "refused" => {
-                    return Err(unavailable(format!(
-                        "remote prepare refused: {}",
-                        receipt_reason(Some(&receipt))
-                    )));
+
+            // One minted operation through the recorded-receipt layer:
+            // a recorded receipt returns verbatim, an unreceipted
+            // record travels the wire — the resume rule every prepare
+            // leg shares. The reply keeps the two apart: a replayed
+            // `unknown` is an unproven answer the leg may retry under
+            // a fresh op id, while a wire answer — `unknown` or not —
+            // is this pass's one attempt.
+            let mut issue = |op: ExecutorOperation| -> Result<LegReply, RemoteDispatchError> {
+                // Only this leg's own record — the full-ledger
+                // read would re-fetch every leg's ~1 MiB body per
+                // leg, quadratic on a many-chunked export.
+                let recorded = remote_read(store, |tx| {
+                    tx.executor_operation(&request.request_id, &op.operation_id)
+                })
+                .map_err(|e| fault(e.to_string()))?;
+                match recorded {
+                    Some(recorded) => {
+                        let replayed = recorded.receipt_body.is_some();
+                        match issue_or_replay(store, &mut *transport, &recorded)
+                            .map_err(|e| fault(e.to_string()))?
+                        {
+                            Answer::Receipt(r) if replayed => Ok(LegReply::Replayed(*r)),
+                            Answer::Receipt(r) => Ok(LegReply::Issued(Some(*r))),
+                            Answer::Fault => Ok(LegReply::Issued(None)),
+                        }
+                    }
+                    None => Ok(LegReply::Issued(
+                        record_and_issue(store, &mut *transport, op)
+                            .map_err(|e| fault(e.to_string()))?,
+                    )),
                 }
-                other => {
-                    return Err(fault(format!(
-                        "prepare answered {other} — outcome unproven"
-                    )));
+            };
+
+            let prepared_id = if chunked {
+                chunked_prepare(
+                    &fields,
+                    &launch_config,
+                    &lc_digest,
+                    &exported,
+                    provider_item.as_deref(),
+                    launch,
+                    &mut issue,
+                )?
+            } else {
+                let receipt = issue_prepare_leg(&fields, 0, 1, payload, &mut issue)?;
+                let status = receipt
+                    .result
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unknown");
+                match status {
+                    "prepared" => receipt
+                        .result
+                        .get("prepared_id")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
+                    "refused" => {
+                        return Err(unavailable(format!(
+                            "remote prepare refused: {}",
+                            receipt_reason(Some(&receipt))
+                        )));
+                    }
+                    other => {
+                        return Err(fault(format!(
+                            "prepare answered {other} — outcome unproven"
+                        )));
+                    }
                 }
             };
 

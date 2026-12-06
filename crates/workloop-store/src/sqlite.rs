@@ -3024,9 +3024,14 @@ impl ReadView for Tx<'_> {
         request_id: &str,
     ) -> Result<Vec<workloop_core::executor::ExecutorOperation>, StoreError> {
         let operations = self.query_all(
+            // Issue order — the record lands before its send, so
+            // insertion order is mint order. `operation_id` text
+            // order cannot stand in for it: `prepare:9` sorts after
+            // `prepare:12`, and the replay/`find_receipt` readers
+            // take first/last by this sequence.
             &format!(
                 "SELECT {EXECUTOR_OPERATION_COLS} FROM executor_operations \
-                 WHERE request_id=?1 ORDER BY operation_id"
+                 WHERE request_id=?1 ORDER BY rowid"
             ),
             params![request_id],
             executor_operation_from_row,

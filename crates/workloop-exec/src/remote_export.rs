@@ -39,6 +39,11 @@ pub const REQUEST_PATH: &str = "request.json";
 pub const SOURCE_ITEM: &str = "source-bundle";
 /// `source.bundle` at the transfer root.
 pub const SOURCE_PATH: &str = "source.bundle";
+/// The runtime-credential provider contract — an inline prepare
+/// carries it as an extra `provider` item outside the manifest; a
+/// chunked transfer folds it in so the same bytes verify under the
+/// same digest rules.
+pub const PROVIDER_ITEM: &str = "provider-config";
 /// The ref prefix the staging repository names exported commits
 /// under; the bundle carries these names so the executor can fetch
 /// them and re-verify each tip byte-for-byte.

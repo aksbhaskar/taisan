@@ -1001,9 +1001,11 @@ pub trait ReadView {
         request_id: &str,
         operation_id: &str,
     ) -> Result<Option<crate::executor::ExecutorOperation>, StoreError>;
-    /// Every durable operation record for one request, ordered by
-    /// `operation_id` — the deterministic reconciliation set a
-    /// restart replays against.
+    /// Every durable operation record for one request in issue order —
+    /// the deterministic reconciliation set a restart replays against.
+    /// The record lands before its send, so insertion order is mint
+    /// order; `operation_id` text order cannot stand in for it
+    /// (`<request>:prepare:9` sorts after `<request>:prepare:12`).
     fn executor_operations_for_request(
         &self,
         request_id: &str,

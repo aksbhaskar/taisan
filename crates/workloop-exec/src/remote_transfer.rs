@@ -588,6 +588,28 @@ impl TransferStore {
         if let Some(done) = self.completed_match(&manifest.transfer_id, &canonical)? {
             return Ok(done);
         }
+        // The declared manifest is the session's identity — a
+        // finalize under different bytes is the same
+        // `conflicting_replay` a re-declare gives, never a commit of
+        // the payload's own item set. A completed session under
+        // other bytes already conflicted above, so no staged
+        // manifest here means the id was never declared.
+        match self.staged_manifest(&manifest.transfer_id)? {
+            Some(staged) if staged != canonical => {
+                return Err(TransferError::ConflictingReplay {
+                    detail: format!(
+                        "transfer {:?} finalized under a different manifest",
+                        manifest.transfer_id
+                    ),
+                });
+            }
+            Some(_) => {}
+            None => {
+                return Err(TransferError::Foreign {
+                    detail: format!("no transfer {:?} is declared", manifest.transfer_id),
+                });
+            }
+        }
         let dir = self.staging_dir(&manifest.transfer_id);
         for item in &manifest.items {
             let staged = Self::next_offset(&dir, &item.item_id, item.bytes)?;
