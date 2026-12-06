@@ -7519,28 +7519,21 @@ fn seed_nothing_produced_collection(store: &SqliteStore, request_id: &str, invoc
         .unwrap();
 }
 
-/// A terminal report over a terminally empty produce — every durable
-/// produce record settled `nothing_produced` — is the bounded-requeue
-/// wedge #577 owns, and its outcome is report-class independent: the
-/// same requeue a `success` report earns applies to `limit_reached`
-/// and `unavailable` alike. The terminal gate applies to
-/// produced-but-unlanded evidence only, never to the empty-produce
-/// wedge.
+/// A non-terminal report over a terminally empty produce — every
+/// durable produce record settled `nothing_produced` — is the
+/// bounded-requeue wedge #577 owns: the report carries no disposition
+/// of its own, so the clean-exit verdict re-drives the producing role
+/// through the ordinary admission seam on the invocation budget.
 #[test]
-fn a_terminal_report_over_nothing_produced_requeues_the_producing_role() {
+fn a_non_terminal_report_over_nothing_produced_requeues_the_producing_role() {
     let mut cfg = config();
     cfg.lanes = LanePolicy {
         invariant_check: false,
         code_review: false,
     };
     for (key, classification) in [
-        (
-            "v2-empty-failure",
-            ReportClassification::Failure {
-                code: "limit_reached".into(),
-            },
-        ),
-        ("v2-empty-unavailable", ReportClassification::Unavailable),
+        ("v2-empty-success", ReportClassification::Success),
+        ("v2-empty-absent", ReportClassification::Absent),
     ] {
         // One store per scenario: a re-queued Execution still holds
         // its capacity slot, so the next admit needs a fresh
@@ -7563,7 +7556,7 @@ fn a_terminal_report_over_nothing_produced_requeues_the_producing_role() {
         assert_eq!(
             exec.state,
             ExecutionState::Ready,
-            "{key}: the empty-produce requeue owns the outcome, not the report's class: {exec:?}"
+            "{key}: the empty-produce requeue owns a report with no terminal disposition: {exec:?}"
         );
         assert_eq!(
             exec.terminal_code, None,
@@ -7571,10 +7564,97 @@ fn a_terminal_report_over_nothing_produced_requeues_the_producing_role() {
         );
         let pending = store.transact(|tx| tx.pending_requests()).unwrap();
         assert!(
-            pending
-                .iter()
-                .any(|r| r.execution_id == e && r.role == InvocationRole::Coding),
+            pending.iter().any(|r| r.execution_id == e
+                && r.role == InvocationRole::Coding
+                && r.request_id != rid),
             "{key}: the admission seam minted the producing role's re-drive: {pending:?}"
+        );
+    }
+}
+
+/// A terminal report keeps its own disposition over a terminally
+/// empty produce: `settled_empty_produce`'s premise is a clean exit,
+/// so the requeue never rescues a report that says otherwise — a
+/// `failure` authorizes no automatic outer retry (v0.3 §6: the
+/// Execution settles `failed` with the confirmed-failure attention),
+/// and `unavailable` is environment repair, paused with an operator
+/// prerequisite after stop proof, never retried into the same broken
+/// environment (worker-protocol.md §failure mapping).
+#[test]
+fn a_terminal_report_over_nothing_produced_keeps_the_reports_disposition() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification, expected) in [
+        (
+            "v2-empty-failure",
+            ReportClassification::Failure {
+                code: "limit_reached".into(),
+            },
+            "failed",
+        ),
+        (
+            "v2-empty-unavailable",
+            ReportClassification::Unavailable,
+            "paused",
+        ),
+    ] {
+        // One store per scenario: a settled Execution still holds its
+        // capacity slot, so the next admit needs a fresh coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        seed_nothing_produced_collection(&store, &rid, "inv-current");
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId("inv-current".into()),
+            &rid,
+            classification.clone(),
+        );
+
+        let exec = execution(&store, &e);
+        match expected {
+            "failed" => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Failed,
+                    "{key}: a permanent failure settles on the report's own disposition: {exec:?}"
+                );
+                assert_eq!(
+                    exec.terminal_code.as_deref(),
+                    Some("worker_report_failure"),
+                    "{key}: the failure names the report class: {exec:?}"
+                );
+            }
+            _ => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Paused,
+                    "{key}: environment unavailability pauses for repair: {exec:?}"
+                );
+                assert!(
+                    exec.repair_prerequisites
+                        .contains(&RepairPrerequisite::OperatorDecision),
+                    "{key}: the resume is the recorded prerequisite: {exec:?}"
+                );
+                assert!(
+                    exec.terminal_code.is_none() && exec.outcome.is_none(),
+                    "{key}: a repair pause is never a terminal outcome: {exec:?}"
+                );
+            }
+        }
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|r| r.execution_id != e || r.request_id == rid),
+            "{key}: the report's disposition mints no re-drive request"
         );
     }
 }

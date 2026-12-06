@@ -7279,22 +7279,17 @@ fn assess_completion(
     // any other waiting reason keeps its own bound;
     // `success`/`negative`/`invalid`/`absent` reports stay the lane's
     // own evidence question — an absent report's deliberate park
-    // included.
+    // included — except that a terminally-empty produce is the #577
+    // requeue wedge whatever a non-terminal report carries.
     if execution.waiting_reason == Some(WaitingReason::Reconciliation)
         && let Some(writer) = producing_done.map(|i| &invocations[i])
         && artifact_digests(tx, &execution.id, writer)?.is_empty()
     {
-        // A clean empty produce — every durable produce record settled
-        // `nothing_produced` — is the bounded-requeue wedge #577 owns,
-        // and its outcome is report-class independent: the requeue a
-        // `success` report earns applies whatever the worker's report
-        // claims, so it is decided before the terminal gate reads the
-        // report at all. A `limit_reached`/`deadline_reached` writer
-        // that produced nothing re-drives on the invocation and fix
-        // budgets, not a terminal failure.
-        if settled_empty_produce(tx, writer)? {
-            return requeue_empty_produce(tx, config, execution, &writer.role, now_unix_seconds);
-        }
+        // The report's own disposition applies first (v0.3 §6: a
+        // `failure` authorizes no automatic outer retry, and the
+        // failure mapping's `unavailable` is environment repair
+        // paused after stop proof) — a terminal class settles or
+        // pauses whatever the produce evidence says.
         if let Some(outcome) = terminal_report_outcome(tx, &execution.id, writer)? {
             match outcome {
                 TerminalReport::Failure { code, detail } => {
@@ -7336,6 +7331,14 @@ fn assess_completion(
                     return Ok(());
                 }
             }
+        }
+        // No terminal disposition in the accepted report: a clean
+        // empty produce — every durable produce record settled
+        // `nothing_produced` — is the bounded-requeue wedge #577
+        // owns, decided here so the report class can never change the
+        // clean-exit outcome the requeue is premised on.
+        if settled_empty_produce(tx, writer)? {
+            return requeue_empty_produce(tx, config, execution, &writer.role, now_unix_seconds);
         }
     }
     // Only the latest resolved writer's declared set gates: a
