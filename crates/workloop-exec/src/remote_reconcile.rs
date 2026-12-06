@@ -60,6 +60,32 @@ use crate::supervisor::ExecError;
 /// burst cannot starve the other bound requests.
 const MAX_OPS_PER_PASS: usize = 8;
 
+/// The capability the chunked prepare path requires the endpoint to
+/// declare — an endpoint that only speaks the inline wire form
+/// refuses before any operation is recorded.
+pub(crate) const CHUNKED_PREPARE_CAPABILITY: &str = "chunked_prepare";
+/// The capability the chunked collect path requires (#650): only an
+/// endpoint declaring it ever sees a `collect` op carrying a
+/// `transfer` member — an older endpoint's `incomplete` stays on the
+/// closed inline vocabulary.
+pub(crate) const CHUNKED_COLLECT_CAPABILITY: &str = "chunked_collect";
+
+/// The session capability a recorded op's `transfer` member was
+/// minted under — a `collect` leg requires `chunked_collect`, every
+/// other transfer-bearing op `chunked_prepare`. Ops on the closed
+/// inline vocabulary carry no `transfer` member and need nothing;
+/// an unparseable record claims none either — the replay stage
+/// sends it verbatim and the parse failure surfaces downstream.
+pub(crate) fn required_transfer_capability(op: &ExecutorOperation) -> Option<&'static str> {
+    let command = ExecutorCommandV1::parse(&op.command_body).ok()?;
+    command.payload.get("transfer")?;
+    Some(if op.operation_kind == OperationKind::Collect {
+        CHUNKED_COLLECT_CAPABILITY
+    } else {
+        CHUNKED_PREPARE_CAPABILITY
+    })
+}
+
 /// The transport seam reconciliation drives: one connected endpoint
 /// session. The real adapter (`workloop-executor`'s `RemoteExecutor`)
 /// and the fault-matrix fixture transports both implement it — the
@@ -802,6 +828,16 @@ fn reconcile_one_inner(
     // coordinator trusts only the receipt's proof binding, never the
     // session.
     if let Some(receipt) = terminal_receipt(&ops, &fields.bound_incarnation_id) {
+        // Re-adoption of an already-resolved writer reports nothing
+        // new — it is not the productive step the retry budget resets
+        // for. Clearing `consecutive_faults` on every pass here would
+        // leave a post-terminal drive (an uncollectable report, an
+        // unlicensed pull leg) counting a fault the next adoption
+        // always erases: retrying forever, never reaching its fence
+        // (#650). Only the pass that resolves the writer is progress.
+        let productive = invocation
+            .as_ref()
+            .is_some_and(|i| i.state.is_unresolved_writer());
         adopt_terminal(
             store,
             config,
@@ -812,7 +848,10 @@ fn reconcile_one_inner(
             now_unix_seconds,
             report,
         )?;
-        return reset_cursor(store, &request_id, &prior);
+        if productive {
+            return reset_cursor(store, &request_id, &prior);
+        }
+        return Ok(());
     }
 
     // --- durable fence: frozen, fact at-least-once ------------------------
@@ -853,6 +892,15 @@ fn reconcile_one_inner(
     // --- replay: every unreceipted operation verbatim --------------------
     let mut issued = 0usize;
     for op in ops.iter().filter(|o| o.receipt_body.is_none()) {
+        // Capability honesty is per session: a leg minted under an
+        // extension this session does not declare never resends —
+        // the owning drive's gate (the collect drive's bounded fault,
+        // the dispatch path's refusal) settles it this pass (#650).
+        if let Some(capability) = required_transfer_capability(op)
+            && !transport.capabilities().iter().any(|c| c == capability)
+        {
+            continue;
+        }
         if issued >= MAX_OPS_PER_PASS {
             break;
         }

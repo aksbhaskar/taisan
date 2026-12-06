@@ -332,6 +332,9 @@ struct Shared {
     /// The next chunk leg answers this verbatim — checked after the
     /// fault gates, so a leg faulted then resent can answer it.
     collect_chunk_answer: Option<Value>,
+    /// Sessions opened while false drop `chunked_collect` from their
+    /// advertised set — a mid-pull capability loss.
+    collect_capable: bool,
 }
 
 /// The retained collection a `chunked_collect` fixture endpoint
@@ -394,6 +397,7 @@ impl ScriptedFactory {
                 collect_chunk_unknowns: 0,
                 collect_declare_answer: None,
                 collect_chunk_answer: None,
+                collect_capable: true,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -483,6 +487,12 @@ impl ScriptedFactory {
     fn collect_chunk_answer(&self, answer: Value) {
         self.shared.lock().unwrap().collect_chunk_answer = Some(answer);
     }
+
+    /// Sessions opened from here on no longer advertise
+    /// `chunked_collect` — a mid-pull capability loss.
+    fn drop_collect_capability(&self) {
+        self.shared.lock().unwrap().collect_capable = false;
+    }
 }
 
 impl RemoteSessionFactory for ScriptedFactory {
@@ -491,9 +501,13 @@ impl RemoteSessionFactory for ScriptedFactory {
         _endpoint: &BoundEndpoint,
         _now_unix_ms: i64,
     ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError> {
+        let mut capabilities = self.capabilities.clone();
+        if !self.shared.lock().unwrap().collect_capable {
+            capabilities.retain(|c| c != "chunked_collect");
+        }
         Ok(Box::new(ScriptedTransport {
             incarnation: self.incarnation.clone(),
-            capabilities: self.capabilities.clone(),
+            capabilities,
             shared: self.shared.clone(),
         }))
     }
@@ -4585,5 +4599,326 @@ fn a_large_pull_spreads_its_legs_across_passes() {
     assert_eq!(
         report_classifications(&rig.store, &seeded.execution_id),
         vec!["Success".to_string()]
+    );
+}
+
+/// Capability honesty is per session (#650): a pull in flight under
+/// `chunked_collect` that loses the capability on the next session
+/// never resends its recorded `transfer` legs — the reconcile replay
+/// stage skips them and the collect drive counts a bounded fault, so
+/// an unlicensed extension op never crosses the wire and the request
+/// settles by the bounded-fault path, never an infinite wedge.
+#[test]
+fn a_dropped_collect_capability_never_sees_a_recorded_leg() {
+    let rig = rig("collect-cap-drop");
+    let seeded = seed_remote_coding(&rig, "remote-collect-cap-drop");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "cd",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", vec![9u8; 900_000], "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+    // The first chunk leg serves; the second drops on the wire — a
+    // recorded transfer leg stays unreceipted for the next pass.
+    factory.collect_chunk_fault_after(1);
+
+    let drive = || {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    };
+    drive();
+    drive();
+    let sent_before = factory.sent().len();
+    let faults_before = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .map(|c| c.consecutive_faults)
+        .unwrap_or(0);
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .any(|c| c.payload["transfer"]["phase"] == "chunk"),
+        "the pull is in flight with a recorded leg"
+    );
+
+    // The next session no longer advertises chunked_collect.
+    factory.drop_collect_capability();
+    drive();
+
+    let new_sends = &factory.sent()[sent_before..];
+    assert!(
+        new_sends
+            .iter()
+            .all(|c| c.payload.get("transfer").is_none()),
+        "no transfer member crosses to a session that dropped the capability"
+    );
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert!(
+        cursor.consecutive_faults > faults_before,
+        "the held-back resend counts a bounded fault"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "no terminal verdict lands on a withheld resend"
+    );
+
+    // Recovery contract: the capability returning resumes the pull
+    // exactly where the journal left it.
+    factory.shared.lock().unwrap().collect_capable = true;
+    factory.feed(vec![acknowledged()]);
+    drive();
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "the pull resumes and completes once the capability returns"
+    );
+}
+
+/// The same held-back resend under a capability that never returns:
+/// every gated pass counts one unproductive step and the durable
+/// budget's bound emits the `unanswerable` fence — the request
+/// settles as an operator attention instead of wedging the pending
+/// set forever (#650).
+#[test]
+fn a_permanently_dropped_collect_capability_fences_unanswerable() {
+    let rig = rig("collect-cap-drop-fence");
+    let seeded = seed_remote_coding(&rig, "remote-collect-cap-drop-fence");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "cd",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", vec![9u8; 900_000], "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+    factory.collect_chunk_fault_after(1);
+
+    let drive = || {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    };
+    drive();
+    drive();
+
+    factory.drop_collect_capability();
+    let sent_before = factory.sent().len();
+    // One pass counts the gated resend; the bounded budget fences on
+    // the next — the pull never reaches an unlicensed session and
+    // never wedges the pending set.
+    drive();
+    drive();
+
+    assert!(
+        factory.sent()[sent_before..]
+            .iter()
+            .all(|c| c.payload.get("transfer").is_none()),
+        "no transfer member crosses to a session that dropped the capability"
+    );
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert_eq!(
+        cursor.fenced_class.as_deref(),
+        Some("unanswerable"),
+        "the bounded budget fences the capability-gated pull"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "a withheld resend seals no collection verdict"
+    );
+}
+
+/// A served chunk that violates its own declared manifest — a body
+/// whose length disagrees with the header — is the wire's unproven
+/// outcome: a bounded fault, never the terminal `limit_exceeded`
+/// verdict a legitimately over-bound collection seals (#650).
+#[test]
+fn a_manifest_violating_chunk_faults_instead_of_sealing() {
+    let rig = rig("collect-bad-chunk");
+    let seeded = seed_remote_coding(&rig, "remote-collect-bad-chunk");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "bc",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", vec![9u8; 900_000], "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+    // The first chunk leg's answer is wire-valid but self-violating:
+    // the header declares the requested slice while the body carries
+    // one byte fewer — `accept_chunk`'s LimitExceeded is this case,
+    // not an over-bound extent.
+    let first = &product.handoff;
+    let chunk = ExecutorChunkV1::new(
+        format!("tr-out-{}", seeded.request_id),
+        "col-1",
+        "handoff.json",
+        0,
+        first,
+    );
+    factory.collect_chunk_answer(json!({
+        "status": "pending",
+        "transfer_id": chunk.transfer_id,
+        "next_offset": first.len() as u64,
+        "chunk": serde_json::to_value(&chunk).unwrap(),
+        "data_b64": b64(&first[..first.len() - 1]),
+    }));
+
+    let drive = || {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    };
+    drive();
+    drive();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "a violating chunk records no terminal verdict"
+    );
+    let cursor = rig
+        .store
+        .transact(|tx| tx.executor_reconcile(&seeded.request_id))
+        .unwrap()
+        .expect("reconcile cursor");
+    assert!(
+        cursor.consecutive_faults >= 1,
+        "the unproven answer counts a bounded fault"
+    );
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_ne!(
+        execution.state,
+        ExecutionState::Paused,
+        "no RepairPause: nothing terminal was recorded"
     );
 }

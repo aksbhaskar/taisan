@@ -61,10 +61,10 @@ use crate::remote_dispatch::{
     remote_read,
 };
 use crate::remote_reconcile::{
-    Answer, CredentialDeliveryOutcome, ReconcileReport, RemoteTransport, TransportError,
-    count_fault, count_kind, deadline_payload, emit_fence, issue_or_replay, mint_command,
-    receipt_reason, reconcile_request, record_and_issue, remote_identity, report_fact,
-    terminal_receipt, unreceipted_op,
+    Answer, CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, CredentialDeliveryOutcome,
+    ReconcileReport, RemoteTransport, TransportError, count_fault, count_kind, deadline_payload,
+    emit_fence, issue_or_replay, mint_command, receipt_reason, reconcile_request, record_and_issue,
+    remote_identity, report_fact, required_transfer_capability, terminal_receipt, unreceipted_op,
 };
 use crate::supervisor::ExecError;
 
@@ -72,15 +72,6 @@ use crate::supervisor::ExecError;
 /// bound one `chunk` op carries inline: 384 KiB keeps every chunked
 /// op inside `MAX_COMMAND_BYTES` after base64 expansion.
 const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
-/// The capability the chunked prepare path requires the endpoint to
-/// declare — an endpoint that only speaks the inline wire form
-/// refuses before any operation is recorded.
-const CHUNKED_PREPARE_CAPABILITY: &str = "chunked_prepare";
-/// The capability the chunked collect path requires (#650): only an
-/// endpoint declaring it ever sees a `collect` op carrying a
-/// `transfer` member — an older endpoint's `incomplete` stays on the
-/// closed inline vocabulary.
-const CHUNKED_COLLECT_CAPABILITY: &str = "chunked_collect";
 /// The most collect legs one pass issues for one request — the pull
 /// drains and mints inside a single shared session, so a large
 /// collection spans passes instead of starving the endpoint's other
@@ -1510,10 +1501,38 @@ fn drive_collection(
     // the pending op toward a fresh ordinal and supersede it, leaving
     // an orphan the endpoint never answers.
     let receipt = match unreceipted_op(&ops, OperationKind::Collect) {
-        Some(recorded) => match issue_or_replay(store, transport, recorded)? {
-            Answer::Receipt(r) => Some(*r),
-            Answer::Fault => None,
-        },
+        Some(recorded) => {
+            // Capability honesty is per session (#650): a recorded
+            // `transfer`-member leg never resends to a session that
+            // does not declare `chunked_collect`. The reconcile
+            // replay stage skips such legs first; this arm is the
+            // bounded fault the skip owes, and the gate for any leg
+            // the replay fan-out cap left unreached.
+            if required_transfer_capability(recorded) == Some(CHUNKED_COLLECT_CAPABILITY)
+                && !transport
+                    .capabilities()
+                    .iter()
+                    .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+            {
+                count_fault(
+                    store,
+                    config,
+                    request_id,
+                    &prior,
+                    &policy,
+                    max_faults,
+                    RemoteFenceClass::Unanswerable,
+                    "collect transfer legs require the chunked_collect capability",
+                    now_unix_seconds,
+                    &mut local_report,
+                )?;
+                return Ok(false);
+            }
+            match issue_or_replay(store, transport, recorded)? {
+                Answer::Receipt(r) => Some(*r),
+                Answer::Fault => None,
+            }
+        }
         // Mint the collect — deterministic ordinal over the recorded
         // attempts; a fresh id only once every recorded collect is
         // receipted.
@@ -2316,19 +2335,12 @@ fn drive_collect_transfer(
                         )?;
                         return Ok(false);
                     }
-                    Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
-                        seal_collect_limit_exceeded(
-                            store,
-                            config,
-                            fields,
-                            invocation,
-                            request,
-                            terminal,
-                            now_unix_seconds,
-                        )?;
-                        return Ok(true);
-                    }
                     Err(e) => {
+                        // A served slice violating its own declared
+                        // manifest (LimitExceeded), a body failing its
+                        // declared digest, or any other store refusal
+                        // is the wire's unproven outcome — bounded
+                        // like a fault, never a terminal verdict.
                         faulted(report, format!("collection chunk refused: {e}"))?;
                         return Ok(false);
                     }
@@ -2559,22 +2571,12 @@ fn drive_collect_transfer(
                     )?;
                     return Ok(false);
                 }
-                Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
-                    seal_collect_limit_exceeded(
-                        store,
-                        config,
-                        fields,
-                        invocation,
-                        request,
-                        terminal,
-                        now_unix_seconds,
-                    )?;
-                    return Ok(true);
-                }
                 Err(e) => {
-                    // A served body failing its own declared digest —
-                    // or any other store refusal — is the wire's
-                    // unproven outcome, bounded like a fault.
+                    // A served slice violating its own declared
+                    // manifest (LimitExceeded), a body failing its
+                    // declared digest, or any other store refusal is
+                    // the wire's unproven outcome — bounded like a
+                    // fault, never a terminal verdict.
                     faulted(report, format!("collection chunk refused: {e}"))?;
                     return Ok(false);
                 }
