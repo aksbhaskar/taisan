@@ -7372,6 +7372,20 @@ fn assess_completion(
         // owns, decided here so the report class can never change the
         // clean-exit outcome the requeue is premised on.
         if settled_empty_produce(tx, writer)? {
+            // The same drain rule the terminal arm applies: a pending
+            // or unknown delivery-bound intent reconciles first — the
+            // requeue mints no fresh producing request ahead of the
+            // write the lane still owes. `maybe_publish` holds this
+            // ordering too: its empty-produce branch sits behind the
+            // outstanding-actions gate at the top of the pass.
+            if defer_while_outstanding(
+                tx,
+                &execution.work_id,
+                &execution.id,
+                "empty-produce requeue",
+            )? {
+                return Ok(());
+            }
             return requeue_empty_produce(tx, config, execution, &writer.role, now_unix_seconds);
         }
     }
@@ -8048,15 +8062,34 @@ fn defer_terminal_while_outstanding(
     execution_id: &ExecutionId,
     terminal_code: &str,
 ) -> Result<bool, StoreError> {
+    defer_while_outstanding(
+        tx,
+        work_id,
+        execution_id,
+        &format!("terminal {terminal_code}"),
+    )
+}
+
+/// Record an `outbox_reconciliation` deferral while the Work still
+/// carries settlement-blocking outbox intents, naming what defers —
+/// a terminal settle or an Execution-level decision like the
+/// empty-produce requeue, which must wait on the outstanding intent
+/// the same way a terminal outcome does: minting the re-drive ahead
+/// of an unreconciled delivery-bound write would run the new
+/// Invocation against a stage the lane has not finished.
+fn defer_while_outstanding(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    deferring: &str,
+) -> Result<bool, StoreError> {
     if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty() {
         return Ok(false);
     }
     tx.apply(&Effect::RecordDeferral {
         execution_id: execution_id.clone(),
         reason: "outbox_reconciliation".into(),
-        diagnostic: format!(
-            "terminal {terminal_code} defers until outstanding host writes reconcile"
-        ),
+        diagnostic: format!("{deferring} defers until outstanding host writes reconcile"),
     })?;
     Ok(true)
 }

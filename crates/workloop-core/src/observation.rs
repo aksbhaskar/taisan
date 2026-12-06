@@ -149,13 +149,13 @@ pub enum ObservationFact {
     /// `findings`, `invariant_items` — stay claims: they are
     /// evidence for later gates, never authority over artifacts or
     /// completion. The accepted `classification` is the one verdict
-    /// the report contract grants the lane (§6.1): `failure` and
-    /// `unavailable` are the no-automatic-retry classes, so over the
-    /// `waiting|reconciliation` park they carry the producing
-    /// writer's own disposition — `failure` settles the Execution
-    /// `failed`; `unavailable` pauses it for environment repair under
-    /// the protocol's failure mapping (#641). Every other
-    /// classification stays evidence only.
+    /// the report contract grants the lane: `failure` is §6.1's
+    /// no-automatic-retry class and settles the producing writer's
+    /// parked Execution `failed`; `unavailable` maps through the
+    /// worker-protocol failure table to environment repair, pausing
+    /// the Execution with an operator prerequisite — both dispositions
+    /// applying over the `waiting|reconciliation` park (#641). Every
+    /// other classification stays evidence only.
     WorkerReport {
         invocation_id: InvocationId,
         request_id: String,

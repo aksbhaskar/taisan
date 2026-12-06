@@ -7591,7 +7591,7 @@ fn a_terminal_report_over_nothing_produced_keeps_the_reports_disposition() {
         (
             "v2-empty-failure",
             ReportClassification::Failure {
-                code: "limit_reached".into(),
+                code: "max_turns_reached".into(),
             },
             "failed",
         ),
@@ -7677,7 +7677,7 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
         (
             "v2-sweep-empty-failure",
             ReportClassification::Failure {
-                code: "limit_reached".into(),
+                code: "max_turns_reached".into(),
             },
             "failed",
         ),
@@ -7762,9 +7762,126 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
     }
 }
 
+/// The empty-produce requeue drains behind the same outstanding-outbox
+/// rule the terminal arms apply (`maybe_publish` holds the ordering by
+/// sitting behind its own outstanding gate): a pending delivery-bound
+/// intent reconciles before the producing role is re-driven — the
+/// requeue never mints a fresh request ahead of the write the lane
+/// still owes (#641). Once the receipt settles the intent the
+/// level-triggered re-assessment re-runs and the requeue proceeds.
+#[test]
+fn an_empty_produce_requeue_defers_behind_the_outstanding_outbox() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(&store, "v2-empty-defer", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    seed_nothing_produced_collection(&store, &rid, "inv-current");
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+    // A pending delivery-bound intent the lane still owes — the
+    // outbox write the requeue must wait behind (`host_write`
+    // granted, so the intent is still attemptable).
+    let action_id = store
+        .transact(|tx| {
+            let action_id = tx.alloc_id("act")?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: w.clone(),
+                    host: cfg.host.repository.host.clone(),
+                    repository: cfg.host.repository.clone(),
+                    role: ActorRole::Publication,
+                    actor: cfg.host.actors[0].actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: "work/w".into(),
+                        target_branch: "main".into(),
+                        title: "t".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            Ok(action_id)
+        })
+        .unwrap();
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Success,
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "the requeue defers behind the outstanding intent: {exec:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e && d.reason == "outbox_reconciliation"),
+        "the deferral is recorded against the Execution"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.execution_id != e || r.request_id == rid),
+        "no re-drive request mints ahead of the write"
+    );
+
+    // The reconciled receipt retires the intent (durable update — a
+    // `HostActionResult` observation would also move the publish
+    // lane's own stages, which is not what this arm isolates); the
+    // level-triggered sweep then re-runs the requeue.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id,
+                status: HostActionStatus::Applied,
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    sweep(&store, &config(), NOW + 5).unwrap();
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "the drained outbox releases the requeue: {exec:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.execution_id == e
+                && r.role == InvocationRole::Coding
+                && r.request_id != rid),
+        "the re-drive mints once the write reconciled"
+    );
+}
+
 /// A `failure` report whose writer's produce evidence already landed
 /// never fails the Execution: the produce lane owns its outcome — a
-/// `limit_reached` writer can still have committed a publishable head
+/// `max_turns_reached` writer can still have committed a publishable head
 /// (v0.3 §6.4). The gate keys on the recorded artifact digests, not
 /// the wait reason: even with the reason pinned to the gate's
 /// `reconciliation` precondition, the landed `Present` holds the
