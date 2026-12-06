@@ -16,6 +16,10 @@ use workloop_core::command::{
     CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice, FindingDecision,
 };
 use workloop_core::domain::*;
+use workloop_core::executor::{
+    EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCollection,
+    ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, collection_digest,
+};
 use workloop_core::identity::*;
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
@@ -24,7 +28,8 @@ use workloop_core::observation::{
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::store::{
-    BodyCatalog, Effect, HostAction, HostActionIntent, Store, StoreError, TxView,
+    BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntentState, Store, StoreError,
+    TxView,
 };
 use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, admit_queued_role, classify_failure,
@@ -7231,6 +7236,719 @@ fn an_unfulfillable_settle_defers_until_the_outstanding_write_reconciles() {
             .iter()
             .all(|d| d.execution_id != e),
         "a terminal Execution carries no stale deferral"
+    );
+}
+
+/// `park_waiting` at a named `waiting_reason` — the reconciliation
+/// park a finished writer leaves when its collection resolved no
+/// produce evidence for the declared set.
+fn park_waiting_reason(store: &SqliteStore, execution_id: &ExecutionId, reason: WaitingReason) {
+    store
+        .transact(|tx| {
+            let mut next = tx.execution(execution_id)?.expect("execution exists");
+            let expected = next.state.clone();
+            next.state = ExecutionState::Waiting;
+            next.waiting_reason = Some(reason);
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// Emit the `WorkerReport` fact a collection commits for one finished
+/// Invocation — the classification the envelope earned against the
+/// exact request binding; the retained body references stay `None`,
+/// exactly as an absent or unretained report's fact carries.
+fn record_worker_report(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    invocation_id: &InvocationId,
+    request_id: &str,
+    classification: ReportClassification,
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::WorkerReport {
+                invocation_id: invocation_id.clone(),
+                request_id: request_id.to_string(),
+                classification,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// A collected terminal report is the produce lane's own verdict: a
+/// `failure` classification on the latest `Done` writer means its
+/// declared set can never be satisfied from this Invocation, and the
+/// report contract's failure class authorizes no automatic retry —
+/// parked at `waiting|reconciliation` the Execution would hold until
+/// the runtime bound with no lane in flight (#641). The Execution
+/// settles `failed` naming the closed classification, and the
+/// derived `confirmed_failure` attention carries the retry/repair
+/// decision `taisan retry` requires.
+#[test]
+fn a_collected_failure_report_settles_failed_instead_of_parking() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(&store, "v2-terminal-failure", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Failure {
+            code: "unsupported_role".into(),
+        },
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Failed,
+        "a terminal report settles the parked Execution: {exec:?}"
+    );
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the failure names the report class: {exec:?}"
+    );
+    let outcome = exec.outcome.as_ref().expect("failed terminal outcome");
+    assert!(
+        outcome
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("unsupported_role")),
+        "the closed report reason is retained for diagnosis: {outcome:?}"
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 1))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().any(|v| v.reason == "confirmed_failure"),
+        "the settle produces the retry/repair attention: {views:?}"
+    );
+}
+
+/// `unavailable` is the report contract's other no-retry terminal
+/// class (`docs/v0.3.md` §6.1), but its closed reason set —
+/// `auth_unavailable`, `provider_unavailable`,
+/// `missing_required_input` — is all environment repair in the
+/// protocol's failure mapping (`docs/worker-protocol.md`), never a
+/// permanent failure: the parked Execution pauses with an operator
+/// prerequisite over the writer's already-recorded stop proof and
+/// schedules its potential requeue, so an operator repair plus
+/// `resume` — not cancel+resubmit — is the bounded exit (#641).
+#[test]
+fn a_collected_unavailable_report_pauses_for_environment_repair() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-unavailable", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Unavailable,
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Paused,
+        "an unavailable report pauses the parked Execution for repair: {exec:?}"
+    );
+    assert!(
+        exec.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("worker report classified unavailable")),
+        "the pause names the closed report class: {exec:?}"
+    );
+    assert!(
+        exec.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "the resume is the recorded prerequisite: {exec:?}"
+    );
+    assert!(
+        exec.terminal_code.is_none() && exec.outcome.is_none(),
+        "a repair pause is never a terminal outcome: {exec:?}"
+    );
+    let intents = store.transact(|tx| tx.recovery_intents()).unwrap();
+    assert!(
+        intents.iter().any(|i| i.execution_id.as_ref() == Some(&e)
+            && i.kind == "requeue"
+            && i.state == RecoveryIntentState::Pending),
+        "the pause schedules its potential requeue: {intents:?}"
+    );
+}
+
+/// The report contract's remaining classes are the lane's own
+/// evidence question, never a settle verdict: an `absent` report's
+/// `collection_incomplete` park is deliberate until the bounded
+/// recovery policy or the runtime bound owns it (the issue's e-25
+/// evidence), and an `invalid` or `negative` report still owes the
+/// lane its own disposition. None of them route to the terminal
+/// failure.
+#[test]
+fn a_non_terminal_report_keeps_the_reconciliation_park() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification) in [
+        ("v2-report-absent", ReportClassification::Absent),
+        (
+            "v2-report-invalid",
+            ReportClassification::Invalid {
+                reasons: vec!["collection_incomplete".into()],
+            },
+        ),
+        ("v2-report-negative", ReportClassification::Negative),
+    ] {
+        // One store per scenario: a parked Execution still holds its
+        // capacity slot, so the next admit needs a fresh coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId("inv-current".into()),
+            &rid,
+            classification.clone(),
+        );
+        let exec = execution(&store, &e);
+        assert_eq!(
+            exec.state,
+            ExecutionState::Waiting,
+            "{key}: a non-terminal report keeps the deliberate park: {exec:?}"
+        );
+        assert_eq!(
+            exec.waiting_reason,
+            Some(WaitingReason::Reconciliation),
+            "{key}: still the reconciliation wait, not a settled outcome: {exec:?}"
+        );
+    }
+}
+
+/// Seal the durable `nothing_produced` collection the remote produce
+/// records when the writer's validated collection carried no
+/// revision — the terminally-empty wedge #577's bounded requeue owns.
+fn seed_nothing_produced_collection(store: &SqliteStore, request_id: &str, invocation_id: &str) {
+    store
+        .transact(|tx| {
+            let binding = ExecutorBinding::new(ExecutorBindingFields {
+                installation_id: "install-a".into(),
+                endpoint_id: "executor-a".into(),
+                endpoint_identity_digest: "a".repeat(64),
+                bound_incarnation_id: "boot-7f1c".into(),
+                protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                capabilities_digest: "e".repeat(64),
+                launch_config_digest: "c".repeat(64),
+                request_id: request_id.into(),
+                invocation_id: invocation_id.into(),
+                request_digest: "b".repeat(64),
+                deadline_unix_ms: 1_800_000_000_000,
+                limits: ExecutorLimits {
+                    max_input_bytes: 4 * 1024 * 1024,
+                    max_output_bytes: 4 * 1024 * 1024,
+                    max_item_count: 64,
+                    operation_timeout_ms: 3_600_000,
+                },
+            })
+            .map_err(|e| StoreError::Internal {
+                detail: e.to_string(),
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding { binding })?;
+            let record = ExecutorCollectionRecord {
+                request_id: request_id.into(),
+                invocation_id: invocation_id.into(),
+                collection_id: "col-1".into(),
+                collection_digest: collection_digest(&[]).unwrap(),
+                stop_proof: "stop-proof".into(),
+                entries: vec![],
+                artifact_ids: vec![],
+                report_truncated: false,
+                log_truncated: false,
+            };
+            let mut row = ExecutorCollection::new(
+                record,
+                ExecutorCollectionState::Invalid,
+                Some("nothing_produced".into()),
+                0,
+            )
+            .map_err(|e| StoreError::Internal {
+                detail: e.to_string(),
+            })?;
+            row.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// A non-terminal report over a terminally empty produce — every
+/// durable produce record settled `nothing_produced` — is the
+/// bounded-requeue wedge #577 owns: the report carries no disposition
+/// of its own, so the clean-exit verdict re-drives the producing role
+/// through the ordinary admission seam on the invocation budget.
+#[test]
+fn a_non_terminal_report_over_nothing_produced_requeues_the_producing_role() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification) in [
+        ("v2-empty-success", ReportClassification::Success),
+        ("v2-empty-absent", ReportClassification::Absent),
+    ] {
+        // One store per scenario: a re-queued Execution still holds
+        // its capacity slot, so the next admit needs a fresh
+        // coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        seed_nothing_produced_collection(&store, &rid, "inv-current");
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId("inv-current".into()),
+            &rid,
+            classification.clone(),
+        );
+
+        let exec = execution(&store, &e);
+        assert_eq!(
+            exec.state,
+            ExecutionState::Ready,
+            "{key}: the empty-produce requeue owns a report with no terminal disposition: {exec:?}"
+        );
+        assert_eq!(
+            exec.terminal_code, None,
+            "{key}: no terminal outcome rides the requeue: {exec:?}"
+        );
+        let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+        assert!(
+            pending.iter().any(|r| r.execution_id == e
+                && r.role == InvocationRole::Coding
+                && r.request_id != rid),
+            "{key}: the admission seam minted the producing role's re-drive: {pending:?}"
+        );
+    }
+}
+
+/// A terminal report keeps its own disposition over a terminally
+/// empty produce: `settled_empty_produce`'s premise is a clean exit,
+/// so the requeue never rescues a report that says otherwise — a
+/// `failure` authorizes no automatic outer retry (v0.3 §6: the
+/// Execution settles `failed` with the confirmed-failure attention),
+/// and `unavailable` is environment repair, paused with an operator
+/// prerequisite after stop proof, never retried into the same broken
+/// environment (worker-protocol.md §failure mapping).
+#[test]
+fn a_terminal_report_over_nothing_produced_keeps_the_reports_disposition() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification, expected) in [
+        (
+            "v2-empty-failure",
+            ReportClassification::Failure {
+                code: "max_turns_reached".into(),
+            },
+            "failed",
+        ),
+        (
+            "v2-empty-unavailable",
+            ReportClassification::Unavailable,
+            "paused",
+        ),
+    ] {
+        // One store per scenario: a settled Execution still holds its
+        // capacity slot, so the next admit needs a fresh coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        seed_nothing_produced_collection(&store, &rid, "inv-current");
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId("inv-current".into()),
+            &rid,
+            classification.clone(),
+        );
+
+        let exec = execution(&store, &e);
+        match expected {
+            "failed" => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Failed,
+                    "{key}: a permanent failure settles on the report's own disposition: {exec:?}"
+                );
+                assert_eq!(
+                    exec.terminal_code.as_deref(),
+                    Some("worker_report_failure"),
+                    "{key}: the failure names the report class: {exec:?}"
+                );
+            }
+            _ => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Paused,
+                    "{key}: environment unavailability pauses for repair: {exec:?}"
+                );
+                assert!(
+                    exec.repair_prerequisites
+                        .contains(&RepairPrerequisite::OperatorDecision),
+                    "{key}: the resume is the recorded prerequisite: {exec:?}"
+                );
+                assert!(
+                    exec.terminal_code.is_none() && exec.outcome.is_none(),
+                    "{key}: a repair pause is never a terminal outcome: {exec:?}"
+                );
+            }
+        }
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|r| r.execution_id != e || r.request_id == rid),
+            "{key}: the report's disposition mints no re-drive request"
+        );
+    }
+}
+
+/// The same wedge observed by the sweep's own ordering: `sweep_one`
+/// runs the level-triggered `maybe_publish` ahead of
+/// `assess_completion`, so a report fact already durable when the pass
+/// begins must earn the identical disposition — the empty-produce
+/// requeue inside `maybe_publish` can never outrun the terminal
+/// report's verdict (#641). The observation is seeded directly so no
+/// ingest-side assessment runs first: only the sweep pass decides.
+#[test]
+fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification, expected) in [
+        (
+            "v2-sweep-empty-failure",
+            ReportClassification::Failure {
+                code: "max_turns_reached".into(),
+            },
+            "failed",
+        ),
+        (
+            "v2-sweep-empty-unavailable",
+            ReportClassification::Unavailable,
+            "paused",
+        ),
+    ] {
+        // One store per scenario: a settled Execution still holds its
+        // capacity slot, so the next admit needs a fresh coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        seed_nothing_produced_collection(&store, &rid, "inv-current");
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+        // The report fact is already durable when the sweep pass
+        // begins: `InsertObservation` bypasses ingest, so no
+        // `assess_completion` can decide ahead of the sweep's own
+        // `maybe_publish` — this exercises the pass's real ordering.
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: None,
+                        subject_execution_id: Some(e.clone()),
+                        fact: ObservationFact::WorkerReport {
+                            invocation_id: InvocationId("inv-current".into()),
+                            request_id: rid.clone(),
+                            classification: classification.clone(),
+                            report: None,
+                            log: None,
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+
+        sweep(&store, &config(), NOW + 5).unwrap();
+
+        let exec = execution(&store, &e);
+        match expected {
+            "failed" => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Failed,
+                    "{key}: the sweep's own pass keeps the report's disposition: {exec:?}"
+                );
+                assert_eq!(
+                    exec.terminal_code.as_deref(),
+                    Some("worker_report_failure"),
+                    "{key}: the failure names the report class: {exec:?}"
+                );
+            }
+            _ => {
+                assert_eq!(
+                    exec.state,
+                    ExecutionState::Paused,
+                    "{key}: environment unavailability pauses for repair through the sweep: {exec:?}"
+                );
+                assert!(
+                    exec.repair_prerequisites
+                        .contains(&RepairPrerequisite::OperatorDecision),
+                    "{key}: the resume is the recorded prerequisite: {exec:?}"
+                );
+                assert!(
+                    exec.terminal_code.is_none() && exec.outcome.is_none(),
+                    "{key}: a repair pause is never a terminal outcome: {exec:?}"
+                );
+            }
+        }
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|r| r.execution_id != e || r.request_id == rid),
+            "{key}: the sweep pass mints no re-drive request"
+        );
+    }
+}
+
+/// The empty-produce requeue drains behind the same outstanding-outbox
+/// rule the terminal arms apply (`maybe_publish` holds the ordering by
+/// sitting behind its own outstanding gate): a pending delivery-bound
+/// intent reconciles before the producing role is re-driven — the
+/// requeue never mints a fresh request ahead of the write the lane
+/// still owes (#641). Once the receipt settles the intent the
+/// level-triggered re-assessment re-runs and the requeue proceeds.
+#[test]
+fn an_empty_produce_requeue_defers_behind_the_outstanding_outbox() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(&store, "v2-empty-defer", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    seed_nothing_produced_collection(&store, &rid, "inv-current");
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+    // A pending delivery-bound intent the lane still owes — the
+    // outbox write the requeue must wait behind (`host_write`
+    // granted, so the intent is still attemptable).
+    let action_id = store
+        .transact(|tx| {
+            let action_id = tx.alloc_id("act")?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: w.clone(),
+                    host: cfg.host.repository.host.clone(),
+                    repository: cfg.host.repository.clone(),
+                    role: ActorRole::Publication,
+                    actor: cfg.host.actors[0].actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: "work/w".into(),
+                        target_branch: "main".into(),
+                        title: "t".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            Ok(action_id)
+        })
+        .unwrap();
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Success,
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "the requeue defers behind the outstanding intent: {exec:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e && d.reason == "outbox_reconciliation"),
+        "the deferral is recorded against the Execution"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.execution_id != e || r.request_id == rid),
+        "no re-drive request mints ahead of the write"
+    );
+
+    // The reconciled receipt retires the intent (durable update — a
+    // `HostActionResult` observation would also move the publish
+    // lane's own stages, which is not what this arm isolates); the
+    // level-triggered sweep then re-runs the requeue.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id,
+                status: HostActionStatus::Applied,
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    sweep(&store, &config(), NOW + 5).unwrap();
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "the drained outbox releases the requeue: {exec:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.execution_id == e
+                && r.role == InvocationRole::Coding
+                && r.request_id != rid),
+        "the re-drive mints once the write reconciled"
+    );
+}
+
+/// A `failure` report whose writer's produce evidence already landed
+/// never fails the Execution: the produce lane owns its outcome — a
+/// `max_turns_reached` writer can still have committed a publishable head
+/// (v0.3 §6.4). The gate keys on the recorded artifact digests, not
+/// the wait reason: even with the reason pinned to the gate's
+/// `reconciliation` precondition, the landed `Present` holds the
+/// report as evidence — no settle is attempted and no outbox
+/// deferral is recorded while the pending host write still owns the
+/// stage.
+#[test]
+fn a_terminal_report_never_fails_a_writer_whose_produce_landed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-produced", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    park_waiting(&store, &e);
+    authorize_push(&store);
+    record_artifact_fact(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        ArtifactFact::Present {
+            digest: "cd".repeat(32),
+        },
+        NOW,
+    );
+    let pending = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the landed produce recorded a push_ref intent");
+    assert_eq!(pending.status, HostActionStatus::Pending);
+    // Pin the gate's wait-reason precondition so the digest check —
+    // not the reason ordering — is what holds the report back.
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Failure {
+            code: "max_turns_reached".into(),
+        },
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "produce evidence keeps the publish lane's ownership: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "the pinned reason stands — the report changed nothing: {exec:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e),
+        "the digest guard skipped the settle before the outbox deferral ran"
     );
 }
 

@@ -29,7 +29,7 @@ use crate::store::{
     Effect, HostAction, HostActionIntent, IntakeSettingsRecord, ReadView, RecoveryIntent,
     RecoveryIntentState, Store, StoreError, TxView,
 };
-use crate::worker_v2::{TaskBody, WorkerRequestV2};
+use crate::worker_v2::{ReportClassification, TaskBody, WorkerRequestV2};
 
 /// The resolved installation binding template: which host installation,
 /// repository, adapter contract, and role actors every accepted Work
@@ -6390,6 +6390,16 @@ fn maybe_publish(
     if execution.waiting_reason != Some(WaitingReason::ArtifactRecovery)
         && settled_empty_produce(tx, latest)?
     {
+        // A terminal report keeps its own disposition — `failure`
+        // settles `failed`, `unavailable` pauses for environment
+        // repair — whatever the empty-produce verdict: this pass
+        // runs ahead of `assess_completion` in the sweep, so the
+        // requeue must consult the same gate or the outcome would
+        // depend on which level-triggered pass observed the wedge
+        // first (#641).
+        if settle_terminal_report(tx, config, execution, latest, now_unix_seconds)? {
+            return Ok(());
+        }
         return requeue_empty_produce(tx, config, execution, &latest.role, now_unix_seconds);
     }
     let artifact_digests = artifact_digests(tx, &execution.id, latest)?;
@@ -6859,6 +6869,128 @@ fn unfulfillable_artifact(
     Ok(None)
 }
 
+/// The Execution disposition one terminal report classification maps
+/// to under the protocol's failure mapping
+/// (`docs/worker-protocol.md` §failure mapping).
+enum TerminalReport {
+    /// `failure`: permanent for this task — the Execution settles
+    /// `failed` under this terminal code and detail.
+    Failure { code: &'static str, detail: String },
+    /// `unavailable`: environment repair — the Execution pauses with
+    /// an operator prerequisite under this recovery classification
+    /// and detail.
+    RepairPause {
+        classification: &'static str,
+        detail: String,
+    },
+}
+
+/// The producing Invocation's terminal report outcome, if the accepted
+/// `WorkerReport` fact under its identity classified `failure` or
+/// `unavailable` — the report contract's two classes that authorize no
+/// automatic outer retry (v0.3 §6.1). A `failure` settles the
+/// Execution `failed` with the closed report code retained for
+/// diagnosis; `unavailable` covers only environment-repair conditions
+/// (`auth_unavailable`, `provider_unavailable`,
+/// `missing_required_input` — the closed §6.2 set), so it pauses with
+/// a repair prerequisite after the writer's stop proof, never a dead
+/// Execution. The detail names only the closed classification code,
+/// never worker-writable prose. The first recorded fact for the
+/// Invocation is the accepted evidence (a later differing emit is a
+/// `WorkerReportConflict`, never an overwrite), and every other
+/// classification (`success`/`negative`/`invalid`/`absent`) is the
+/// lane's own evidence question, so it returns `None`.
+fn terminal_report_outcome(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocation: &Invocation,
+) -> Result<Option<TerminalReport>, StoreError> {
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            classification,
+            ..
+        } = &observation.fact
+            && invocation_id == &invocation.id
+        {
+            return Ok(match classification {
+                ReportClassification::Failure { code } => Some(TerminalReport::Failure {
+                    code: "worker_report_failure",
+                    detail: format!("worker report classified failure ({code})"),
+                }),
+                ReportClassification::Unavailable => Some(TerminalReport::RepairPause {
+                    classification: "worker_report_unavailable",
+                    detail: "worker report classified unavailable; environment repair required"
+                        .to_string(),
+                }),
+                _ => None,
+            });
+        }
+    }
+    Ok(None)
+}
+
+/// Apply the producing writer's accepted terminal report disposition
+/// over the `waiting|reconciliation` park: `failure` settles `failed`
+/// (any delivery-bound intent drains first, never landing under an
+/// already-recorded failure), and `unavailable` pauses for
+/// environment repair with an operator prerequisite over the already
+/// resolved writer's stop proof. `assess_completion` and
+/// `maybe_publish` both consult this helper so the same world state
+/// earns the same disposition whichever level-triggered pass observes
+/// the wedge first (#641) — the sweep runs `maybe_publish` ahead of
+/// `assess_completion`, so the empty-produce requeue must never
+/// outrun the report's own verdict. Returns `true` when the
+/// Execution's outcome was decided — a deferral included, since the
+/// outstanding intent still owns the wait.
+fn settle_terminal_report(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    writer: &Invocation,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    if execution.waiting_reason != Some(WaitingReason::Reconciliation) {
+        return Ok(false);
+    }
+    match terminal_report_outcome(tx, &execution.id, writer)? {
+        Some(TerminalReport::Failure { code, detail }) => {
+            // The same defer rule the unfulfillable refusal applies:
+            // a pending or unknown delivery-bound intent drains
+            // first, never lands under an already-recorded failure.
+            if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
+                return Ok(true);
+            }
+            fail_terminal(tx, execution, code, &detail)?;
+            Ok(true)
+        }
+        Some(TerminalReport::RepairPause {
+            classification,
+            detail,
+        }) => {
+            pause_for_repair(
+                tx,
+                execution,
+                classification,
+                &detail,
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )?;
+            // Every writer is already resolved (both callers prove it
+            // before reaching here), so the recorded pause settles
+            // immediately — the same writer-stop proof
+            // `pause_for_undispositioned_findings` applies.
+            if let Some(current) = tx.execution(&execution.id)?
+                && current.state == ExecutionState::Stopping
+            {
+                settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+            }
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 /// New conclusive evidence the lane's satisfied check never judged
 /// (#469): the lane's latest `Assessment` on the current target is not
 /// all-positive AND a conclusive `VerificationResult` (`Pass`|`Fail`)
@@ -7202,6 +7334,60 @@ fn assess_completion(
             return assess_review_arm_discharge(tx, &work, execution);
         }
         return Ok(());
+    }
+    // The producing writer's collected terminal report is the produce
+    // lane's own verdict that this Invocation's declared set can never
+    // be satisfied: `failure`/`unavailable` are the report contract's
+    // no-retry classes (v0.3 §6.1), so parked at
+    // `waiting|reconciliation` the Execution would hold until the
+    // runtime bound with no lane in flight (#641). The protocol's
+    // failure mapping splits the two: `failure` is permanent — settle
+    // `failed` so the confirmed-failure attention carries the
+    // retry/repair decision — while `unavailable` is environment
+    // repair, so the Execution pauses with an operator prerequisite
+    // over the writer's already-recorded stop proof. A writer whose
+    // produce evidence already landed is left to the publish lane;
+    // any other waiting reason keeps its own bound;
+    // `success`/`negative`/`invalid`/`absent` reports stay the lane's
+    // own evidence question — an absent report's deliberate park
+    // included — except that a terminally-empty produce is the #577
+    // requeue wedge whatever a non-terminal report carries.
+    if execution.waiting_reason == Some(WaitingReason::Reconciliation)
+        && let Some(writer) = producing_done.map(|i| &invocations[i])
+        && artifact_digests(tx, &execution.id, writer)?.is_empty()
+    {
+        // The report's own disposition applies first (v0.3 §6: a
+        // `failure` authorizes no automatic outer retry, and the
+        // failure mapping's `unavailable` is environment repair
+        // paused after stop proof) — a terminal class settles or
+        // pauses whatever the produce evidence says. `maybe_publish`
+        // consults the same helper, so the outcome is identical
+        // whichever level-triggered pass observes the wedge first.
+        if settle_terminal_report(tx, config, execution, writer, now_unix_seconds)? {
+            return Ok(());
+        }
+        // No terminal disposition in the accepted report: a clean
+        // empty produce — every durable produce record settled
+        // `nothing_produced` — is the bounded-requeue wedge #577
+        // owns, decided here so the report class can never change the
+        // clean-exit outcome the requeue is premised on.
+        if settled_empty_produce(tx, writer)? {
+            // The same drain rule the terminal arm applies: a pending
+            // or unknown delivery-bound intent reconciles first — the
+            // requeue mints no fresh producing request ahead of the
+            // write the lane still owes. `maybe_publish` holds this
+            // ordering too: its empty-produce branch sits behind the
+            // outstanding-actions gate at the top of the pass.
+            if defer_while_outstanding(
+                tx,
+                &execution.work_id,
+                &execution.id,
+                "empty-produce requeue",
+            )? {
+                return Ok(());
+            }
+            return requeue_empty_produce(tx, config, execution, &writer.role, now_unix_seconds);
+        }
     }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts
@@ -7876,15 +8062,34 @@ fn defer_terminal_while_outstanding(
     execution_id: &ExecutionId,
     terminal_code: &str,
 ) -> Result<bool, StoreError> {
+    defer_while_outstanding(
+        tx,
+        work_id,
+        execution_id,
+        &format!("terminal {terminal_code}"),
+    )
+}
+
+/// Record an `outbox_reconciliation` deferral while the Work still
+/// carries settlement-blocking outbox intents, naming what defers —
+/// a terminal settle or an Execution-level decision like the
+/// empty-produce requeue, which must wait on the outstanding intent
+/// the same way a terminal outcome does: minting the re-drive ahead
+/// of an unreconciled delivery-bound write would run the new
+/// Invocation against a stage the lane has not finished.
+fn defer_while_outstanding(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    deferring: &str,
+) -> Result<bool, StoreError> {
     if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty() {
         return Ok(false);
     }
     tx.apply(&Effect::RecordDeferral {
         execution_id: execution_id.clone(),
         reason: "outbox_reconciliation".into(),
-        diagnostic: format!(
-            "terminal {terminal_code} defers until outstanding host writes reconcile"
-        ),
+        diagnostic: format!("{deferring} defers until outstanding host writes reconcile"),
     })?;
     Ok(true)
 }

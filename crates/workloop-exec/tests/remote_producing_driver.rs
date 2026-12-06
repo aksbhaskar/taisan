@@ -25,9 +25,10 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1,
-    ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, HandoffArtifact,
-    HandoffRepository, OperationKind, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1, collection_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCollection,
+    ExecutorCollectionRecord, ExecutorCollectionState, ExecutorCommandV1, ExecutorIdentity,
+    ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, HandoffArtifact, HandoffRepository,
+    OperationKind, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1, collection_digest,
     item_content_digest,
 };
 use workloop_core::identity::*;
@@ -36,12 +37,12 @@ use workloop_core::observation::{
     ObservationFact, ProcessStateFact,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
-use workloop_core::store::{Effect, HostAction, HostActionIntent, Store};
+use workloop_core::store::{Effect, HostAction, HostActionIntent, Store, StoreError};
 use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
 };
 use workloop_core::worker_v2::{WorkerRequestV2, report_canonical_body, report_v2_digest};
-use workloop_exec::bodies::BodyStore;
+use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{self, HandoffLayout};
 use workloop_exec::remote_dispatch::RemoteDispatchError;
 use workloop_exec::remote_driver::{
@@ -1957,6 +1958,347 @@ fn a_producing_collection_without_handoff_is_incomplete() {
             .any(|c| c.operation_kind == OperationKind::Acknowledge),
         "an invalid collection is never acknowledged"
     );
+}
+
+/// Drive one remote Coding request to a `collection_incomplete`
+/// terminal row whose receipt carried only `report.json` + log — the
+/// wedge shape the issue's evidence runs left (#641). Returns the
+/// seeded request so the caller asserts the `WorkerReport` fact the
+/// sealed row's retained report body classifies to.
+fn drive_incomplete_report_collection(rig: &Rig, tag: &str, status: &str, reason: &str) -> Seeded {
+    let seeded = seed_remote_coding(rig, tag);
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        status,
+        reason,
+        None,
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("report.json", &report, "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    )]);
+    for _ in 0..2 {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    }
+    seeded
+}
+
+/// The report member an invalid collection carries is retained
+/// evidence in its own right: a `failed` report the worker signed
+/// under the request's binding classifies `failure(unsupported_role)`
+/// — the row's `collection_incomplete` reason is the collection's own
+/// verdict, never a lump the report's real class hides under (#641).
+#[test]
+fn a_terminal_report_on_an_incomplete_collection_records_its_own_class() {
+    let rig = rig("terminal-report");
+    let seeded = drive_incomplete_report_collection(
+        &rig,
+        "remote-coding-failed",
+        "failed",
+        "unsupported_role",
+    );
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("collection_incomplete"));
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Failure { code: \"unsupported_role\" }".to_string()],
+        "the worker's own terminal class survives the invalid collection"
+    );
+    // The report body's retained evidence — CAS-resolvable — rides the
+    // fact, exactly like a `Collected` row's emit.
+    let report_evidence = execution_facts(&rig.store, &seeded.execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::WorkerReport { report, .. } => Some(report.clone()),
+            _ => None,
+        })
+        .next()
+        .expect("one WorkerReport fact");
+    let evidence = report_evidence.expect("the retained report body is referenced");
+    let resolved = rig
+        .bodies
+        .resolve(rig.store.body_catalog(), &evidence.body_id)
+        .unwrap()
+        .expect("the retained body resolves");
+    assert_eq!(resolved.bytes.len() as u64, evidence.bytes);
+}
+
+/// Seed the crash shape the `Invalid` collection arm exists to
+/// repair: the committing pass died after the durable row, the
+/// `collect` command, and its receipt landed but before the
+/// `WorkerReport` emit — so the request is still in
+/// `pending_report_invocations` and the next sweep must re-derive the
+/// report's classification from the recorded receipt's verbatim
+/// items, never recollect. `items` are `(endpoint_item_id, body,
+/// source)` triples, the same vocabulary `collected` builds; the
+/// bodies are CAS-retained exactly as the committing pass's
+/// `collect_remote` retained them before the row commit.
+fn seed_unrepaired_terminal_collection(
+    rig: &Rig,
+    seeded: &Seeded,
+    collection_id: &str,
+    items: &[(&str, &[u8], &str)],
+) {
+    for (_, body, _) in items {
+        rig.bodies
+            .retain(rig.store.body_catalog(), CAS_CATEGORY, body, NOW, None)
+            .unwrap();
+    }
+    rig.store
+        .transact(|tx| {
+            let fields = tx
+                .executor_binding(&seeded.request_id)?
+                .expect("executor binding recorded")
+                .fields()
+                .expect("binding verifies");
+            let invocation = tx
+                .invocation_for_request(&seeded.request_id)?
+                .expect("invocation recorded");
+            let ops = tx.executor_operations_for_request(&seeded.request_id)?;
+            let stop_proof = ops
+                .iter()
+                .filter_map(|o| {
+                    ExecutorReceiptV1::parse(o.receipt_body.as_ref()?)
+                        .ok()
+                        .filter(|receipt| {
+                            receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
+                        })
+                        .and(o.receipt_digest.clone())
+                })
+                .next()
+                .expect("a stopped receipt is on record");
+            let fault = |e: EnvelopeError| StoreError::Internal {
+                detail: e.to_string(),
+            };
+            let identity = ExecutorIdentity {
+                installation_id: fields.installation_id,
+                endpoint_id: fields.endpoint_id,
+                endpoint_identity_digest: fields.endpoint_identity_digest,
+                bound_incarnation_id: fields.bound_incarnation_id,
+                request_id: seeded.request_id.clone(),
+                invocation_id: invocation.id.0.clone(),
+                request_digest: fields.request_digest,
+            };
+            let mut entries = Vec::new();
+            let mut wire_items = Vec::new();
+            for (item_id, body, source) in items {
+                let digest = item_content_digest(body);
+                entries.push(CollectionEntry {
+                    item_id: item_id.to_string(),
+                    bytes: body.len() as u64,
+                    content_digest: digest.clone(),
+                    source: source.to_string(),
+                });
+                wire_items.push(json!({
+                    "item_id": item_id,
+                    "path": item_id,
+                    "bytes": body.len(),
+                    "content_digest": digest,
+                    "data_b64": b64(body),
+                    "source": source,
+                }));
+            }
+            let command = ExecutorCommandV1::new(
+                identity.clone(),
+                "op-collect-1",
+                OperationKind::Collect,
+                json!({"stop_proof": stop_proof}),
+            )
+            .map_err(fault)?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&command).map_err(fault)?,
+            })?;
+            let receipt = ExecutorReceiptV1::new(
+                identity,
+                INCARNATION,
+                "op-collect-1",
+                OperationKind::Collect,
+                command.payload_digest.clone(),
+                command.command_digest.clone(),
+                json!({
+                    "status": "collected",
+                    "collection_id": collection_id,
+                    "collection_digest": collection_digest(&entries).unwrap(),
+                    "items": wire_items,
+                }),
+            )
+            .map_err(fault)?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: seeded.request_id.clone(),
+                operation_id: "op-collect-1".into(),
+                receipt_body: receipt.to_canonical_bytes().map_err(fault)?,
+            })?;
+            let record = ExecutorCollectionRecord {
+                request_id: seeded.request_id.clone(),
+                invocation_id: invocation.id.0.clone(),
+                collection_id: collection_id.into(),
+                collection_digest: collection_digest(&entries).unwrap(),
+                stop_proof,
+                entries,
+                artifact_ids: vec![],
+                report_truncated: false,
+                log_truncated: false,
+            };
+            let mut row = ExecutorCollection::new(
+                record,
+                ExecutorCollectionState::Invalid,
+                Some("collection_incomplete".into()),
+                0,
+            )
+            .map_err(fault)?;
+            row.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// The repair arm a pass that crashed between the row commit and the
+/// report emit takes (#641): the durable `invalid` row is already on
+/// record, the invocation is still `pending` for a report, and the
+/// sweep must re-derive the classification from the recorded `collect`
+/// receipt — the sealed row's declared digest re-verifying the
+/// decoded member bytes — never recollect and never lump the row's
+/// closed reason over the report's own class.
+#[test]
+fn a_crash_before_report_emit_repairs_from_the_recorded_receipt() {
+    let rig = rig("terminal-report-repair");
+    let seeded = seed_remote_coding(&rig, "remote-coding-failed");
+    let (driver, _factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "failed",
+        "unsupported_role",
+        None,
+    );
+    seed_unrepaired_terminal_collection(
+        &rig,
+        &seeded,
+        "col-1",
+        &[
+            ("report.json", report.as_slice(), "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    );
+
+    // Past the reconcile backoff the faulted collect attempt may have
+    // recorded: the repair gate re-opens on the durable row.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW + 120,
+    )
+    .unwrap();
+
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Failure { code: \"unsupported_role\" }".to_string()],
+        "the repair pass re-derives the report's own class from the receipt"
+    );
+    // The re-derived evidence references the body the committing pass
+    // retained — resolvable, same CAS identity.
+    let report_evidence = execution_facts(&rig.store, &seeded.execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::WorkerReport { report, .. } => Some(report.clone()),
+            _ => None,
+        })
+        .next()
+        .expect("one WorkerReport fact");
+    let evidence = report_evidence.expect("the retained report body is referenced");
+    let resolved = rig
+        .bodies
+        .resolve(rig.store.body_catalog(), &evidence.body_id)
+        .unwrap()
+        .expect("the retained body resolves");
+    assert_eq!(resolved.bytes, report);
+}
+
+/// The `unavailable` class (e-27 evidence) routes the same way: a
+/// `missing_required_input` report on the incomplete collection
+/// records `unavailable`, never `invalid(collection_incomplete)`.
+#[test]
+fn an_unavailable_report_on_an_incomplete_collection_records_its_own_class() {
+    let rig = rig("unavailable-report");
+    let seeded = drive_incomplete_report_collection(
+        &rig,
+        "remote-coding-unavailable",
+        "unavailable",
+        "missing_required_input",
+    );
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Unavailable".to_string()],
+        "the worker's unavailable class survives the invalid collection"
+    );
+}
+
+/// A positive claim can never ride over the collection's sealed
+/// verdict: `success`/`negative` reports on an invalid collection
+/// record the row's closed `invalid` reason, never their own class —
+/// only the terminal classes carry the produce lane's verdict (#641).
+#[test]
+fn a_positive_report_on_an_incomplete_collection_records_the_rows_reason() {
+    for key in ["positive-success", "positive-negative"] {
+        let rig = rig(key);
+        let (status, reason) = if key == "positive-success" {
+            ("success", "completed")
+        } else {
+            ("negative", "checks_failed")
+        };
+        let seeded = drive_incomplete_report_collection(&rig, key, status, reason);
+        let row = collection_row(&rig.store, &seeded.request_id);
+        assert_eq!(row.invalid_reason.as_deref(), Some("collection_incomplete"));
+        assert_eq!(
+            report_classifications(&rig.store, &seeded.execution_id),
+            vec!["Invalid { reasons: [\"collection_incomplete\"] }".to_string()],
+            "{key}: a {status} claim falls back to the sealed verdict"
+        );
+    }
 }
 
 /// A handoff that names the branch-start commit as `produced_commit`

@@ -146,9 +146,16 @@ pub enum ObservationFact {
     /// envelope earned against the exact durable request binding,
     /// plus references to the retained report/log bodies. Claims
     /// inside the report — `claimed_head`, `claimed_checks`,
-    /// `findings`, `invariant_items` — stay claims: this fact is
-    /// evidence for later gates, never authority over lifecycle,
-    /// artifacts, or completion.
+    /// `findings`, `invariant_items` — stay claims: they are
+    /// evidence for later gates, never authority over artifacts or
+    /// completion. The accepted `classification` is the one verdict
+    /// the report contract grants the lane: `failure` is §6.1's
+    /// no-automatic-retry class and settles the producing writer's
+    /// parked Execution `failed`; `unavailable` maps through the
+    /// worker-protocol failure table to environment repair, pausing
+    /// the Execution with an operator prerequisite — both dispositions
+    /// applying over the `waiting|reconciliation` park (#641). Every
+    /// other classification stays evidence only.
     WorkerReport {
         invocation_id: InvocationId,
         request_id: String,
