@@ -7234,6 +7234,262 @@ fn an_unfulfillable_settle_defers_until_the_outstanding_write_reconciles() {
     );
 }
 
+/// `park_waiting` at a named `waiting_reason` — the reconciliation
+/// park a finished writer leaves when its collection resolved no
+/// produce evidence for the declared set.
+fn park_waiting_reason(store: &SqliteStore, execution_id: &ExecutionId, reason: WaitingReason) {
+    store
+        .transact(|tx| {
+            let mut next = tx.execution(execution_id)?.expect("execution exists");
+            let expected = next.state.clone();
+            next.state = ExecutionState::Waiting;
+            next.waiting_reason = Some(reason);
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// Emit the `WorkerReport` fact a collection commits for one finished
+/// Invocation — the classification the envelope earned against the
+/// exact request binding; the retained body references stay `None`,
+/// exactly as an absent or unretained report's fact carries.
+fn record_worker_report(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    invocation_id: &InvocationId,
+    request_id: &str,
+    classification: ReportClassification,
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::WorkerReport {
+                invocation_id: invocation_id.clone(),
+                request_id: request_id.to_string(),
+                classification,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// A collected terminal report is the produce lane's own verdict: a
+/// `failure` classification on the latest `Done` writer means its
+/// declared set can never be satisfied from this Invocation, and the
+/// report contract's failure class authorizes no automatic retry —
+/// parked at `waiting|reconciliation` the Execution would hold until
+/// the runtime bound with no lane in flight (#641). The Execution
+/// settles `failed` naming the closed classification, and the
+/// derived `confirmed_failure` attention carries the retry/repair
+/// decision `taisan retry` requires.
+#[test]
+fn a_collected_failure_report_settles_failed_instead_of_parking() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(&store, "v2-terminal-failure", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Failure {
+            code: "unsupported_role".into(),
+        },
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Failed,
+        "a terminal report settles the parked Execution: {exec:?}"
+    );
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the failure names the report class: {exec:?}"
+    );
+    let outcome = exec.outcome.as_ref().expect("failed terminal outcome");
+    assert!(
+        outcome
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("unsupported_role")),
+        "the closed report reason is retained for diagnosis: {outcome:?}"
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 1))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().any(|v| v.reason == "confirmed_failure"),
+        "the settle produces the retry/repair attention: {views:?}"
+    );
+}
+
+/// `unavailable` is the report contract's other no-retry terminal
+/// class (`docs/v0.3.md` §6.1): the worker or a required input was
+/// unavailable, so no produce can land — the parked Execution settles
+/// `failed` under its own typed code rather than the reconciliation
+/// park's open wait (#641).
+#[test]
+fn a_collected_unavailable_report_settles_failed_instead_of_parking() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-unavailable", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Unavailable,
+    );
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Failed,
+        "an unavailable report settles the parked Execution: {exec:?}"
+    );
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_unavailable")
+    );
+}
+
+/// The report contract's remaining classes are the lane's own
+/// evidence question, never a settle verdict: an `absent` report's
+/// `collection_incomplete` park is deliberate until the bounded
+/// recovery policy or the runtime bound owns it (the issue's e-25
+/// evidence), and an `invalid` or `negative` report still owes the
+/// lane its own disposition. None of them route to the terminal
+/// failure.
+#[test]
+fn a_non_terminal_report_keeps_the_reconciliation_park() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification) in [
+        ("v2-report-absent", ReportClassification::Absent),
+        (
+            "v2-report-invalid",
+            ReportClassification::Invalid {
+                reasons: vec!["collection_incomplete".into()],
+            },
+        ),
+        ("v2-report-negative", ReportClassification::Negative),
+    ] {
+        // One store per scenario: a parked Execution still holds its
+        // capacity slot, so the next admit needs a fresh coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId("inv-current".into()),
+            &rid,
+            classification.clone(),
+        );
+        let exec = execution(&store, &e);
+        assert_eq!(
+            exec.state,
+            ExecutionState::Waiting,
+            "{key}: a non-terminal report keeps the deliberate park: {exec:?}"
+        );
+        assert_eq!(
+            exec.waiting_reason,
+            Some(WaitingReason::Reconciliation),
+            "{key}: still the reconciliation wait, not a settled outcome: {exec:?}"
+        );
+    }
+}
+
+/// A `failure` report whose writer's produce evidence already landed
+/// never fails the Execution: the produce lane owns its outcome — a
+/// `limit_reached` writer can still have committed a publishable head
+/// (v0.3 §6.4), so the report stays evidence while the publish chain
+/// runs.
+#[test]
+fn a_terminal_report_never_fails_a_writer_whose_produce_landed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-produced", vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+    authorize_push(&store);
+    record_artifact_fact(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        ArtifactFact::Present {
+            digest: "cd".repeat(32),
+        },
+        NOW,
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::HostWrite),
+        "the landed produce advanced the publish chain: {exec:?}"
+    );
+
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Failure {
+            code: "max_turns_reached".into(),
+        },
+    );
+
+    let exec = execution(&store, &e);
+    assert_ne!(
+        exec.state,
+        ExecutionState::Failed,
+        "produce evidence keeps the publish lane's ownership: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::HostWrite),
+        "the outstanding stage effect still owns the wait: {exec:?}"
+    );
+}
+
 /// A collision detected on the bounded-recovery lane that defers for
 /// an outstanding host write is no longer a recovery wait: the
 /// refused slot can never hold the bound evidence, so the deferred

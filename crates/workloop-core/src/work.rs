@@ -29,7 +29,7 @@ use crate::store::{
     Effect, HostAction, HostActionIntent, IntakeSettingsRecord, ReadView, RecoveryIntent,
     RecoveryIntentState, Store, StoreError, TxView,
 };
-use crate::worker_v2::{TaskBody, WorkerRequestV2};
+use crate::worker_v2::{ReportClassification, TaskBody, WorkerRequestV2};
 
 /// The resolved installation binding template: which host installation,
 /// repository, adapter contract, and role actors every accepted Work
@@ -6859,6 +6859,45 @@ fn unfulfillable_artifact(
     Ok(None)
 }
 
+/// The producing Invocation's terminal report outcome, if the accepted
+/// `WorkerReport` fact under its identity classified `failure` or
+/// `unavailable` — the report contract's two classes that authorize no
+/// automatic outer retry (v0.3 §6.1). Mapped to the Execution's typed
+/// terminal code and a detail naming only the closed classification
+/// code, never worker-writable prose. The first recorded fact for the
+/// Invocation is the accepted evidence (a later differing emit is a
+/// `WorkerReportConflict`, never an overwrite), and every other
+/// classification (`success`/`negative`/`invalid`/`absent`) is the
+/// lane's own evidence question, so it returns `None`.
+fn terminal_report_outcome(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocation: &Invocation,
+) -> Result<Option<(&'static str, String)>, StoreError> {
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            classification,
+            ..
+        } = &observation.fact
+            && invocation_id == &invocation.id
+        {
+            return Ok(match classification {
+                ReportClassification::Failure { code } => Some((
+                    "worker_report_failure",
+                    format!("worker report classified failure ({code})"),
+                )),
+                ReportClassification::Unavailable => Some((
+                    "worker_report_unavailable",
+                    "worker report classified unavailable".to_string(),
+                )),
+                _ => None,
+            });
+        }
+    }
+    Ok(None)
+}
+
 /// New conclusive evidence the lane's satisfied check never judged
 /// (#469): the lane's latest `Assessment` on the current target is not
 /// all-positive AND a conclusive `VerificationResult` (`Pass`|`Fail`)
@@ -7202,6 +7241,31 @@ fn assess_completion(
             return assess_review_arm_discharge(tx, &work, execution);
         }
         return Ok(());
+    }
+    // The producing writer's collected terminal report is the produce
+    // lane's own verdict that this Invocation's declared set can never
+    // be satisfied: `failure`/`unavailable` are the report contract's
+    // no-retry classes (v0.3 §6.1), so parked at
+    // `waiting|reconciliation` the Execution would hold until the
+    // runtime bound with no lane in flight (#641). Settle `failed` so
+    // the confirmed-failure attention carries the retry/repair
+    // decision. A writer whose produce evidence already landed is
+    // left to the publish lane; any other waiting reason keeps its
+    // own bound; `success`/`negative`/`invalid`/`absent` reports stay
+    // the lane's own evidence question — an absent report's
+    // deliberate park included.
+    if execution.waiting_reason == Some(WaitingReason::Reconciliation)
+        && let Some(writer) = producing_done.map(|i| &invocations[i])
+        && artifact_digests(tx, &execution.id, writer)?.is_empty()
+        && let Some((code, detail)) = terminal_report_outcome(tx, &execution.id, writer)?
+    {
+        // The same defer rule the unfulfillable refusal applies: a
+        // pending or unknown delivery-bound intent drains first,
+        // never lands under an already-recorded failure.
+        if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
+            return Ok(());
+        }
+        return fail_terminal(tx, execution, code, &detail);
     }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts

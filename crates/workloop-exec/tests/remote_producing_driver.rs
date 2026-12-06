@@ -1840,6 +1840,130 @@ fn a_producing_collection_without_handoff_is_incomplete() {
     );
 }
 
+/// Drive one remote Coding request to a `collection_incomplete`
+/// terminal row whose receipt carried only `report.json` + log — the
+/// wedge shape the issue's evidence runs left (#641). Returns the
+/// seeded request so the caller asserts the `WorkerReport` fact the
+/// sealed row's retained report body classifies to.
+fn drive_incomplete_report_collection(rig: &Rig, tag: &str, status: &str, reason: &str) -> Seeded {
+    let seeded = seed_remote_coding(rig, tag);
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        status,
+        reason,
+        None,
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("report.json", &report, "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    )]);
+    for _ in 0..2 {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    }
+    seeded
+}
+
+/// The report member an invalid collection carries is retained
+/// evidence in its own right: a `failed` report the worker signed
+/// under the request's binding classifies `failure(unsupported_role)`
+/// — the row's `collection_incomplete` reason is the collection's own
+/// verdict, never a lump the report's real class hides under (#641).
+/// The classification re-derives identically from the sealed row, so
+/// the repair pass replays it silently.
+#[test]
+fn a_terminal_report_on_an_incomplete_collection_records_its_own_class() {
+    let rig = rig("terminal-report");
+    let seeded = drive_incomplete_report_collection(
+        &rig,
+        "remote-coding-failed",
+        "failed",
+        "unsupported_role",
+    );
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("collection_incomplete"));
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Failure { code: \"unsupported_role\" }".to_string()],
+        "the worker's own terminal class survives the invalid collection"
+    );
+    // The report body's retained evidence — CAS-resolvable — rides the
+    // fact, exactly like a `Collected` row's emit.
+    let report_evidence = execution_facts(&rig.store, &seeded.execution_id)
+        .iter()
+        .filter_map(|f| match f {
+            ObservationFact::WorkerReport { report, .. } => Some(report.clone()),
+            _ => None,
+        })
+        .next()
+        .expect("one WorkerReport fact");
+    let evidence = report_evidence.expect("the retained report body is referenced");
+    let resolved = rig
+        .bodies
+        .resolve(rig.store.body_catalog(), &evidence.body_id)
+        .unwrap()
+        .expect("the retained body resolves");
+    assert_eq!(resolved.bytes.len() as u64, evidence.bytes);
+
+    // A further pass re-derives the identical fact — the dedup replays
+    // it silently, never a conflict.
+    let (driver2, _factory2) = ScriptedFactory::up(vec![]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver2.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Failure { code: \"unsupported_role\" }".to_string()],
+        "the repair pass replays silently"
+    );
+}
+
+/// The `unavailable` class (e-27 evidence) routes the same way: a
+/// `missing_required_input` report on the incomplete collection
+/// records `unavailable`, never `invalid(collection_incomplete)`.
+#[test]
+fn an_unavailable_report_on_an_incomplete_collection_records_its_own_class() {
+    let rig = rig("unavailable-report");
+    let seeded = drive_incomplete_report_collection(
+        &rig,
+        "remote-coding-unavailable",
+        "unavailable",
+        "missing_required_input",
+    );
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Unavailable".to_string()],
+        "the worker's unavailable class survives the invalid collection"
+    );
+}
+
 /// A handoff that names the branch-start commit as `produced_commit`
 /// — the writer committed nothing — records the same
 /// `nothing_produced` verdict the local handoff records.

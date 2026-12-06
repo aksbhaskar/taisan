@@ -1054,13 +1054,23 @@ fn drive_collection(
             // report slot still resolves here: a pass that crashed
             // between the row commit and the report emit repairs on
             // this pass, deriving the identical classification from
-            // the sealed row.
+            // the sealed row and the recorded collect receipt.
+            let wire = store
+                .transact(|tx| tx.worker_request_body(request_id))?
+                .and_then(|b| WorkerRequestV2::parse(&b.canonical_body).ok())
+                .ok_or_else(|| {
+                    ExecError::Fault("durable request body missing for collect".into())
+                })?;
+            let collection = collection.as_ref().expect("matched Some");
+            let collect_receipt = collect_receipt_for(&ops, collection);
             emit_terminal_collection_report(
                 store,
                 config,
                 &request,
                 &invocation,
-                collection.as_ref().expect("matched Some"),
+                collection,
+                &wire,
+                collect_receipt.as_ref(),
                 now_unix_seconds,
                 &mut local_report,
             )?;
@@ -1467,6 +1477,8 @@ fn collect_items(
             request,
             invocation,
             &collected.collection,
+            &wire,
+            Some(receipt),
             now_unix_seconds,
             report,
         )?;
@@ -1854,20 +1866,31 @@ fn fence_corrupt_collection(
 }
 
 /// Emit the terminal `WorkerReport` classification a durable
-/// `invalid` collection resolves to — derived from the sealed row
-/// alone so the committing pass and every later repair pass emit the
+/// `invalid` collection resolves to — derived from durable state so
+/// the committing pass and every later repair pass emit the
 /// identical fact and `emit_remote_report`'s dedup replays it
-/// silently. A `collection_incomplete` row whose declared entries
-/// carried no report member is `Absent`; every other invalid reason
-/// names the closed token the row recorded. An invalid collection is
+/// silently. A report member the sealed row declares is evidence in
+/// its own right: its bytes re-derive from the recorded `collect`
+/// receipt's verbatim items and re-verify against the entry's
+/// content digest, then classify under the request's recorded
+/// binding exactly as `collect_items` classifies a `Collected`
+/// row's — a worker's `failed`/`unavailable` report records its own
+/// class instead of the collection's invalid reason lumped over it
+/// (#641). A `collection_incomplete` row that carried no report
+/// member is `Absent`; a member whose bytes cannot be re-derived —
+/// no recorded receipt, a decoded body that fails the sealed digest —
+/// keeps the collection's closed reason. An invalid collection is
 /// never acknowledged and never produces `Present` evidence
 /// (`ExecutorCollectionState::Invalid`, contract §6).
+#[allow(clippy::too_many_arguments)]
 fn emit_terminal_collection_report(
     store: &impl Store,
     config: &WorkloopConfig,
     request: &InvocationRequest,
     invocation: &Invocation,
     collection: &ExecutorCollection,
+    wire: &WorkerRequestV2,
+    receipt: Option<&ExecutorReceiptV1>,
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
@@ -1889,25 +1912,77 @@ fn emit_terminal_collection_report(
         .invalid_reason
         .clone()
         .unwrap_or_else(|| "collection_invalid".to_string());
-    let has_report = record
+    // One collection member's bytes re-derived from the recorded
+    // receipt — returned only when the decoded body re-verifies
+    // against the sealed entry's declared digest, so the derived
+    // classification can never ride bytes the row did not declare.
+    let member_bytes = |member: &str| -> Option<Vec<u8>> {
+        let entry = record
+            .entries
+            .iter()
+            .find(|e| canonical_item_id(&e.item_id) == member)?;
+        let item = receipt?.result.get("items")?.as_array()?.iter().find(|i| {
+            i.get("item_id")
+                .and_then(|v| v.as_str())
+                .map(canonical_item_id)
+                == Some(member)
+        })?;
+        let body = base64_decode(item.get("data_b64")?.as_str()?).ok()?;
+        (body.len() as u64 == entry.bytes && item_content_digest(&body) == entry.content_digest)
+            .then_some(body)
+    };
+    let report_entry = record
         .entries
         .iter()
-        .any(|e| canonical_item_id(&e.item_id) == "report");
-    let classification = if reason == "collection_incomplete" && !has_report {
-        ReportClassification::Absent
-    } else {
-        ReportClassification::Invalid {
-            reasons: vec![reason],
-        }
+        .find(|e| canonical_item_id(&e.item_id) == "report");
+    let evidence_of = |bytes: &[u8], bound: u64| WorkerReportEvidence {
+        // The retention shape `collect_remote` committed: the bounded
+        // prefix under its CAS content id, honestly flagged.
+        body_id: crate::bodies::content_id(&bytes[..(bound as usize).min(bytes.len())]),
+        bytes: (bound).min(bytes.len() as u64),
+        truncated: bytes.len() as u64 > bound,
     };
+    let (classification, report_evidence) = match (report_entry, member_bytes("report")) {
+        (Some(_entry), Some(bytes)) => {
+            let classified = classify_report(
+                &bytes,
+                &ReportBinding {
+                    request_id: &request.request_id,
+                    invocation_id: &invocation.id.0,
+                    request_digest: &wire.request_digest,
+                    role: wire.role.clone(),
+                },
+                wire.budget.max_report_bytes,
+            );
+            (
+                classified.classification,
+                Some(evidence_of(&bytes, wire.budget.max_report_bytes)),
+            )
+        }
+        (Some(_entry), None) => (
+            ReportClassification::Invalid {
+                reasons: vec![reason],
+            },
+            None,
+        ),
+        (None, _) if reason == "collection_incomplete" => (ReportClassification::Absent, None),
+        (None, _) => (
+            ReportClassification::Invalid {
+                reasons: vec![reason],
+            },
+            None,
+        ),
+    };
+    let log_evidence =
+        member_bytes("log").map(|bytes| evidence_of(&bytes, wire.budget.max_log_bytes));
     emit_remote_report(
         store,
         config,
         request,
         invocation,
         classification,
-        None,
-        None,
+        report_evidence,
+        log_evidence,
         now_unix_seconds,
     )
 }
