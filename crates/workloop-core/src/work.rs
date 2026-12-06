@@ -7283,41 +7283,58 @@ fn assess_completion(
     if execution.waiting_reason == Some(WaitingReason::Reconciliation)
         && let Some(writer) = producing_done.map(|i| &invocations[i])
         && artifact_digests(tx, &execution.id, writer)?.is_empty()
-        && let Some(outcome) = terminal_report_outcome(tx, &execution.id, writer)?
     {
-        match outcome {
-            TerminalReport::Failure { code, detail } => {
-                // The same defer rule the unfulfillable refusal
-                // applies: a pending or unknown delivery-bound intent
-                // drains first, never lands under an already-recorded
-                // failure.
-                if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
+        // A clean empty produce — every durable produce record settled
+        // `nothing_produced` — is the bounded-requeue wedge #577 owns,
+        // and its outcome is report-class independent: the requeue a
+        // `success` report earns applies whatever the worker's report
+        // claims, so it is decided before the terminal gate reads the
+        // report at all. A `limit_reached`/`deadline_reached` writer
+        // that produced nothing re-drives on the invocation and fix
+        // budgets, not a terminal failure.
+        if settled_empty_produce(tx, writer)? {
+            return requeue_empty_produce(tx, config, execution, &writer.role, now_unix_seconds);
+        }
+        if let Some(outcome) = terminal_report_outcome(tx, &execution.id, writer)? {
+            match outcome {
+                TerminalReport::Failure { code, detail } => {
+                    // The same defer rule the unfulfillable refusal
+                    // applies: a pending or unknown delivery-bound intent
+                    // drains first, never lands under an already-recorded
+                    // failure.
+                    if defer_terminal_while_outstanding(
+                        tx,
+                        &execution.work_id,
+                        &execution.id,
+                        code,
+                    )? {
+                        return Ok(());
+                    }
+                    return fail_terminal(tx, execution, code, &detail);
+                }
+                TerminalReport::RepairPause {
+                    classification,
+                    detail,
+                } => {
+                    pause_for_repair(
+                        tx,
+                        execution,
+                        classification,
+                        &detail,
+                        vec![RepairPrerequisite::OperatorDecision],
+                        now_unix_seconds,
+                    )?;
+                    // Every writer is already resolved (the check at the
+                    // top of this pass), so the recorded pause settles
+                    // immediately — the same writer-stop proof
+                    // `pause_for_undispositioned_findings` applies.
+                    if let Some(current) = tx.execution(&execution.id)?
+                        && current.state == ExecutionState::Stopping
+                    {
+                        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                    }
                     return Ok(());
                 }
-                return fail_terminal(tx, execution, code, &detail);
-            }
-            TerminalReport::RepairPause {
-                classification,
-                detail,
-            } => {
-                pause_for_repair(
-                    tx,
-                    execution,
-                    classification,
-                    &detail,
-                    vec![RepairPrerequisite::OperatorDecision],
-                    now_unix_seconds,
-                )?;
-                // Every writer is already resolved (the check at the
-                // top of this pass), so the recorded pause settles
-                // immediately — the same writer-stop proof
-                // `pause_for_undispositioned_findings` applies.
-                if let Some(current) = tx.execution(&execution.id)?
-                    && current.state == ExecutionState::Stopping
-                {
-                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-                }
-                return Ok(());
             }
         }
     }

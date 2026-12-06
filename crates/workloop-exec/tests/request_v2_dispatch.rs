@@ -16,6 +16,10 @@ use workloop_core::command::{
     CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice, FindingDecision,
 };
 use workloop_core::domain::*;
+use workloop_core::executor::{
+    EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCollection,
+    ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, collection_digest,
+};
 use workloop_core::identity::*;
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
@@ -7453,6 +7457,124 @@ fn a_non_terminal_report_keeps_the_reconciliation_park() {
             exec.waiting_reason,
             Some(WaitingReason::Reconciliation),
             "{key}: still the reconciliation wait, not a settled outcome: {exec:?}"
+        );
+    }
+}
+
+/// Seal the durable `nothing_produced` collection the remote produce
+/// records when the writer's validated collection carried no
+/// revision — the terminally-empty wedge #577's bounded requeue owns.
+fn seed_nothing_produced_collection(store: &SqliteStore, request_id: &str, invocation_id: &str) {
+    store
+        .transact(|tx| {
+            let binding = ExecutorBinding::new(ExecutorBindingFields {
+                installation_id: "install-a".into(),
+                endpoint_id: "executor-a".into(),
+                endpoint_identity_digest: "a".repeat(64),
+                bound_incarnation_id: "boot-7f1c".into(),
+                protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                capabilities_digest: "e".repeat(64),
+                launch_config_digest: "c".repeat(64),
+                request_id: request_id.into(),
+                invocation_id: invocation_id.into(),
+                request_digest: "b".repeat(64),
+                deadline_unix_ms: 1_800_000_000_000,
+                limits: ExecutorLimits {
+                    max_input_bytes: 4 * 1024 * 1024,
+                    max_output_bytes: 4 * 1024 * 1024,
+                    max_item_count: 64,
+                    operation_timeout_ms: 3_600_000,
+                },
+            })
+            .map_err(|e| StoreError::Internal {
+                detail: e.to_string(),
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding { binding })?;
+            let record = ExecutorCollectionRecord {
+                request_id: request_id.into(),
+                invocation_id: invocation_id.into(),
+                collection_id: "col-1".into(),
+                collection_digest: collection_digest(&[]).unwrap(),
+                stop_proof: "stop-proof".into(),
+                entries: vec![],
+                artifact_ids: vec![],
+                report_truncated: false,
+                log_truncated: false,
+            };
+            let mut row = ExecutorCollection::new(
+                record,
+                ExecutorCollectionState::Invalid,
+                Some("nothing_produced".into()),
+                0,
+            )
+            .map_err(|e| StoreError::Internal {
+                detail: e.to_string(),
+            })?;
+            row.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// A terminal report over a terminally empty produce — every durable
+/// produce record settled `nothing_produced` — is the bounded-requeue
+/// wedge #577 owns, and its outcome is report-class independent: the
+/// same requeue a `success` report earns applies to `limit_reached`
+/// and `unavailable` alike. The terminal gate applies to
+/// produced-but-unlanded evidence only, never to the empty-produce
+/// wedge.
+#[test]
+fn a_terminal_report_over_nothing_produced_requeues_the_producing_role() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    for (key, classification) in [
+        (
+            "v2-empty-failure",
+            ReportClassification::Failure {
+                code: "limit_reached".into(),
+            },
+        ),
+        ("v2-empty-unavailable", ReportClassification::Unavailable),
+    ] {
+        // One store per scenario: a re-queued Execution still holds
+        // its capacity slot, so the next admit needs a fresh
+        // coordinator.
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+        seed_nothing_produced_collection(&store, &rid, "inv-current");
+        park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId("inv-current".into()),
+            &rid,
+            classification.clone(),
+        );
+
+        let exec = execution(&store, &e);
+        assert_eq!(
+            exec.state,
+            ExecutionState::Ready,
+            "{key}: the empty-produce requeue owns the outcome, not the report's class: {exec:?}"
+        );
+        assert_eq!(
+            exec.terminal_code, None,
+            "{key}: no terminal outcome rides the requeue: {exec:?}"
+        );
+        let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+        assert!(
+            pending
+                .iter()
+                .any(|r| r.execution_id == e && r.role == InvocationRole::Coding),
+            "{key}: the admission seam minted the producing role's re-drive: {pending:?}"
         );
     }
 }
