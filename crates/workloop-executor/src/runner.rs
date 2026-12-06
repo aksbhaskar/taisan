@@ -11,15 +11,15 @@
 //! observed `describe` declaration must match the digest the
 //! coordinator's launch configuration bound.
 
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use workloop_core::domain::{ExecutionId, InvocationId, ProcessIdentity, sha256_hex};
 use workloop_core::executor::{
-    CollectionEntry, MAX_RECEIPT_BYTES, MAX_VERIFY_COMMANDS, RemoteHandoffV1, collection_digest,
-    item_content_digest,
+    CollectionEntry, ExecutorChunkV1, ExecutorTransferV1, MAX_RECEIPT_BYTES, MAX_VERIFY_COMMANDS,
+    RemoteHandoffV1, TransferItemV1, collection_digest, item_content_digest,
 };
 use workloop_core::identity::HostInstanceId;
 use workloop_core::ports::{ProcessControlPort, ProcessEvidence, SpawnError};
@@ -53,6 +53,13 @@ const OUT_WHITELIST: &[&str] = &[
 /// `base..produced` for producing roles.
 const OBJECTS_ITEM: &str = "objects.bundle";
 
+/// The tombstone an over-bound gather leaves in the request dir when
+/// it reclaims `out/` (#650): the `limit_exceeded` verdict survives
+/// restarts so a replayed collect or a chunked-pull `declare`
+/// re-derives it instead of mis-reading the stripped tree as
+/// `collection_incomplete`. Lane state, never Worker-writable.
+const COLLECTION_OVER_BOUND: &str = "collection-over-bound";
+
 /// Headroom the inline budget reserves inside the receipt envelope:
 /// the receipt's own members plus every item descriptor around the
 /// `data_b64` bodies — far above what a collect result can carry.
@@ -64,9 +71,15 @@ const INLINE_RECEIPT_RESERVE: u64 = 64 * 1024;
 /// expansion plus the envelope reserve — a successful collection
 /// always fits `MAX_RECEIPT_BYTES` and never degrades to
 /// unknown/unavailable after the ledger already committed it. A
-/// collection whose bounded items exceed it is `incomplete` —
-/// chunked resumable transfer is #376's, not this slice's.
+/// collection whose bounded items exceed it is `incomplete` on the
+/// inline path — the §6 chunked pull (#650) serves it instead.
 const INLINE_COLLECT_BUDGET: u64 = (MAX_RECEIPT_BYTES - INLINE_RECEIPT_RESERVE) * 3 / 4;
+
+/// The chunk bound the endpoint declares on a collection transfer
+/// (contract §6, #650): one `pending` receipt's `data_b64` stays inside
+/// `MAX_RECEIPT_BYTES` after base64 expansion — the same sizing the
+/// coordinator's input direction declares.
+const COLLECT_CHUNK_BYTES: u64 = 384 * 1024;
 
 /// Poll cadence while a stop escalation waits out the grace period
 /// and the post-KILL settle window.
@@ -181,6 +194,83 @@ pub enum CollectOutcome {
         code: &'static str,
         detail: String,
     },
+}
+
+/// The pull request one `collect` `chunk` phase names (contract §6,
+/// #650): the coordinates of the slice the coordinator asks the
+/// endpoint to serve. Unlike the push form a `prepare` chunk carries,
+/// the request holds no digest — the served header in the `pending`
+/// receipt does.
+#[derive(Debug, Clone)]
+pub struct CollectChunkRequest {
+    pub transfer_id: String,
+    pub collection_id: String,
+    pub item_id: String,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// The outcome of a `collect` transfer phase (contract §6, #650): the
+/// endpoint is the sender — `declare` commits the durable collection
+/// and names its manifest, `chunk` serves one bounded slice of a
+/// retained body, and `finalize` seals the collection once the
+/// manifest the coordinator reports re-derives byte-identically. The
+/// remaining variants share the `collect` operation's closed
+/// vocabulary.
+pub enum CollectTransferOutcome {
+    /// `declare` — the durable collection's declared manifest.
+    Declared {
+        manifest: ExecutorTransferV1,
+    },
+    /// `chunk` — the bounded slice served at the requested offset.
+    Chunk {
+        chunk: ExecutorChunkV1,
+        body: Vec<u8>,
+    },
+    /// `finalize` — the collection seals; items are the verbatim
+    /// descriptors the durable record carries.
+    Finalized {
+        collection_id: String,
+        collection_digest: String,
+        items: Vec<CollectionItemRecord>,
+    },
+    Incomplete {
+        code: &'static str,
+        detail: String,
+    },
+    Invalid {
+        code: &'static str,
+        detail: String,
+    },
+    Unknown {
+        code: &'static str,
+        detail: String,
+    },
+}
+
+impl From<CollectOutcome> for CollectTransferOutcome {
+    fn from(outcome: CollectOutcome) -> Self {
+        match outcome {
+            CollectOutcome::Collected {
+                collection_id,
+                collection_digest,
+                items,
+            } => CollectTransferOutcome::Finalized {
+                collection_id,
+                collection_digest,
+                items: items.into_iter().map(|(item, _)| item).collect(),
+            },
+            CollectOutcome::Incomplete { code, detail } => {
+                CollectTransferOutcome::Incomplete { code, detail }
+            }
+            CollectOutcome::Invalid { code, detail } => {
+                CollectTransferOutcome::Invalid { code, detail }
+            }
+            CollectOutcome::Unknown { code, detail } => {
+                CollectTransferOutcome::Unknown { code, detail }
+            }
+        }
+    }
 }
 
 /// A `&dyn` handle wrapped so the generic `&impl ProcessControlPort`
@@ -2317,12 +2407,51 @@ impl Runner {
     /// validated, and digested before the durable collection record
     /// commits.
     pub fn collect(&self, record: &RequestRecord) -> CollectOutcome {
-        if record.task_kind == "verify" {
-            return self.collect_verify(record);
+        match self.ensure_collection(record) {
+            Ok(collection) => self.attach_bodies(record, &collection),
+            Err(outcome) => outcome,
         }
+    }
+
+    /// The durable collection record — gathered, validated, and
+    /// committed on first use, replayed from durable state after. The
+    /// chunked collect path (#650) binds its declared manifest to this
+    /// record: the record exists whether or not the inline receipt
+    /// could carry the bodies.
+    fn ensure_collection(
+        &self,
+        record: &RequestRecord,
+    ) -> Result<CollectionRecord, CollectOutcome> {
         if let Ok(Some(existing)) = self.state.collection(&record.request_id) {
-            return self.attach_bodies(record, &existing);
+            return Ok(existing);
         }
+        // A prior gather's over-bound refusal reclaimed `out/` to
+        // hold the storage bound — the tombstone preserves the
+        // `limit_exceeded` verdict so a replayed collect or a
+        // chunked-pull `declare` never mis-reads the stripped tree
+        // as `collection_incomplete` over a produced-but-
+        // undeliverable output (#650).
+        let dir = self.request_dir(record);
+        if dir.join(COLLECTION_OVER_BOUND).exists() {
+            return Err(CollectOutcome::Incomplete {
+                code: "limit_exceeded",
+                detail: "collection reclaimed over the output bound".into(),
+            });
+        }
+        if record.task_kind == "verify" {
+            self.ensure_collection_verify(record)
+        } else {
+            self.gather_collection(record)
+        }
+    }
+
+    /// The worker-task gather half of `ensure_collection`: read and
+    /// validate the whitelisted members plus the produced object
+    /// bundle, then commit the sealed record.
+    fn gather_collection(
+        &self,
+        record: &RequestRecord,
+    ) -> Result<CollectionRecord, CollectOutcome> {
         if self
             .state
             .stop_proof(&record.request_id)
@@ -2330,10 +2459,10 @@ impl Runner {
             .flatten()
             .is_none()
         {
-            return CollectOutcome::Invalid {
+            return Err(CollectOutcome::Invalid {
                 code: "collection_incomplete",
                 detail: "no durable stop proof authorizes collection".into(),
-            };
+            });
         }
         let dir = self.request_dir(record);
         let out_dir = dir.join("out");
@@ -2377,14 +2506,16 @@ impl Runner {
                 // An over-bound member is refused before its body is
                 // buffered — and the over-limit bodies are reclaimed
                 // so the storage bound holds on disk, not only on the
-                // wire.
+                // wire. The tombstone keeps the verdict durable for
+                // every later collect or declare replay.
                 Err(ReadFailure::OverBound { bytes, bound }) => {
+                    let detail =
+                        format!("{name} is {bytes} bytes; {bound} remain inside the output bound");
+                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
                     let _ = std::fs::remove_dir_all(&out_dir);
                     Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
-                        detail: format!(
-                            "{name} is {bytes} bytes; {bound} remain inside the output bound"
-                        ),
+                        detail,
                     })
                 }
                 // out/ is Worker-writable: a member that exists but is
@@ -2406,12 +2537,12 @@ impl Runner {
         // the remaining whitelist members are collected when present.
         match item("report.json", true, "out/report.json") {
             Ok(_) => {}
-            Err(outcome) => return outcome,
+            Err(outcome) => return Err(outcome),
         }
         for name in &OUT_WHITELIST[1..] {
             match item(name, false, &format!("out/{name}")) {
                 Ok(_) => {}
-                Err(outcome) => return outcome,
+                Err(outcome) => return Err(outcome),
             }
         }
 
@@ -2428,19 +2559,19 @@ impl Runner {
             let manifest = match RemoteHandoffV1::parse(bytes, record.limits.max_item_count) {
                 Ok(m) => m,
                 Err(e) => {
-                    return CollectOutcome::Invalid {
+                    return Err(CollectOutcome::Invalid {
                         code: "collection_invalid",
                         detail: format!("handoff manifest refused: {e}"),
-                    };
+                    });
                 }
             };
             let violations =
                 manifest.identity_violations(&record.request_id, &record.invocation_id);
             if !violations.is_empty() {
-                return CollectOutcome::Invalid {
+                return Err(CollectOutcome::Invalid {
                     code: "collection_invalid",
                     detail: violations.join("; "),
-                };
+                });
             }
             // The produced object closure travels as one git bundle —
             // real object transport, never a ref claim. Its read is
@@ -2461,19 +2592,21 @@ impl Runner {
                     ));
                 }
                 Err(BundleFailure::OverBound { bytes, bound }) => {
+                    let detail = format!(
+                        "produced object bundle is {bytes} bytes; {bound} remain inside the output bound"
+                    );
+                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
                     let _ = std::fs::remove_dir_all(&out_dir);
-                    return CollectOutcome::Incomplete {
+                    return Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
-                        detail: format!(
-                            "produced object bundle is {bytes} bytes; {bound} remain inside the output bound"
-                        ),
-                    };
+                        detail,
+                    });
                 }
                 Err(BundleFailure::Failed(detail)) => {
-                    return CollectOutcome::Invalid {
+                    return Err(CollectOutcome::Invalid {
                         code: "collection_invalid",
                         detail,
-                    };
+                    });
                 }
             }
         }
@@ -2491,10 +2624,10 @@ impl Runner {
         let digest = match collection_digest(&entries) {
             Ok(d) => d,
             Err(e) => {
-                return CollectOutcome::Unknown {
+                return Err(CollectOutcome::Unknown {
                     code: "unavailable",
                     detail: format!("collection digest: {e}"),
-                };
+                });
             }
         };
         let collection = CollectionRecord {
@@ -2514,10 +2647,10 @@ impl Runner {
         if let Some((_, bundle)) = items.iter().find(|(i, _)| i.item_id == OBJECTS_ITEM)
             && let Err(e) = write_atomic(&dir.join(OBJECTS_ITEM), bundle)
         {
-            return CollectOutcome::Unknown {
+            return Err(CollectOutcome::Unknown {
                 code: "unavailable",
                 detail: format!("object bundle: {e}"),
-            };
+            });
         }
         // The settle-path checkpoint flush is the lane's own write into
         // the durable collection — stamp it under the request dir (lane
@@ -2529,35 +2662,35 @@ impl Runner {
             let request_bytes = match std::fs::read(self.prepared_request(record)) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    return CollectOutcome::Unknown {
+                    return Err(CollectOutcome::Unknown {
                         code: "unavailable",
                         detail: format!("staged request body: {e}"),
-                    };
+                    });
                 }
             };
             let request: WorkerRequestV2 = match serde_json::from_slice(&request_bytes) {
                 Ok(request) => request,
                 Err(e) => {
-                    return CollectOutcome::Invalid {
+                    return Err(CollectOutcome::Invalid {
                         code: "collection_invalid",
                         detail: format!("staged request body refused: {e}"),
-                    };
+                    });
                 }
             };
             if request.invocation_id != record.invocation_id {
-                return CollectOutcome::Invalid {
+                return Err(CollectOutcome::Invalid {
                     code: "collection_invalid",
                     detail: "staged request body names a foreign Invocation".into(),
-                };
+                });
             }
             let stamp_dir = dir.join(self_effect::SELF_EFFECT_DIR);
             let stamp_authority = match self_effect::load_or_create_authority(self.state.root()) {
                 Ok(authority) => authority,
                 Err(e) => {
-                    return CollectOutcome::Unknown {
+                    return Err(CollectOutcome::Unknown {
                         code: "unavailable",
                         detail: format!("self-effect authority: {e}"),
-                    };
+                    });
                 }
             };
             if let Err(e) = self_effect::stamp_checkpoint(
@@ -2568,19 +2701,19 @@ impl Runner {
                 &record.invocation_id,
                 checkpoint,
             ) {
-                return CollectOutcome::Unknown {
+                return Err(CollectOutcome::Unknown {
                     code: "unavailable",
                     detail: format!("self-effect stamp: {e}"),
-                };
+                });
             }
         }
         if let Err(e) = self.state.put_collection(&record.request_id, &collection) {
-            return CollectOutcome::Unknown {
+            return Err(CollectOutcome::Unknown {
                 code: "unavailable",
                 detail: format!("collection record: {e}"),
-            };
+            });
         }
-        self.attach_bodies(record, &collection)
+        Ok(collection)
     }
 
     /// Gather the verification evidence a `verify-task/1` run leaves
@@ -2592,10 +2725,10 @@ impl Runner {
     /// command set, and the declared environment fields must all
     /// agree — a foreign or tampered evidence body invalidates the
     /// collection, never downgrades.
-    fn collect_verify(&self, record: &RequestRecord) -> CollectOutcome {
-        if let Ok(Some(existing)) = self.state.collection(&record.request_id) {
-            return self.attach_bodies(record, &existing);
-        }
+    fn ensure_collection_verify(
+        &self,
+        record: &RequestRecord,
+    ) -> Result<CollectionRecord, CollectOutcome> {
         if self
             .state
             .stop_proof(&record.request_id)
@@ -2603,10 +2736,10 @@ impl Runner {
             .flatten()
             .is_none()
         {
-            return CollectOutcome::Invalid {
+            return Err(CollectOutcome::Invalid {
                 code: "collection_incomplete",
                 detail: "no durable stop proof authorizes collection".into(),
-            };
+            });
         }
         let dir = self.request_dir(record);
         let out_dir = dir.join("out");
@@ -2634,32 +2767,33 @@ impl Runner {
                 }
                 Err(ReadFailure::Missing) => {
                     if name == "verification.json" {
-                        return CollectOutcome::Incomplete {
+                        return Err(CollectOutcome::Incomplete {
                             code: "collection_incomplete",
                             detail: "required member verification.json is absent".into(),
-                        };
+                        });
                     }
                 }
                 Err(ReadFailure::OverBound { bytes, bound }) => {
+                    let detail =
+                        format!("{name} is {bytes} bytes; {bound} remain inside the output bound");
+                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
                     let _ = std::fs::remove_dir_all(&out_dir);
-                    return CollectOutcome::Incomplete {
+                    return Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
-                        detail: format!(
-                            "{name} is {bytes} bytes; {bound} remain inside the output bound"
-                        ),
-                    };
+                        detail,
+                    });
                 }
                 Err(ReadFailure::NotRegular(detail)) => {
-                    return CollectOutcome::Invalid {
+                    return Err(CollectOutcome::Invalid {
                         code: "collection_invalid",
                         detail: format!("{name}: {detail}"),
-                    };
+                    });
                 }
                 Err(ReadFailure::Io(e)) => {
-                    return CollectOutcome::Unknown {
+                    return Err(CollectOutcome::Unknown {
                         code: "unavailable",
                         detail: format!("{name}: {e}"),
-                    };
+                    });
                 }
             }
         }
@@ -2678,17 +2812,17 @@ impl Runner {
             {
                 Ok(evidence) => evidence,
                 Err(e) => {
-                    return CollectOutcome::Invalid {
+                    return Err(CollectOutcome::Invalid {
                         code: "collection_invalid",
                         detail: format!("verification evidence refused: {e}"),
-                    };
+                    });
                 }
             };
         if evidence.verification_id != record.request_id {
-            return CollectOutcome::Invalid {
+            return Err(CollectOutcome::Invalid {
                 code: "collection_invalid",
                 detail: "verification evidence names a foreign identity".into(),
-            };
+            });
         }
         let task = match std::fs::read(self.prepared_request(record))
             .ok()
@@ -2696,19 +2830,19 @@ impl Runner {
         {
             Some(task) => task,
             None => {
-                return CollectOutcome::Unknown {
+                return Err(CollectOutcome::Unknown {
                     code: "unavailable",
                     detail: "staged verify task unreadable".into(),
-                };
+                });
             }
         };
         let declared_set = match workloop_core::executor::verify_command_set_digest(&task.argv) {
             Ok(d) => d,
             Err(e) => {
-                return CollectOutcome::Invalid {
+                return Err(CollectOutcome::Invalid {
                     code: "collection_invalid",
                     detail: format!("verify task command set digest: {e}"),
-                };
+                });
             }
         };
         let mut mismatches = Vec::new();
@@ -2728,13 +2862,13 @@ impl Runner {
             mismatches.push("environment.egress_hosts");
         }
         if !mismatches.is_empty() {
-            return CollectOutcome::Invalid {
+            return Err(CollectOutcome::Invalid {
                 code: "collection_invalid",
                 detail: format!(
                     "verification evidence disagrees with the sealed task: {}",
                     mismatches.join(", ")
                 ),
-            };
+            });
         }
 
         let mut entries: Vec<CollectionEntry> = items
@@ -2750,10 +2884,10 @@ impl Runner {
         let digest = match collection_digest(&entries) {
             Ok(d) => d,
             Err(e) => {
-                return CollectOutcome::Unknown {
+                return Err(CollectOutcome::Unknown {
                     code: "unavailable",
                     detail: format!("collection digest: {e}"),
-                };
+                });
             }
         };
         let collection = CollectionRecord {
@@ -2769,12 +2903,12 @@ impl Runner {
             collected_at_unix_seconds: Self::now_seconds(),
         };
         if let Err(e) = self.state.put_collection(&record.request_id, &collection) {
-            return CollectOutcome::Unknown {
+            return Err(CollectOutcome::Unknown {
                 code: "unavailable",
                 detail: format!("collection record: {e}"),
-            };
+            });
         }
-        self.attach_bodies(record, &collection)
+        Ok(collection)
     }
 
     /// Attach retained bodies to the durable collection for inline
@@ -2811,7 +2945,7 @@ impl Runner {
                         code: "limit_exceeded",
                         detail: format!(
                             "collection bodies exceed the {INLINE_COLLECT_BUDGET}-byte \
-                             inline delivery bound; chunked collection is outside this slice"
+                             inline delivery bound; the chunked transfer path serves them"
                         ),
                     };
                 }
@@ -2831,6 +2965,259 @@ impl Runner {
             collection_id: collection.collection_id.clone(),
             collection_digest: collection.collection_digest.clone(),
             items: with_bodies,
+        }
+    }
+
+    /// The §6 manifest the endpoint declares over a durable
+    /// collection — the sender half of the collect-direction transfer
+    /// (#650). Item ids are the durable record's own file-named
+    /// vocabulary; `path` names the body under the transfer root.
+    fn collection_manifest(
+        &self,
+        record: &RequestRecord,
+        collection: &CollectionRecord,
+    ) -> Result<ExecutorTransferV1, CollectOutcome> {
+        let items: Vec<TransferItemV1> = collection
+            .items
+            .iter()
+            .map(|item| TransferItemV1 {
+                item_id: item.item_id.clone(),
+                path: item.item_id.clone(),
+                bytes: item.bytes,
+                digest: item.content_digest.clone(),
+            })
+            .collect();
+        ExecutorTransferV1::declared(
+            format!("tr-out-{}", record.request_id),
+            &collection.collection_id,
+            COLLECT_CHUNK_BYTES,
+            items,
+        )
+        .map_err(|e| CollectOutcome::Unknown {
+            code: "unavailable",
+            detail: format!("collection manifest: {e}"),
+        })
+    }
+
+    /// `collect` `transfer.phase = "declare"` (#650): ensure the
+    /// durable collection — the same gather a bare `collect` runs,
+    /// without inline assembly — then declare the manifest its
+    /// retained bodies serve under. The checkpoint flush gate runs
+    /// here because it is a collection-level authorization, and once
+    /// more at serve time for the checkpoint item itself.
+    pub fn collect_declare(&self, record: &RequestRecord) -> CollectTransferOutcome {
+        let collection = match self.ensure_collection(record) {
+            Ok(collection) => collection,
+            Err(outcome) => return outcome.into(),
+        };
+        let dir = self.request_dir(record);
+        if let Some(item) = collection
+            .items
+            .iter()
+            .find(|i| i.item_id == "checkpoint.json")
+        {
+            match read_bounded_file(&dir.join(&item.source), item.bytes) {
+                Ok(body) => {
+                    if let Err(outcome) = self.checkpoint_flush_gate(record, &dir, &body) {
+                        return outcome.into();
+                    }
+                }
+                Err(e) => {
+                    return CollectTransferOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!(
+                            "retained body checkpoint.json unreadable: {}",
+                            read_failure_detail(e)
+                        ),
+                    };
+                }
+            }
+        }
+        match self.collection_manifest(record, &collection) {
+            Ok(manifest) => CollectTransferOutcome::Declared { manifest },
+            Err(outcome) => outcome.into(),
+        }
+    }
+
+    /// `collect` `transfer.phase = "chunk"` (#650): serve the bounded
+    /// slice the pull request names. Every coordinate is checked
+    /// against the manifest the endpoint re-derives from the durable
+    /// record — a foreign transfer or collection is `conflicting_
+    /// replay`, an undeclared item or out-of-range slice is
+    /// `collection_invalid`. A checkpoint slice re-runs the flush
+    /// gate on the recorded whole before any byte of it is served.
+    pub fn collect_serve_chunk(
+        &self,
+        record: &RequestRecord,
+        request: &CollectChunkRequest,
+    ) -> CollectTransferOutcome {
+        let collection = match self.state.collection(&record.request_id) {
+            Ok(Some(collection)) => collection,
+            Ok(None) => {
+                return CollectTransferOutcome::Incomplete {
+                    code: "collection_incomplete",
+                    detail: "no durable collection record exists to serve".into(),
+                };
+            }
+            Err(e) => {
+                return CollectTransferOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("collection record unreadable: {e}"),
+                };
+            }
+        };
+        let manifest = match self.collection_manifest(record, &collection) {
+            Ok(manifest) => manifest,
+            Err(outcome) => return outcome.into(),
+        };
+        if request.transfer_id != manifest.transfer_id
+            || request.collection_id != manifest.collection_id
+        {
+            return CollectTransferOutcome::Invalid {
+                code: "conflicting_replay",
+                detail: "chunk names a foreign transfer or collection".into(),
+            };
+        }
+        let Some(declared) = manifest.item(&request.item_id) else {
+            return CollectTransferOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!("chunk names undeclared item {:?}", request.item_id),
+            };
+        };
+        if request.bytes == 0 || request.bytes > manifest.chunk_size {
+            return CollectTransferOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!(
+                    "chunk of {} bytes outside 1..={}",
+                    request.bytes, manifest.chunk_size
+                ),
+            };
+        }
+        let Some(end) = request.offset.checked_add(request.bytes) else {
+            return CollectTransferOutcome::Invalid {
+                code: "collection_invalid",
+                detail: "chunk range overflows".into(),
+            };
+        };
+        if end > declared.bytes {
+            return CollectTransferOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!(
+                    "chunk {}+{} overruns item {:?} ({} bytes)",
+                    request.offset, request.bytes, request.item_id, declared.bytes
+                ),
+            };
+        }
+        let dir = self.request_dir(record);
+        let source = collection
+            .items
+            .iter()
+            .find(|i| i.item_id == request.item_id)
+            .map(|i| i.source.clone())
+            .unwrap_or_else(|| request.item_id.clone());
+        let path = if request.item_id == OBJECTS_ITEM {
+            dir.join(OBJECTS_ITEM)
+        } else {
+            dir.join(&source)
+        };
+        let slice = if request.item_id == "checkpoint.json" {
+            // The gate classifies the recorded whole — read it under
+            // its declared bound, gate, then serve the slice from the
+            // gated bytes.
+            match read_bounded_file(&path, declared.bytes) {
+                Ok(body) => {
+                    if let Err(outcome) = self.checkpoint_flush_gate(record, &dir, &body) {
+                        return outcome.into();
+                    }
+                    body[request.offset as usize..end as usize].to_vec()
+                }
+                Err(e) => {
+                    return CollectTransferOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!(
+                            "retained body {} unreadable: {}",
+                            request.item_id,
+                            read_failure_detail(e)
+                        ),
+                    };
+                }
+            }
+        } else {
+            match read_item_slice(&path, request.offset, request.bytes) {
+                Ok(slice) => slice,
+                Err(e) => {
+                    return CollectTransferOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!(
+                            "retained body {} unreadable: {}",
+                            request.item_id,
+                            read_failure_detail(e)
+                        ),
+                    };
+                }
+            }
+        };
+        CollectTransferOutcome::Chunk {
+            chunk: ExecutorChunkV1::new(
+                manifest.transfer_id.clone(),
+                manifest.collection_id.clone(),
+                request.item_id.clone(),
+                request.offset,
+                &slice,
+            ),
+            body: slice,
+        }
+    }
+
+    /// `collect` `transfer.phase = "finalize"` (#650): the manifest
+    /// the coordinator reports must re-derive byte-identically from
+    /// the durable record — anything else is `conflicting_replay`,
+    /// never a seal over a different declared set.
+    pub fn collect_finalize(
+        &self,
+        record: &RequestRecord,
+        manifest: &ExecutorTransferV1,
+    ) -> CollectTransferOutcome {
+        let collection = match self.state.collection(&record.request_id) {
+            Ok(Some(collection)) => collection,
+            Ok(None) => {
+                return CollectTransferOutcome::Incomplete {
+                    code: "collection_incomplete",
+                    detail: "no durable collection record exists to seal".into(),
+                };
+            }
+            Err(e) => {
+                return CollectTransferOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("collection record unreadable: {e}"),
+                };
+            }
+        };
+        let local = match self.collection_manifest(record, &collection) {
+            Ok(manifest) => manifest,
+            Err(outcome) => return outcome.into(),
+        };
+        let mismatch = || CollectTransferOutcome::Invalid {
+            code: "conflicting_replay",
+            detail: "finalize names a manifest the durable collection does not re-derive".into(),
+        };
+        let Ok(local_canonical) = local.to_canonical_bytes() else {
+            return CollectTransferOutcome::Unknown {
+                code: "unavailable",
+                detail: "collection manifest does not canonicalize".into(),
+            };
+        };
+        match manifest.to_canonical_bytes() {
+            Ok(offered) if offered == local_canonical => CollectTransferOutcome::Finalized {
+                collection_id: collection.collection_id.clone(),
+                collection_digest: collection.collection_digest.clone(),
+                items: collection.items.clone(),
+            },
+            Ok(_) => mismatch(),
+            Err(e) => CollectTransferOutcome::Invalid {
+                code: "collection_invalid",
+                detail: format!("offered manifest does not canonicalize: {e}"),
+            },
         }
     }
 
@@ -3130,6 +3517,36 @@ fn read_bounded_file(path: &Path, bound: u64) -> Result<Vec<u8>, ReadFailure> {
         });
     }
     Ok(body)
+}
+
+/// Read a bounded slice of a regular file at `offset` — the collect
+/// direction's chunk read (#650). Same refusal vocabulary as
+/// `read_bounded_file`; a slice that reaches past end-of-file is
+/// `OverBound` against the requested range.
+fn read_item_slice(path: &Path, offset: u64, bytes: u64) -> Result<Vec<u8>, ReadFailure> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ReadFailure::Missing,
+        _ => ReadFailure::Io(e),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ReadFailure::NotRegular(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let end = offset.saturating_add(bytes);
+    if end > meta.len() {
+        return Err(ReadFailure::OverBound {
+            bytes: meta.len(),
+            bound: end,
+        });
+    }
+    let mut file = std::fs::File::open(path).map_err(ReadFailure::Io)?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(ReadFailure::Io)?;
+    let mut slice = vec![0u8; bytes as usize];
+    file.read_exact(&mut slice).map_err(ReadFailure::Io)?;
+    Ok(slice)
 }
 
 /// Total bytes this request's staged inputs still occupy under

@@ -179,6 +179,22 @@ pub fn sweep_orphans(scratch_root: &Path, keep: &HashSet<PathBuf>) {
     }
 }
 
+/// Reclaim every child of `dir` `keep` does not name — for fully
+/// owned container directories (unlike `sweep_orphans`, which scans
+/// for the launch-owned prefixes, every entry inside such a container
+/// is ours and only the keep-set protects it). Best-effort like
+/// `release`: never fails a caller.
+pub fn sweep_children(dir: &Path, keep: &HashSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !keep.contains(&entry.path()) {
+            release(&entry.path());
+        }
+    }
+}
+
 /// The scratch root every launch and probe builds its environment
 /// under — a sibling of the `ws-*` workspaces inside the managed
 /// workspace root, outside any git workspace so the worker's own

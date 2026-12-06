@@ -1247,6 +1247,71 @@ fn an_overbound_output_member_is_refused_and_reclaimed() {
     assert!(!request_dir.join("out").exists());
 }
 
+/// An over-bound gather's refusal is durable (#650): the reclaimed
+/// `out/` cannot be re-gathered, so a replayed collect or a
+/// chunked-pull `declare` must re-derive `limit_exceeded` — never
+/// `collection_incomplete` — from the tombstone the refusal left.
+#[test]
+fn an_overbound_reclaim_replays_limit_exceeded() {
+    let fx = fixture("output-bound-replay");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(!request_dir.join("out").exists());
+
+    // A fresh collect — new op id, same verdict: the reclaimed tree
+    // is a produced-but-undeliverable output, never an absent one.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect again");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // The pull's `declare` re-derives the same verdict — the
+    // coordinator seals `limit_exceeded` and pauses for repair
+    // instead of misclassifying the collection as absent.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
 #[test]
 fn produced_output_shares_the_endpoint_storage_bound() {
     let dir = test_dir("state-bound");
@@ -1283,6 +1348,306 @@ fn produced_output_shares_the_endpoint_storage_bound() {
     .expect("collect");
     assert_eq!(receipt.result["status"], "incomplete");
     assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
+/// The chunked-output pull (#650, contract §6): a collection past
+/// the inline collect budget cannot ride a receipt, but the same
+/// durable record serves it — `declare` commits the collection and
+/// names its manifest, `chunk` legs pull bounded slices under the
+/// declared coordinates, and `finalize` seals the same collection a
+/// bare `collect` would have.
+#[test]
+fn a_collection_over_the_inline_bound_serves_by_chunked_pull() {
+    let fx = fixture("collect-pull");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    // Past the 737,280-byte inline collect budget, under the launch's
+    // 1 MiB output bound — the inv-40 class: producible, retained,
+    // but too large for any receipt.
+    let report: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    let log = b"log tail\n".to_vec();
+    std::fs::write(request_dir.join("out/report.json"), &report).expect("report");
+    std::fs::write(request_dir.join("out/runtime.log"), &log).expect("log");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    // The inline path still refuses — the collection's own bound
+    // never moved; the pull path exists to serve it.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-inline",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // `declare` commits the durable collection and answers the
+    // manifest its retained bodies serve under.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "pending");
+    let manifest = receipt.result["manifest"].clone();
+    assert_eq!(
+        manifest["transfer_id"],
+        json!(format!("tr-out-{REQUEST_ID}"))
+    );
+    let transfer_id = manifest["transfer_id"].as_str().unwrap().to_string();
+    let collection_id = manifest["collection_id"].as_str().unwrap().to_string();
+    let chunk_size = manifest["chunk_size"].as_u64().unwrap();
+    let items = manifest["items"].as_array().unwrap();
+    let declared_report = items
+        .iter()
+        .find(|i| i["item_id"] == json!("report.json"))
+        .expect("report declared");
+    assert_eq!(declared_report["bytes"], json!(report.len() as u64));
+    assert_eq!(
+        declared_report["digest"],
+        json!(item_content_digest(&report))
+    );
+    let declared_log = items
+        .iter()
+        .find(|i| i["item_id"] == json!("runtime.log"))
+        .expect("log declared");
+    assert_eq!(declared_log["bytes"], json!(log.len() as u64));
+
+    // Pull every declared item — the report needs several chunk legs
+    // under the manifest's bound, the log fits one.
+    let mut legs = 0;
+    for (item_id, body) in [("report.json", &report), ("runtime.log", &log)] {
+        let mut offset = 0u64;
+        while offset < body.len() as u64 {
+            let want = (body.len() as u64 - offset).min(chunk_size);
+            let receipt = issue(
+                &fx.service,
+                &format!("op-collect-chunk-{legs}"),
+                OperationKind::Collect,
+                json!({
+                    "stop_proof_receipt": proof,
+                    "transfer": {
+                        "phase": "chunk",
+                        "transfer_id": transfer_id,
+                        "collection_id": collection_id,
+                        "item_id": item_id,
+                        "offset": offset,
+                        "bytes": want,
+                    }
+                }),
+            )
+            .expect("chunk");
+            assert_eq!(receipt.result["status"], "pending");
+            let served = workloop_executor::auth::base64_nopad_decode(
+                receipt.result["data_b64"].as_str().unwrap(),
+            )
+            .expect("chunk body decodes");
+            let end = offset as usize + want as usize;
+            assert_eq!(served, body[offset as usize..end].to_vec());
+            let chunk = &receipt.result["chunk"];
+            assert_eq!(chunk["item_id"], json!(item_id));
+            assert_eq!(chunk["offset"], json!(offset));
+            assert_eq!(chunk["bytes"], json!(served.len() as u64));
+            assert_eq!(
+                chunk["chunk_digest"],
+                json!(workloop_core::executor::chunk_body_digest(&served))
+            );
+            offset += served.len() as u64;
+            legs += 1;
+        }
+    }
+    assert!(legs > 1, "the pull took multiple chunk legs: {legs}");
+
+    // `finalize` seals the collection — descriptors only, no bodies:
+    // the coordinator already holds them under its transfer store.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-finalize",
+        OperationKind::Collect,
+        json!({
+            "stop_proof_receipt": proof,
+            "transfer": {"phase": "finalize", "manifest": manifest}
+        }),
+    )
+    .expect("finalize");
+    assert_eq!(receipt.result["status"], "collected");
+    assert_eq!(receipt.result["collection_id"], json!(collection_id));
+    let mut entries: Vec<CollectionEntry> = Vec::new();
+    for item in receipt.result["items"].as_array().unwrap() {
+        assert!(
+            item.get("data_b64").is_none(),
+            "a finalize seal carries no inline body"
+        );
+        entries.push(CollectionEntry {
+            item_id: item["item_id"].as_str().unwrap().to_string(),
+            bytes: item["bytes"].as_u64().unwrap(),
+            content_digest: item["content_digest"].as_str().unwrap().to_string(),
+            source: item["source"].as_str().unwrap().to_string(),
+        });
+    }
+    assert_eq!(
+        receipt.result["collection_digest"],
+        json!(collection_digest(&entries).unwrap())
+    );
+
+    // A re-issued declare replays the sealed record's manifest
+    // byte-identically — the collection is already durable.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare replay");
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["manifest"], manifest);
+}
+
+/// Every pull coordinate is checked against the manifest the durable
+/// record re-derives (#650): a foreign transfer or collection
+/// conflicts, an undeclared item or out-of-range slice is
+/// `collection_invalid`, a malformed phase or payload is
+/// `input_invalid` under `invalid`, and a finalize manifest the
+/// record does not re-derive can never seal it.
+#[test]
+fn collect_transfer_legs_refuse_foreign_coordinates() {
+    let fx = fixture("collect-pull-refusals");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(request_dir.join("out/report.json"), b"{}").expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let collect = |op: &str, transfer: serde_json::Value| {
+        issue(
+            &fx.service,
+            op,
+            OperationKind::Collect,
+            json!({"stop_proof_receipt": proof, "transfer": transfer}),
+        )
+        .expect("receipt")
+    };
+
+    // An unknown phase and a chunk missing its coordinates are
+    // malformed ops — `input_invalid` under `invalid` (collect's
+    // closed vocabulary has no `refused`), never dispatched.
+    let receipt = collect("op-bad-phase", json!({"phase": "peek"}));
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+    let receipt = collect("op-bare-chunk", json!({"phase": "chunk"}));
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+
+    let receipt = collect("op-declare", json!({"phase": "declare"}));
+    assert_eq!(receipt.result["status"], "pending");
+    let manifest = receipt.result["manifest"].clone();
+    let transfer_id = manifest["transfer_id"].as_str().unwrap().to_string();
+    let collection_id = manifest["collection_id"].as_str().unwrap().to_string();
+    let chunk_size = manifest["chunk_size"].as_u64().unwrap();
+    let chunk = |op: &str, item_id: &str, offset: u64, bytes: u64| {
+        collect(
+            op,
+            json!({
+                "phase": "chunk",
+                "transfer_id": transfer_id,
+                "collection_id": collection_id,
+                "item_id": item_id,
+                "offset": offset,
+                "bytes": bytes,
+            }),
+        )
+    };
+
+    // A foreign transfer id or collection id names a different
+    // session — the endpoint's replay vocabulary, not an invalid op.
+    let receipt = collect(
+        "op-chunk-foreign-tr",
+        json!({
+            "phase": "chunk",
+            "transfer_id": "tr-out-foreign",
+            "collection_id": collection_id,
+            "item_id": "report.json",
+            "offset": 0,
+            "bytes": 2,
+        }),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+    let receipt = collect(
+        "op-chunk-foreign-col",
+        json!({
+            "phase": "chunk",
+            "transfer_id": transfer_id,
+            "collection_id": "col-foreign",
+            "item_id": "report.json",
+            "offset": 0,
+            "bytes": 2,
+        }),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+
+    // An undeclared item, a slice over the declared end, a zero
+    // request, and a request over the manifest's chunk bound are all
+    // `collection_invalid` — the endpoint may serve fewer bytes than
+    // asked, never more.
+    let receipt = chunk("op-chunk-undeclared", "nope.bin", 0, 1);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let receipt = chunk("op-chunk-over-end", "report.json", 1, 2);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let receipt = chunk("op-chunk-zero", "report.json", 0, 0);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let receipt = chunk("op-chunk-over-size", "report.json", 0, chunk_size + 1);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+
+    // A finalize manifest the durable record does not re-derive
+    // byte-identically conflicts — never seals a different set.
+    let mut foreign = manifest.clone();
+    foreign["chunk_size"] = json!(chunk_size + 1);
+    let receipt = collect(
+        "op-finalize-foreign",
+        json!({"phase": "finalize", "manifest": foreign}),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+
+    // A finalize member that is not a manifest at all is malformed.
+    let receipt = collect(
+        "op-finalize-bad",
+        json!({"phase": "finalize", "manifest": {"no": "fields"}}),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "input_invalid");
 }
 
 #[test]

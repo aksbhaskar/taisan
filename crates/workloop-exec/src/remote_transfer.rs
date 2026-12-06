@@ -56,6 +56,13 @@ impl TransferBound {
     }
 }
 
+/// The most legs one declared manifest may imply — every leg of a
+/// pull or push is a recorded operation, so the serving granularity
+/// is an extent the receiver bounds like the byte and item extents:
+/// a degenerate `chunk_size` (the wire admits any `1..=4 MiB`) would
+/// otherwise wedge a session on millions of near-empty frames.
+pub const MAX_TRANSFER_LEGS: u64 = 4096;
+
 /// A declared manifest's extent must fit the bound before any body
 /// byte is staged — the receiver-side `limit_exceeded` the contract
 /// requires before each accepted chunk.
@@ -77,6 +84,22 @@ fn enforce_bound(
                 "{} items exceed the bound {}",
                 manifest.items.len(),
                 bound.max_item_count
+            ),
+        });
+    }
+    // A constructed (never parsed) manifest may carry chunk_size 0 —
+    // bound the divisor instead of trusting the caller's validation.
+    let chunk = manifest.chunk_size.max(1);
+    let legs: u64 = manifest
+        .items
+        .iter()
+        .map(|item| item.bytes.div_ceil(chunk))
+        .sum();
+    if legs > MAX_TRANSFER_LEGS {
+        return Err(TransferError::LimitExceeded {
+            detail: format!(
+                "chunk_size {} implies {legs} legs, exceeds the bound {MAX_TRANSFER_LEGS}",
+                manifest.chunk_size
             ),
         });
     }
@@ -1106,5 +1129,39 @@ mod tests {
             store.accept_chunk(&ok, &BOUND, &chunk, bytes).unwrap();
         }
         store.finalize(&ok).unwrap();
+    }
+
+    /// The declared granularity is an extent too: a manifest whose
+    /// `chunk_size` implies more legs than `MAX_TRANSFER_LEGS`
+    /// refuses at `declare` — the receiver never stages for a
+    /// transfer that would take millions of recorded ops to move.
+    #[test]
+    fn a_manifest_over_the_leg_bound_is_refused() {
+        let store = TransferStore::new(root("legbound"));
+        let m = manifest(
+            "t-1",
+            1,
+            vec![item(
+                "a",
+                "a.bin",
+                &vec![b'x'; MAX_TRANSFER_LEGS as usize + 1],
+            )],
+        );
+        let err = store.declare(&m, &BOUND).unwrap_err();
+        assert!(
+            matches!(err, TransferError::LimitExceeded { .. }),
+            "a degenerate granularity refuses, got {err:?}"
+        );
+        assert!(
+            !store.staging_dir("t-1").exists(),
+            "no staging ever exists for an over-legs transfer"
+        );
+        // Exactly at the bound the same manifest still declares.
+        let ok = manifest(
+            "t-2",
+            1,
+            vec![item("a", "a.bin", &vec![b'x'; MAX_TRANSFER_LEGS as usize])],
+        );
+        store.declare(&ok, &BOUND).unwrap();
     }
 }

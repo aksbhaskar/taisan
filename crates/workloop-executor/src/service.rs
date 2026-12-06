@@ -23,15 +23,18 @@ use crate::auth::{CredentialAck, CredentialDelivery};
 use crate::channel::{self, FrameClass, SessionError};
 use crate::config::EndpointConfig;
 use crate::runner::{
-    CollectOutcome, LaunchOutcome, ObserveOutcome, Runner, StageItem, StopOutcome,
+    CollectChunkRequest, CollectOutcome, CollectTransferOutcome, LaunchOutcome, ObserveOutcome,
+    Runner, StageItem, StopOutcome,
 };
 use crate::state::{AckTombstone, EndpointState, OpRecord, RequestRecord, StopIntent, StopProof};
 
 /// Capabilities the endpoint always declares — each one is enforced
 /// by code in this crate, never merely claimed. `chunked_prepare` is
-/// the contract §6 input transfer inside `prepare` operations: the
-/// receiving `TransferStore` is always provisioned, so the capability
-/// is honest on every profile.
+/// the contract §6 input transfer inside `prepare` operations and
+/// `chunked_collect` its collect-direction counterpart (#650): the
+/// retained collection bodies that serve chunks live under the
+/// request record that already exists, so both capabilities are
+/// honest on every profile.
 const BASE_CAPABILITIES: &[&str] = &[
     "bounded_transfer",
     "process_control",
@@ -39,6 +42,7 @@ const BASE_CAPABILITIES: &[&str] = &[
     "bounded_output",
     "bounded_storage",
     "chunked_prepare",
+    "chunked_collect",
 ];
 
 /// Capabilities declared only when the configured profile carries a
@@ -1756,6 +1760,12 @@ impl ExecutorService {
                 "diagnostic": "the named stop-proof receipt does not match the recorded proof",
             });
         }
+        // A `transfer` member runs the §6 chunked-output path (#650):
+        // declare commits the durable collection and names its
+        // manifest, chunk legs serve bounded slices, finalize seals.
+        if let Some(transfer) = command.payload.get("transfer") {
+            return self.op_collect_transfer(&record, transfer);
+        }
         match self.runner.collect(&record) {
             CollectOutcome::Collected {
                 collection_id,
@@ -1795,6 +1805,178 @@ impl ExecutorService {
                 "diagnostic": detail,
             }),
             CollectOutcome::Unknown { code, detail } => json!({
+                "status": "unknown",
+                "reason": code,
+                "diagnostic": detail,
+            }),
+        }
+    }
+
+    /// One leg of a chunked-output `collect` sequence (contract §6,
+    /// #650): `declare` commits the durable collection and names the
+    /// manifest its retained bodies serve under, `chunk` serves one
+    /// bounded slice, and `finalize` seals the collection once the
+    /// manifest the coordinator reports re-derives byte-identically.
+    /// Every leg runs under the stop-proof authorization `op_collect`
+    /// already established.
+    fn op_collect_transfer(
+        &self,
+        record: &RequestRecord,
+        transfer: &serde_json::Value,
+    ) -> serde_json::Value {
+        let phase = transfer
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match phase {
+            "declare" => self.collect_transfer_result(record, self.runner.collect_declare(record)),
+            "chunk" => {
+                let request = match Self::collect_chunk_request(transfer) {
+                    Ok(request) => request,
+                    Err(result) => return result,
+                };
+                self.collect_transfer_result(
+                    record,
+                    self.runner.collect_serve_chunk(record, &request),
+                )
+            }
+            "finalize" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return Self::collect_input_invalid(result),
+                };
+                self.collect_transfer_result(
+                    record,
+                    self.runner.collect_finalize(record, &manifest),
+                )
+            }
+            _ => json!({
+                "status": "invalid",
+                "reason": "input_invalid",
+                "diagnostic": "transfer.phase is not declare|chunk|finalize",
+            }),
+        }
+    }
+
+    /// `collect`'s closed result vocabulary has no `refused` (contract
+    /// §5): a malformed transfer member maps to `invalid` — the same
+    /// class a collect op missing its `stop_proof_receipt` answers.
+    fn collect_input_invalid(result: serde_json::Value) -> serde_json::Value {
+        if result.get("status").and_then(|s| s.as_str()) == Some("refused") {
+            json!({
+                "status": "invalid",
+                "reason": result.get("reason").cloned().unwrap_or(json!("input_invalid")),
+                "diagnostic": result.get("diagnostic").cloned().unwrap_or(json!("malformed transfer member")),
+            })
+        } else {
+            result
+        }
+    }
+
+    /// The pull coordinates a `collect` `chunk` payload names —
+    /// `transfer_id`, `collection_id`, `item_id`, `offset`, `bytes`.
+    /// No digest rides the request: the endpoint is authoritative,
+    /// and the served header in the `pending` receipt carries it.
+    fn collect_chunk_request(
+        transfer: &serde_json::Value,
+    ) -> Result<CollectChunkRequest, serde_json::Value> {
+        let string = |key: &str| {
+            transfer
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let number = |key: &str| transfer.get(key).and_then(|v| v.as_u64());
+        let (Some(transfer_id), Some(collection_id), Some(item_id), Some(offset), Some(bytes)) = (
+            string("transfer_id"),
+            string("collection_id"),
+            string("item_id"),
+            number("offset"),
+            number("bytes"),
+        ) else {
+            return Err(json!({
+                "status": "invalid",
+                "reason": "input_invalid",
+                "diagnostic": "chunk operation lacks \
+                     transfer_id|collection_id|item_id|offset|bytes",
+            }));
+        };
+        Ok(CollectChunkRequest {
+            transfer_id,
+            collection_id,
+            item_id,
+            offset,
+            bytes,
+        })
+    }
+
+    /// Map a collect-transfer outcome into the operation's result:
+    /// `declare` and `chunk` legs answer `pending` — `declare`
+    /// carries the declared manifest, `chunk` the served header plus
+    /// its body — and `finalize` answers the `collected` seal whose
+    /// item descriptors carry no bodies (the coordinator already
+    /// holds them under its own transfer store).
+    fn collect_transfer_result(
+        &self,
+        record: &RequestRecord,
+        outcome: CollectTransferOutcome,
+    ) -> serde_json::Value {
+        match outcome {
+            CollectTransferOutcome::Declared { manifest } => json!({
+                "status": "pending",
+                "transfer_id": manifest.transfer_id,
+                // Nothing served yet — the pending result's required
+                // resume-position member is the served end, zeroed at
+                // declare.
+                "next_offset": 0,
+                "manifest": manifest,
+            }),
+            CollectTransferOutcome::Chunk { chunk, body } => json!({
+                "status": "pending",
+                "transfer_id": chunk.transfer_id,
+                // The served slice's end — the endpoint's honest
+                // position for the pull direction's resume member.
+                "next_offset": chunk.offset + chunk.bytes,
+                "chunk": chunk,
+                "data_b64": crate::auth::base64_nopad_encode(&body),
+            }),
+            CollectTransferOutcome::Finalized {
+                collection_id,
+                collection_digest,
+                items,
+            } => {
+                let mut record = record.clone();
+                record.state = "collected".into();
+                let _ = self.state.put_request(&record);
+                let items_json: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "item_id": item.item_id,
+                            "bytes": item.bytes,
+                            "content_digest": item.content_digest,
+                            "source": item.source,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "status": "collected",
+                    "collection_id": collection_id,
+                    "collection_digest": collection_digest,
+                    "items": items_json,
+                })
+            }
+            CollectTransferOutcome::Incomplete { code, detail } => json!({
+                "status": "incomplete",
+                "reason": code,
+                "diagnostic": detail,
+            }),
+            CollectTransferOutcome::Invalid { code, detail } => json!({
+                "status": "invalid",
+                "reason": code,
+                "diagnostic": detail,
+            }),
+            CollectTransferOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
                 "reason": code,
                 "diagnostic": detail,
