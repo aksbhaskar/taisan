@@ -981,6 +981,18 @@ impl ExecutorService {
         self.runner.clear_torn_prepare(&record.request_id);
         let manifest_digest = match self.runner.stage(&record, &items) {
             Ok(digest) => digest,
+            // `unavailable` is a retryable fault, not a verdict: the
+            // staged tree may be torn — the retry above clears and
+            // re-stages it — and a recorded `refused` would tombstone
+            // a request a transient IO error only delayed. Terminal
+            // refusals keep their typed reasons.
+            Err(refusal) if refusal.code == "unavailable" => {
+                return json!({
+                    "status": "unknown",
+                    "reason": refusal.code,
+                    "diagnostic": refusal.detail,
+                });
+            }
             Err(refusal) => {
                 return json!({
                     "status": "refused",

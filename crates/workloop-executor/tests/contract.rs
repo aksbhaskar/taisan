@@ -3935,6 +3935,10 @@ fn a_chunked_finalize_replays_through_the_recorded_receipt() {
 #[cfg(unix)]
 fn a_chunked_finalize_keeps_staging_through_a_retryable_fault() {
     use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        // Root ignores file modes; the fault path needs EACCES.
+        return;
+    }
     let fx = fixture("chunked-fault-retry");
     let config = launch_config(now_seconds() + 3600);
     let request = request_body();
@@ -3988,6 +3992,52 @@ fn a_chunked_finalize_keeps_staging_through_a_retryable_fault() {
     // A fresh finalize op re-runs the faulted step and commits
     // against the kept bytes — the only recovery path a coordinator
     // has when the first receipt never recorded.
+    let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
+    assert_eq!(retried.result["status"], "prepared");
+}
+
+/// A retryable `unavailable` at `runner.stage` is an unproven
+/// `unknown`, not a recorded `refused` — the verdict would
+/// tombstone the request and the finalize arm would drop the
+/// finalized transfer, killing a fully-uploaded request on a
+/// transient IO error.
+#[test]
+fn a_chunked_finalize_maps_a_retryable_stage_fault_to_unknown() {
+    let fx = fixture("chunked-stage-fault");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-stage-fault",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (n, (chunk, body)) in
+        workloop_exec::remote_transfer::item_chunks(&manifest, "request", &request)
+            .into_iter()
+            .enumerate()
+    {
+        send_chunk(&fx.service, &format!("op-chunk-{n}"), &chunk, body, &config);
+    }
+
+    // A torn file where `runner.stage` must create its staging dir —
+    // the first durable write of the commit fails `unavailable`.
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(&request_dir).expect("request dir");
+    let blocker = request_dir.join("staging");
+    std::fs::write(&blocker, b"torn").expect("blocker");
+    let faulted = send_finalize(&fx.service, "op-finalize-1", &manifest, &config);
+    std::fs::remove_file(&blocker).expect("clear blocker");
+
+    assert_eq!(faulted.result["status"], "unknown");
+    assert_eq!(faulted.result["reason"], "unavailable");
+    assert!(
+        fx._dir
+            .join("state/transfers/complete/tr-stage-fault")
+            .is_dir(),
+        "an unknown finalize keeps the finalized transfer for the retry"
+    );
+
     let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
     assert_eq!(retried.result["status"], "prepared");
 }

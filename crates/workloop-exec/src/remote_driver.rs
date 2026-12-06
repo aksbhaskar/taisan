@@ -722,12 +722,15 @@ impl RemoteDispatch for ProtocolDriver {
             // leg shares.
             let mut issue =
                 |op: ExecutorOperation| -> Result<Option<ExecutorReceiptV1>, RemoteDispatchError> {
-                    let ops = remote_read(store, |tx| {
-                        tx.executor_operations_for_request(&request.request_id)
+                    // Only this leg's own record — the full-ledger
+                    // read would re-fetch every leg's ~1 MiB body per
+                    // leg, quadratic on a many-chunked export.
+                    let recorded = remote_read(store, |tx| {
+                        tx.executor_operation(&request.request_id, &op.operation_id)
                     })
                     .map_err(|e| fault(e.to_string()))?;
-                    match ops.iter().find(|o| o.operation_id == op.operation_id) {
-                        Some(recorded) => match issue_or_replay(store, &mut *transport, recorded)
+                    match recorded {
+                        Some(recorded) => match issue_or_replay(store, &mut *transport, &recorded)
                             .map_err(|e| fault(e.to_string()))?
                         {
                             Answer::Receipt(r) => Ok(Some(*r)),

@@ -21,27 +21,34 @@
   `Store` trait contract text in
   `crates/workloop-core/src/store.rs`.
 - **Required tier**: `review-policy.md` "Review required" —
-  `service.rs` is a named surface (operation dispatch, staging and
+  `crates/workloop-executor/src/service.rs` is a named surface (operation dispatch, staging and
   lifecycle), and the diff adds a coordinator-supplied data-plane
   write path under the endpoint state root.
 
 ## Invariants checked at the settling code
 
 - **Staged bytes never become Worker-visible on their own.** The
-  spool lives under `state_root/transfers/{staging,complete}`; the
-  transport exposes no path from it to the Worker. Only a fully
-  journaled, digest-verified finalize runs `staged_items` →
-  `stage_and_commit`, which writes the same `prepared/` layout the
-  inline path produces — byte-identical surface, one commit point.
+  spool lives under `state_root/transfers/{staging,complete}`
+  (`crates/workloop-exec/src/remote_transfer.rs` `staging_dir` /
+  `complete_dir`); the transport exposes no path from it to the
+  Worker. Only a fully journaled, digest-verified finalize runs
+  `staged_items` → `stage_and_commit`
+  (`crates/workloop-executor/src/service.rs`), which writes the same
+  `prepared/` layout the inline path produces — byte-identical
+  surface, one commit point.
 - **Every leg is bound to the request before any effect.**
   `transfer_binds_request` refuses a manifest whose `collection_id`
   is not this request (`request_identity_mismatch`), and each chunk
   re-checks the declared manifest; the launch-config gate
   (`checked_launch`) still runs on every leg, so a chunked prepare
-  cannot skip the immutable launch validation inline performs.
+  cannot skip the immutable launch validation inline performs —
+  all in `crates/workloop-executor/src/service.rs`
+  `op_prepare_transfer`.
 - **The journal, not the file length, is the durable position.**
   Chunks write at the journaled offset and advance an 8-byte
-  per-item journal; a journal that disagrees with the staged body is
+  per-item journal
+  (`crates/workloop-exec/src/remote_transfer.rs` `accept_chunk` /
+  `next_offset`); a journal that disagrees with the staged body is
   `Corrupt`, never silently tolerated. `finalize` verifies every
   declared byte and item digest before publishing — a byte short or
   a digest off is `Incomplete`/`DigestMismatch`, never a partial
@@ -59,21 +66,25 @@
   byte-for-byte, so a re-issued leg never re-runs an effect the
   receipt already answered.
 - **Reclamation follows the verdict, not the error class.**
-  `retire_on_refusal` removes the staging dir only for a terminal
-  `refused` — the recorded refusal ends the sender's sequence, so no
-  honest replay can still consume the prefix. `pending` (resumable
-  position) and `unknown` (retryable store fault or corrupt journal)
-  keep the journaled bytes: a re-issued op retries against the same
-  staging, and a lost-receipt gap cannot strand the coordinator.
-  Only the staging dir is retired — the completed set belongs to the
-  manifest that finalized it and may still back a kept `unknown`
-  retry.
+  `retire_on_refusal`
+  (`crates/workloop-executor/src/service.rs`) removes the staging
+  dir only for a terminal `refused` — the recorded refusal ends the
+  sender's sequence, so no honest replay can still consume the
+  prefix. `pending` (resumable position) and `unknown` (retryable
+  store fault or corrupt journal — including `runner.stage`'s
+  `unavailable` IO failures, which `stage_and_commit` now maps to
+  `unknown`, never a tombstoning `refused`) keep the journaled
+  bytes: a re-issued op retries against the same staging, and a
+  lost-receipt gap cannot strand the coordinator. Only the staging
+  dir is retired — the completed set belongs to the manifest that
+  finalized it and may still back a kept `unknown` retry.
 - **The op ledger replays in issue order.**
+  `crates/workloop-store/src/sqlite.rs`
   `executor_operations_for_request` orders by `rowid`: the record
   lands before its send, so insertion order is mint order.
-  `operation_id` text order misorders chunked ids (`prepare:9` after
-  `prepare:12`), which had made `find_receipt`'s last-row pick miss
-  the recorded `prepared` receipt past nine chunk legs.
+  `operation_id` text order misorders chunked ids (`prepare:9`
+  after `prepare:12`), which had made `find_receipt`'s last-row
+  pick miss the recorded `prepared` receipt past nine chunk legs.
 - **No secret material crosses the path.** Transfer payloads are
   request/workspace bodies and provider config under the same
   staging rules as the inline path; refusals name typed reasons and
@@ -83,11 +94,15 @@
 
 | Finding | Disposition | Settling code |
 | --- | --- | --- |
-| `unknown`/`pending` finalize comment described a replay-retry that the durable receipt makes unreachable (round 1, FIND-001) | Resolved in-change — comment corrected; wedge pinned by `a_chunked_finalize_pending_faults_and_replays_honestly` | `service.rs` Ok arm comment |
-| Op ordering by `operation_id` text hid the finalize's `prepared` receipt past nine chunk legs — crash between chunked prepare and start was unrecoverable (verdict `743ade89c81a`, FIND-005) | Resolved in-change — `ORDER BY rowid`; regression `ensure_started_finds_prepared_past_nine_chunked_legs` fails on the old ordering | `sqlite.rs` `executor_operations_for_request` |
-| Faulted finalize (`Fault`/`Corrupt` → `unknown`) dropped the only staged copy; a re-issued finalize wedged at `Incomplete` (same verdict, FIND-006) | Resolved in-change — `pending`/`unknown` keep the staging; regression `a_chunked_finalize_keeps_staging_through_a_retryable_fault` | `service.rs` finalize Err arm |
-| Terminally refused chunks orphaned the staging dir forever (round-2 verdict) | Resolved in-change — `retire_on_refusal` drops the staging dir on `refused` only, shared by the chunk and finalize Err arms | `service.rs` `retire_on_refusal` |
-| `Store::executor_operations_for_request` doc still promised `operation_id` ordering | Resolved in-change — trait contract now declares issue order | `store.rs:1004` |
+| `unknown`/`pending` finalize comment described a replay-retry that the durable receipt makes unreachable (round 1, FIND-001) | Resolved in-change — comment corrected; wedge pinned by `a_chunked_finalize_pending_faults_and_replays_honestly` | `crates/workloop-executor/src/service.rs` Ok arm comment |
+| Op ordering by `operation_id` text hid the finalize's `prepared` receipt past nine chunk legs — crash between chunked prepare and start was unrecoverable (verdict `743ade89c81a`, FIND-005) | Resolved in-change — `ORDER BY rowid`; regression `ensure_started_finds_prepared_past_nine_chunked_legs` fails on the old ordering | `crates/workloop-store/src/sqlite.rs` `executor_operations_for_request` |
+| Faulted finalize (`Fault`/`Corrupt` → `unknown`) dropped the only staged copy; a re-issued finalize wedged at `Incomplete` (same verdict, FIND-006) | Resolved in-change — `pending`/`unknown` keep the staging; regression `a_chunked_finalize_keeps_staging_through_a_retryable_fault` | `crates/workloop-executor/src/service.rs` finalize Err arm |
+| Terminally refused chunks orphaned the staging dir forever (round-2 verdict) | Resolved in-change — `retire_on_refusal` drops the staging dir on `refused` only, shared by the chunk and finalize Err arms | `crates/workloop-executor/src/service.rs` `retire_on_refusal` |
+| `Store::executor_operations_for_request` doc still promised `operation_id` ordering | Resolved in-change — trait contract now declares issue order | `crates/workloop-core/src/store.rs:1004` |
+| `issue` closure re-read the whole op ledger per chunked leg — O(N^2) ledger fetches on a many-chunked export (round-3 verdict) | Resolved in-change — `executor_operation` single-row lookup per leg | `crates/workloop-exec/src/remote_driver.rs` `issue` |
+| `runner.stage` `unavailable` IO faults mapped to terminal `refused`, tombstoning a fully-uploaded request and triggering the transfer drop (round-3 verdict) | Resolved in-change — `unavailable` maps to `unknown`/`unavailable`; genuine refusals keep typed reasons | `crates/workloop-executor/src/service.rs` `stage_and_commit` |
+| Retryable-fault test chmodded staging without a root gate (round-3 verdict) | Resolved in-change — `geteuid() == 0` early-return, matching `supervisor_contract.rs` | `crates/workloop-executor/tests/contract.rs` |
+| Review record cited bare file names (round-3 verdict) | Resolved in-change — crate-relative paths throughout | this document |
 | Missing per-change security-review record for a required-tier diff | Resolved by this document | `docs/security/reviews/` |
 
 ## Residual risk
@@ -102,6 +117,7 @@
   spool dir. The staged bytes are journaled and inert — a periodic
   spool sweep is the documented follow-up, not this change.
 - **Endpoint-side `operations_for` still sorts by `operation_id`
-  text**: it feeds only the best-effort recent-receipt-digest window
-  on observe answers (`rev().take(8)`); the digest set is advisory,
-  never a replay authority. Cosmetic ordering, left unchanged.
+  text** (`crates/workloop-executor/src/state.rs:495`): it feeds only
+  the best-effort recent-receipt-digest window on observe answers
+  (`rev().take(8)`); the digest set is advisory, never a replay
+  authority. Cosmetic ordering, left unchanged.
