@@ -299,6 +299,9 @@ struct Shared {
     /// The finalize leg answers `pending` — the endpoint journaled
     /// fewer bytes than the manifest declares.
     finalize_pending: bool,
+    /// The next finalize legs answer `unknown` — a retryable
+    /// `unavailable` fault at the endpoint's commit step.
+    finalize_unknown: u32,
 }
 
 #[derive(Clone)]
@@ -333,6 +336,7 @@ impl ScriptedFactory {
                 script: script.into(),
                 sent: Vec::new(),
                 finalize_pending: false,
+                finalize_unknown: 0,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -354,6 +358,12 @@ impl ScriptedFactory {
     /// "journaled bytes are missing" answer.
     fn finalize_pending(&self) {
         self.shared.lock().unwrap().finalize_pending = true;
+    }
+
+    /// The next finalize leg answers `unknown` — the endpoint's
+    /// unproven answer when a retryable fault hits its commit step.
+    fn finalize_unknown(&self) {
+        self.shared.lock().unwrap().finalize_unknown += 1;
     }
 }
 
@@ -423,6 +433,13 @@ impl RemoteTransport for ScriptedTransport {
                     .unwrap_or_default(),
                 "next_offset": 0,
             })),
+            Some("finalize") if shared.finalize_unknown > 0 => {
+                shared.finalize_unknown -= 1;
+                Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                }))
+            }
             Some("finalize") => Some(if shared.finalize_pending {
                 json!({
                     "status": "pending",
@@ -2467,5 +2484,134 @@ fn a_chunked_finalize_pending_faults_and_replays_honestly() {
         factory.sent().len(),
         sent,
         "the recorded pending finalize replays without resending"
+    );
+}
+
+/// A recorded `unknown` finalize is unproven, never replay-complete:
+/// the next pass re-mints the leg under a fresh op id — the retry
+/// series `finalize + k·legs` — and the fresh command re-runs the
+/// endpoint's commit against the kept transfer. Without the retry
+/// mint the recorded `unknown` replayed verbatim forever and the
+/// kept bytes were never committed.
+#[test]
+fn a_chunked_finalize_unknown_retries_under_a_fresh_op_id() {
+    let mut rig = rig("coding-chunked-unknown");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-unknown");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.finalize_unknown();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // Pass 1: every leg lands, the fresh finalize answers `unknown` —
+    // this pass's one wire attempt is spent and the dispatch faults
+    // honestly rather than recording a verdict.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "a fresh unknown finalize is an unproven fault: {err:?}"
+    );
+    let legs = factory.sent().len();
+
+    // Pass 2: the legs replay their recorded receipts untouched, the
+    // finalize's recorded `unknown` mints a fresh op id, and the
+    // re-run finalize commits `prepared` — then start.
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        legs + 2,
+        "one fresh finalize retry plus the start — no leg resent"
+    );
+    let retry = &sent[legs];
+    assert_eq!(retry.operation_kind, OperationKind::Prepare);
+    assert_eq!(
+        retry.payload["transfer"]["phase"].as_str(),
+        Some("finalize")
+    );
+    assert_eq!(
+        retry.operation_id,
+        format!("{}:prepare:{}", seeded.request_id, 2 * legs),
+        "the retry mints the next ordinal of the finalize leg's series"
+    );
+    assert_eq!(
+        sent[legs + 1].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+
+    // Both finalize attempts are durable: the recorded `unknown` and
+    // the retry's `prepared` — the last prepare receipt is the commit.
+    let ops = rig
+        .store
+        .transact(|tx| tx.executor_operations_for_request(&seeded.request_id))
+        .unwrap();
+    let prepare_receipts: Vec<String> = ops
+        .iter()
+        .filter(|o| o.operation_kind == OperationKind::Prepare)
+        .map(|o| {
+            ExecutorReceiptV1::parse(o.receipt_body.as_ref().unwrap())
+                .unwrap()
+                .result["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        prepare_receipts.last().map(String::as_str),
+        Some("prepared"),
+        "the last prepare receipt is the retried commit: {prepare_receipts:?}"
+    );
+    assert!(
+        prepare_receipts.contains(&"unknown".to_string()),
+        "the faulted attempt stays recorded: {prepare_receipts:?}"
+    );
+}
+
+/// The single-leg path retries the same way: a recorded `unknown`
+/// prepare is not replay-complete, so the next pass mints the next
+/// ordinal (`prepare:2` — the same per-attempt fresh mint
+/// `remote_verify`'s `op_counts` performs) and the fresh prepare
+/// commits.
+#[test]
+fn an_inline_prepare_unknown_retries_under_a_fresh_op_id() {
+    let rig = rig("coding-inline-unknown");
+    let seeded = seed_remote_coding(&rig, "remote-coding-inline-unknown");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        json!({"status": "unknown", "reason": "unavailable"}),
+        prepared(),
+        started(),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "a fresh unknown prepare is an unproven fault: {err:?}"
+    );
+    assert_eq!(factory.sent().len(), 1, "the single prepare leg");
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        3,
+        "the recorded leg replays untouched; the retry and the start cross the wire"
+    );
+    assert_eq!(
+        sent[1].operation_id,
+        format!("{}:prepare:2", seeded.request_id),
+        "the retry mints the next prepare ordinal"
+    );
+    assert_eq!(
+        sent[2].operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
     );
 }

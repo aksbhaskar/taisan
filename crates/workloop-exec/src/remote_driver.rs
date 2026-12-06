@@ -265,6 +265,89 @@ fn prepare_payload(
     Ok(payload)
 }
 
+/// What issuing one leg produced — the prepare sequence must tell a
+/// durable replay apart from a wire answer because a *recorded*
+/// `unknown` is retryable under a fresh op id while a fresh wire
+/// `unknown` is this pass's one attempt.
+enum LegReply {
+    /// A durable receipt replayed verbatim — the wire was not touched.
+    Replayed(ExecutorReceiptV1),
+    /// The command crossed the wire this pass (first issue or an
+    /// unreceipted record replayed over the wire); `None` on a
+    /// transport fault.
+    Issued(Option<ExecutorReceiptV1>),
+}
+
+/// Issue one deterministic prepare leg — and its retry series. A
+/// recorded `unknown` receipt is an unproven answer, never
+/// replay-complete: the leg re-mints at the next ordinal of its own
+/// series (`leg_ordinal + k·leg_count` — disjoint per leg, so one
+/// leg's retries can never replay another leg's recorded retry) and
+/// the fresh command re-runs the endpoint step against the kept
+/// state. This is the same mint-fresh-per-attempt rule
+/// `remote_verify`'s persisted `op_counts` gives the single-leg
+/// path; here the durable op ledger is the attempt counter, so a
+/// crash replays the recorded series back to exactly this point. A
+/// fresh send that still answers `unknown` ends the pass — the next
+/// pass walks the recorded series past it and tries once more,
+/// bounding wire attempts to one per leg per pass.
+fn issue_prepare_leg<F>(
+    fields: &ExecutorBindingFields,
+    leg_ordinal: usize,
+    leg_count: usize,
+    payload: Value,
+    issue: &mut F,
+) -> Result<ExecutorReceiptV1, RemoteDispatchError>
+where
+    F: FnMut(ExecutorOperation) -> Result<LegReply, RemoteDispatchError>,
+{
+    let fault = |detail: String| RemoteDispatchError::Fault(detail);
+    let mut mint_ordinal = leg_ordinal;
+    loop {
+        let command = mint_command(
+            fields,
+            OperationKind::Prepare,
+            mint_ordinal,
+            payload.clone(),
+        )
+        .map_err(|e| fault(e.to_string()))?;
+        // A transfer op must still fit the command bound — the
+        // manifest's chunk size guarantees it, so an oversize here is
+        // a minting defect, never a verdict to relay.
+        if command
+            .to_canonical_bytes()
+            .map_err(|e| fault(format!("prepare command: {e}")))?
+            .len() as u64
+            > workloop_core::executor::MAX_COMMAND_BYTES
+        {
+            return Err(fault(format!(
+                "prepare op {} exceeds the {}-byte command bound",
+                mint_ordinal + 1,
+                workloop_core::executor::MAX_COMMAND_BYTES
+            )));
+        }
+        let op = ExecutorOperation::new(&command)
+            .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
+        let (receipt, replayed) = match issue(op)? {
+            LegReply::Replayed(r) => (r, true),
+            LegReply::Issued(Some(r)) => (r, false),
+            LegReply::Issued(None) => {
+                return Err(fault("prepare answer could not be delivered".into()));
+            }
+        };
+        let status = receipt
+            .result
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+        if status == "unknown" && replayed {
+            mint_ordinal += leg_count;
+            continue;
+        }
+        return Ok(receipt);
+    }
+}
+
 /// Drive the §6 chunked-input sequence for an export that cannot fit
 /// the inline `prepare` command: a `declare` op binds the manifest
 /// (the provider contract folded in as one digested item), one
@@ -286,7 +369,7 @@ fn chunked_prepare<F>(
     mut issue: F,
 ) -> Result<String, RemoteDispatchError>
 where
-    F: FnMut(ExecutorOperation) -> Result<Option<ExecutorReceiptV1>, RemoteDispatchError>,
+    F: FnMut(ExecutorOperation) -> Result<LegReply, RemoteDispatchError>,
 {
     let unavailable = |detail: String| RemoteDispatchError::Unavailable { detail };
     let fault = |detail: String| RemoteDispatchError::Fault(detail);
@@ -363,37 +446,16 @@ where
     });
     payloads.push(finalize);
 
+    let leg_count = payloads.len();
     let mut prepared_id = None;
-    for (ordinal, payload) in payloads.into_iter().enumerate() {
-        let command = mint_command(fields, OperationKind::Prepare, ordinal, payload)
-            .map_err(|e| fault(e.to_string()))?;
-        // A transfer op must still fit the command bound — the
-        // manifest's chunk size guarantees it, so an oversize here is
-        // a minting defect, never a verdict to relay.
-        if command
-            .to_canonical_bytes()
-            .map_err(|e| fault(format!("prepare command: {e}")))?
-            .len() as u64
-            > workloop_core::executor::MAX_COMMAND_BYTES
-        {
-            return Err(fault(format!(
-                "chunked prepare op {} exceeds the {}-byte command bound",
-                ordinal + 1,
-                workloop_core::executor::MAX_COMMAND_BYTES
-            )));
-        }
-        let op = ExecutorOperation::new(&command)
-            .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
-        let receipt = match issue(op)? {
-            Some(receipt) => receipt,
-            None => return Err(fault("prepare answer could not be delivered".into())),
-        };
+    for (leg_index, payload) in payloads.into_iter().enumerate() {
+        let receipt = issue_prepare_leg(fields, leg_index, leg_count, payload, &mut issue)?;
         let status = receipt
             .result
             .get("status")
             .and_then(|s| s.as_str())
             .unwrap_or("unknown");
-        match (status, ordinal == finalize_ordinal) {
+        match (status, leg_index == finalize_ordinal) {
             ("pending", false) => {
                 if receipt.result.get("transfer_id").and_then(|v| v.as_str())
                     != Some(manifest.transfer_id.as_str())
@@ -693,7 +755,7 @@ impl RemoteDispatch for ProtocolDriver {
                         "data_b64": base64_encode(bytes),
                     }));
             }
-            let inline_command = mint_command(&fields, OperationKind::Prepare, 0, payload)
+            let inline_command = mint_command(&fields, OperationKind::Prepare, 0, payload.clone())
                 .map_err(|e| fault(e.to_string()))?;
             let chunked = inline_command
                 .to_canonical_bytes()
@@ -719,27 +781,35 @@ impl RemoteDispatch for ProtocolDriver {
             // One minted operation through the recorded-receipt layer:
             // a recorded receipt returns verbatim, an unreceipted
             // record travels the wire — the resume rule every prepare
-            // leg shares.
-            let mut issue =
-                |op: ExecutorOperation| -> Result<Option<ExecutorReceiptV1>, RemoteDispatchError> {
-                    // Only this leg's own record — the full-ledger
-                    // read would re-fetch every leg's ~1 MiB body per
-                    // leg, quadratic on a many-chunked export.
-                    let recorded = remote_read(store, |tx| {
-                        tx.executor_operation(&request.request_id, &op.operation_id)
-                    })
-                    .map_err(|e| fault(e.to_string()))?;
-                    match recorded {
-                        Some(recorded) => match issue_or_replay(store, &mut *transport, &recorded)
+            // leg shares. The reply keeps the two apart: a replayed
+            // `unknown` is an unproven answer the leg may retry under
+            // a fresh op id, while a wire answer — `unknown` or not —
+            // is this pass's one attempt.
+            let mut issue = |op: ExecutorOperation| -> Result<LegReply, RemoteDispatchError> {
+                // Only this leg's own record — the full-ledger
+                // read would re-fetch every leg's ~1 MiB body per
+                // leg, quadratic on a many-chunked export.
+                let recorded = remote_read(store, |tx| {
+                    tx.executor_operation(&request.request_id, &op.operation_id)
+                })
+                .map_err(|e| fault(e.to_string()))?;
+                match recorded {
+                    Some(recorded) => {
+                        let replayed = recorded.receipt_body.is_some();
+                        match issue_or_replay(store, &mut *transport, &recorded)
                             .map_err(|e| fault(e.to_string()))?
                         {
-                            Answer::Receipt(r) => Ok(Some(*r)),
-                            Answer::Fault => Ok(None),
-                        },
-                        None => record_and_issue(store, &mut *transport, op)
-                            .map_err(|e| fault(e.to_string())),
+                            Answer::Receipt(r) if replayed => Ok(LegReply::Replayed(*r)),
+                            Answer::Receipt(r) => Ok(LegReply::Issued(Some(*r))),
+                            Answer::Fault => Ok(LegReply::Issued(None)),
+                        }
                     }
-                };
+                    None => Ok(LegReply::Issued(
+                        record_and_issue(store, &mut *transport, op)
+                            .map_err(|e| fault(e.to_string()))?,
+                    )),
+                }
+            };
 
             let prepared_id = if chunked {
                 chunked_prepare(
@@ -752,14 +822,7 @@ impl RemoteDispatch for ProtocolDriver {
                     &mut issue,
                 )?
             } else {
-                let op = ExecutorOperation::new(&inline_command)
-                    .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
-                let receipt = match issue(op)? {
-                    Some(receipt) => receipt,
-                    None => {
-                        return Err(fault("prepare answer could not be delivered".into()));
-                    }
-                };
+                let receipt = issue_prepare_leg(&fields, 0, 1, payload, &mut issue)?;
                 let status = receipt
                     .result
                     .get("status")

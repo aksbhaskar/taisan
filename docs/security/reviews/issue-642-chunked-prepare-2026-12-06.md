@@ -63,8 +63,10 @@
   redeclare/rechunk resume at the journaled offset (`pending` +
   `next_offset`); a different digest at an occupied offset is
   `conflicting_replay`. Recorded ops replay their durable receipt
-  byte-for-byte, so a re-issued leg never re-runs an effect the
-  receipt already answered.
+  byte-for-byte — except a recorded `unknown`, which is unproven:
+  the leg re-mints under a fresh op id instead of accepting the
+  recorded answer as replay-complete, so a faulted leg never
+  wedges the request on a verbatim `unknown`.
 - **Reclamation follows the verdict, not the error class.**
   `retire_on_refusal`
   (`crates/workloop-executor/src/service.rs`) removes the staging
@@ -72,12 +74,16 @@
   sender's sequence, so no honest replay can still consume the
   prefix. `pending` (resumable position) and `unknown` (retryable
   store fault or corrupt journal — including `runner.stage`'s
-  `unavailable` IO failures, which `stage_and_commit` now maps to
+  `unavailable` IO failures, which `stage_and_commit` maps to
   `unknown`, never a tombstoning `refused`) keep the journaled
-  bytes: a re-issued op retries against the same staging, and a
-  lost-receipt gap cannot strand the coordinator. Only the staging
-  dir is retired — the completed set belongs to the manifest that
-  finalized it and may still back a kept `unknown` retry.
+  bytes. A recorded `unknown` receipt is unproven, not
+  replay-complete: the coordinator's retry series re-mints the leg
+  under a fresh op id (`leg + k·N` ordinals — the same
+  mint-per-attempt rule `remote_verify`'s `op_counts` gives the
+  single-leg path), and the kept bytes let the re-run commit under
+  the same manifest. Only the staging dir is retired — the
+  completed set belongs to the manifest that finalized it and may
+  still back a kept `unknown` retry.
 - **The op ledger replays in issue order.**
   `crates/workloop-store/src/sqlite.rs`
   `executor_operations_for_request` orders by `rowid`: the record
@@ -103,6 +109,7 @@
 | `runner.stage` `unavailable` IO faults mapped to terminal `refused`, tombstoning a fully-uploaded request and triggering the transfer drop (round-3 verdict) | Resolved in-change — `unavailable` maps to `unknown`/`unavailable`; genuine refusals keep typed reasons | `crates/workloop-executor/src/service.rs` `stage_and_commit` |
 | Retryable-fault test chmodded staging without a root gate (round-3 verdict) | Resolved in-change — `geteuid() == 0` early-return, matching `supervisor_contract.rs` | `crates/workloop-executor/tests/contract.rs` |
 | Review record cited bare file names (round-3 verdict) | Resolved in-change — crate-relative paths throughout | this document |
+| Recorded `unknown` receipts replayed verbatim — the kept transfer bytes were never committed outside the test, and this record's "a re-issued op retries" claim overstated the mechanism (round-4 verdict) | Resolved in-change — a recorded `unknown` re-mints the leg at the next ordinal of its per-leg retry series (`issue_prepare_leg`), inline and chunked alike | `crates/workloop-exec/src/remote_driver.rs` `issue_prepare_leg` |
 | Missing per-change security-review record for a required-tier diff | Resolved by this document | `docs/security/reviews/` |
 
 ## Residual risk

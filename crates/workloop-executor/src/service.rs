@@ -1146,11 +1146,11 @@ impl ExecutorService {
                             // staged bodies, or a refused finalize can
                             // never resume into a different outcome.
                             // `unknown` keeps the finalized directory:
-                            // a recorded receipt replays verbatim, but
-                            // when the receipt itself failed to record
-                            // a re-issued op re-runs the finalize, and
-                            // the kept directory lets that commit
-                            // complete under the same manifest.
+                            // a recorded `unknown` receipt is unproven,
+                            // so the coordinator retries the leg under
+                            // a fresh op id, and the kept directory
+                            // lets that re-run commit the finalize
+                            // under the same manifest.
                             if result.get("status").and_then(|v| v.as_str()) != Some("unknown") {
                                 self.drop_transfer(&manifest.transfer_id);
                             }
