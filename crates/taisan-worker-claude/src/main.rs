@@ -277,7 +277,8 @@ fn cmd_describe(cfg: &Config) -> i32 {
 fn has_non_empty_line(buf: &[u8]) -> bool {
     let mut lines = buf.split(|b| *b == b'\n');
     lines.next_back(); // drop the unterminated trailing segment
-    lines.any(|l| l.iter().any(|c| !c.is_ascii_whitespace()))
+    // Match the final version extraction's lossy UTF-8 and trim semantics.
+    lines.any(|l| !String::from_utf8_lossy(l).trim().is_empty())
 }
 
 /// The bounded version probe. Spawn may fail (binary missing);
@@ -2322,5 +2323,9 @@ mod tests {
         // Whitespace-only lines are blank.
         assert!(!has_non_empty_line(b"  \n\t\n"));
         assert!(has_non_empty_line(b"  \n\t\nclaude 3.1\n"));
+        // Unicode whitespace must be blank in both collection and parsing.
+        assert!(!has_non_empty_line("\u{00a0}\n\u{3000}\n".as_bytes()));
+        assert!(!has_non_empty_line("\u{00a0}\nclaude 3.1".as_bytes()));
+        assert!(has_non_empty_line("\u{00a0}\nclaude 3.1\n".as_bytes()));
     }
 }

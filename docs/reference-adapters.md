@@ -282,10 +282,11 @@ session handle.
 
 The runtime credential is resolved **by reference** and staged at the
 sandbox `/taisan/runtime-auth` mount (or the path given by
-`--runtime-auth` in uncontained launches). The shim reads the file and
-sets it as the runtime child's `ANTHROPIC_API_KEY` — on that child's
-environment only. It is never set on the shim's own process, so the
-shim-run verification commands and the report/log never observe it.
+`--runtime-auth` in uncontained launches). The shim reads the file and passes the credential to the selected
+runtime adapter. The Claude adapter maps it to the runtime child's
+`ANTHROPIC_API_KEY` — on that child's environment only. It is never
+set on the shim's own process, so the shim-run verification commands
+and the report/log never observe it.
 `GH_TOKEN`/`GITHUB_TOKEN` are stripped from the child's environment
 entirely: the Worker has no GitHub mutation authority, no inherited
 credential helper, and no publication credential by construction.

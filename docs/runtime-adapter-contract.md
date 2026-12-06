@@ -21,7 +21,7 @@ bindings to the *Worker*; the Worker adapter delivers them to the
 | Shim owns (runtime-neutral) | Adapter owns (per runtime) |
 | --- | --- |
 | Request file read, closed-schema parse, digest verification | Translating the bound request into the runtime's argv tail (`launch_argv`) |
-| The prompt: the task→text translation including the `taisan-result` block contract and the `produce-commit` helper spelling | Receiving the prompt bytes — delivery is fixed: on the child's stdin, never on argv (bound-legal requests exceed the OS per-argument limit, and argv is visible in process listings) |
+| The prompt: task→text translation including the `taisan-result` block contract and the `produce-commit` helper spelling; delivery on the child's stdin, never on argv (bound-legal requests exceed the OS per-argument limit, and argv is visible in process listings) | Selecting launch arguments for a runtime that accepts the prompt on stdin; the runtime process receives the bytes, not the adapter trait |
 | Workspace cwd, `runtime.log` (bounded), the deadline and process-group kill | Mapping the staged credential and provider contract onto the child's environment (`environment`) |
 | `provider-config` mount validation (`taisan.worker.bindings/1`), the staged `runtime-auth` file read | Which env names carry the credential (`credential_env_names`) — stripped from every verification command's environment |
 | The declared verification argv, run by the shim itself after the runtime exits | Naming the default executable (`default_runtime`), the version probe argv (`version_args`), and the product label (`product`) |
