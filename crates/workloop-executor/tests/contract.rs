@@ -3744,7 +3744,8 @@ fn a_chunked_prepare_stages_the_inline_layout() {
 /// A replayed declare and a replayed chunk are the contract's resume:
 /// byte-identical content answers `pending` at the journaled offset,
 /// a different digest at an occupied offset refuses
-/// `conflicting_replay`.
+/// `conflicting_replay` — and the terminal refusal retires the staged
+/// prefix, which no honest sequence can still resume.
 #[test]
 fn a_chunked_transfer_replays_and_conflicts_by_the_contract() {
     let fx = fixture("chunked-replay");
@@ -3783,16 +3784,22 @@ fn a_chunked_transfer_replays_and_conflicts_by_the_contract() {
     let receipt = send_chunk(&fx.service, "op-chunk-2", &other, &alt, &config);
     assert_eq!(receipt.result["status"], "refused");
     assert_eq!(receipt.result["reason"], "conflicting_replay");
-    // A gap answers `pending` at the journaled offset — the sender's
-    // resume position, not an error.
+    // The terminal refusal retires the staging — the recorded verdict
+    // ends the sender's sequence and the journaled prefix cannot be
+    // resumed by it. A further op finds no declared session.
+    assert!(
+        !fx._dir
+            .join("state/transfers/staging/tr-in-replay")
+            .exists()
+    );
     let (third, third_body) =
         workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &body)
             .into_iter()
             .nth(2)
             .expect("third chunk");
     let receipt = send_chunk(&fx.service, "op-chunk-3", &third, third_body, &config);
-    assert_eq!(receipt.result["status"], "pending");
-    assert_eq!(receipt.result["next_offset"].as_u64().unwrap(), first.bytes);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
 }
 
 /// A chunk naming an undeclared transfer, a manifest naming another
@@ -3871,7 +3878,8 @@ fn a_chunked_finalize_is_pending_until_every_byte_verifies() {
     assert!(fx.state.request(REQUEST_ID).expect("read").is_none());
 
     // A chunk body the declared digest does not cover refuses — the
-    // journaled offset never advances for it.
+    // journaled offset never advances for it, and the terminal verdict
+    // retires the staging.
     let (chunk, _) = workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &input)
         .into_iter()
         .next()
@@ -3880,6 +3888,11 @@ fn a_chunked_finalize_is_pending_until_every_byte_verifies() {
     let receipt = send_chunk(&fx.service, "op-chunk-tampered", &chunk, &tampered, &config);
     assert_eq!(receipt.result["status"], "refused");
     assert_eq!(receipt.result["reason"], "input_invalid");
+    assert!(
+        !fx._dir
+            .join("state/transfers/staging/tr-in-incomplete")
+            .exists()
+    );
 }
 
 /// The recorded-op replay covers the chunked sequence end to end:

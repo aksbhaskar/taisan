@@ -1110,7 +1110,11 @@ impl ExecutorService {
                     | Ok(ChunkOutcome::Replayed { next_offset }) => {
                         Self::transfer_pending(&chunk.transfer_id, next_offset)
                     }
-                    Err(e) => self.transfer_result(&manifest, e),
+                    Err(e) => {
+                        let result = self.transfer_result(&manifest, e);
+                        self.retire_on_refusal(&manifest.transfer_id, &result);
+                        result
+                    }
                 }
             }
             "finalize" => {
@@ -1151,20 +1155,7 @@ impl ExecutorService {
                     },
                     Err(e) => {
                         let result = self.transfer_result(&manifest, e);
-                        // Only a terminal `refused` verdict retires
-                        // the staged bytes. `pending` names a
-                        // resumable position and `unknown` — a
-                        // retryable store fault or a corrupt
-                        // journal — keeps the journaled staging so
-                        // a re-issued finalize retries against the
-                        // same bytes; dropping here would strand
-                        // the coordinator with nothing to resume.
-                        if !matches!(
-                            result.get("status").and_then(|v| v.as_str()),
-                            Some("pending") | Some("unknown")
-                        ) {
-                            self.drop_transfer(&manifest.transfer_id);
-                        }
+                        self.retire_on_refusal(&manifest.transfer_id, &result);
                         result
                     }
                 }
@@ -1379,6 +1370,19 @@ impl ExecutorService {
     fn drop_transfer(&self, transfer_id: &str) {
         let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
         let _ = std::fs::remove_dir_all(self.transfers.complete_dir(transfer_id));
+    }
+
+    /// A `refused` transfer verdict retires the staged bytes: the
+    /// refusal is the recorded terminal answer for the sender's
+    /// sequence, so the journaled staging can no longer be resumed by
+    /// it. `pending` names a resumable position and `unknown` keeps
+    /// the bytes — a re-issued op retries against them. Only the
+    /// staging dir goes: the completed set belongs to the manifest
+    /// that finalized it and may still back a kept `unknown` retry.
+    fn retire_on_refusal(&self, transfer_id: &str, result: &serde_json::Value) {
+        if result.get("status").and_then(|v| v.as_str()) == Some("refused") {
+            let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
+        }
     }
 
     // -----------------------------------------------------------------
