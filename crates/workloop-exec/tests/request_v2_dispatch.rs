@@ -7460,19 +7460,24 @@ fn a_non_terminal_report_keeps_the_reconciliation_park() {
 /// A `failure` report whose writer's produce evidence already landed
 /// never fails the Execution: the produce lane owns its outcome — a
 /// `limit_reached` writer can still have committed a publishable head
-/// (v0.3 §6.4), so the report stays evidence while the publish chain
-/// runs.
+/// (v0.3 §6.4). The gate keys on the recorded artifact digests, not
+/// the wait reason: even with the reason pinned to the gate's
+/// `reconciliation` precondition, the landed `Present` holds the
+/// report as evidence — no settle is attempted and no outbox
+/// deferral is recorded while the pending host write still owns the
+/// stage.
 #[test]
 fn a_terminal_report_never_fails_a_writer_whose_produce_landed() {
     let store = SqliteStore::in_memory(1).unwrap();
     let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
     cfg.lanes = LanePolicy {
         invariant_check: false,
         code_review: false,
     };
     let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-produced", vec![], vec![], &cfg);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
-    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+    park_waiting(&store, &e);
     authorize_push(&store);
     record_artifact_fact(
         &store,
@@ -7483,12 +7488,16 @@ fn a_terminal_report_never_fails_a_writer_whose_produce_landed() {
         },
         NOW,
     );
-    let exec = execution(&store, &e);
-    assert_eq!(
-        exec.waiting_reason,
-        Some(WaitingReason::HostWrite),
-        "the landed produce advanced the publish chain: {exec:?}"
-    );
+    let pending = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the landed produce recorded a push_ref intent");
+    assert_eq!(pending.status, HostActionStatus::Pending);
+    // Pin the gate's wait-reason precondition so the digest check —
+    // not the reason ordering — is what holds the report back.
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
 
     record_worker_report(
         &store,
@@ -7501,15 +7510,23 @@ fn a_terminal_report_never_fails_a_writer_whose_produce_landed() {
     );
 
     let exec = execution(&store, &e);
-    assert_ne!(
+    assert_eq!(
         exec.state,
-        ExecutionState::Failed,
+        ExecutionState::Waiting,
         "produce evidence keeps the publish lane's ownership: {exec:?}"
     );
     assert_eq!(
         exec.waiting_reason,
-        Some(WaitingReason::HostWrite),
-        "the outstanding stage effect still owns the wait: {exec:?}"
+        Some(WaitingReason::Reconciliation),
+        "the pinned reason stands — the report changed nothing: {exec:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e),
+        "the digest guard skipped the settle before the outbox deferral ran"
     );
 }
 

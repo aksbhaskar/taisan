@@ -1871,16 +1871,21 @@ fn fence_corrupt_collection(
 /// identical fact and `emit_remote_report`'s dedup replays it
 /// silently. A report member the sealed row declares is evidence in
 /// its own right: its bytes re-derive from the recorded `collect`
-/// receipt's verbatim items and re-verify against the entry's
-/// content digest, then classify under the request's recorded
-/// binding exactly as `collect_items` classifies a `Collected`
-/// row's — a worker's `failed`/`unavailable` report records its own
-/// class instead of the collection's invalid reason lumped over it
-/// (#641). A `collection_incomplete` row that carried no report
-/// member is `Absent`; a member whose bytes cannot be re-derived —
-/// no recorded receipt, a decoded body that fails the sealed digest —
-/// keeps the collection's closed reason. An invalid collection is
-/// never acknowledged and never produces `Present` evidence
+/// receipt's verbatim items, re-verify against the entry's content
+/// digest, and must be what `collect_remote` actually retained — the
+/// catalogue row for the bounded prefix's content id marks the member
+/// evidence, so a reason sealed before any item read
+/// (`limit_exceeded`) keeps its closed class instead of classifying
+/// refused wire bytes — then classify under the request's recorded
+/// binding exactly as `collect_items` classifies a `Collected` row's —
+/// a worker's `failed`/`unavailable` report records its own class
+/// instead of the collection's invalid reason lumped over it (#641).
+/// A `collection_incomplete` row that carried no report member is
+/// `Absent`; a member whose bytes cannot be re-derived or were never
+/// retained — no recorded receipt, a decoded body that fails the
+/// sealed digest, no `present` catalogue row — keeps the collection's
+/// closed reason. An invalid collection is never acknowledged and
+/// never produces `Present` evidence
 /// (`ExecutorCollectionState::Invalid`, contract §6).
 #[allow(clippy::too_many_arguments)]
 fn emit_terminal_collection_report(
@@ -1912,38 +1917,66 @@ fn emit_terminal_collection_report(
         .invalid_reason
         .clone()
         .unwrap_or_else(|| "collection_invalid".to_string());
-    // One collection member's bytes re-derived from the recorded
-    // receipt — returned only when the decoded body re-verifies
-    // against the sealed entry's declared digest, so the derived
-    // classification can never ride bytes the row did not declare.
-    let member_bytes = |member: &str| -> Option<Vec<u8>> {
-        let entry = record
+    // One collection member's retained evidence re-derived from the
+    // recorded receipt — returned only when the decoded body
+    // re-verifies against the sealed entry's declared digest AND the
+    // bounded prefix the fact would reference is what `collect_remote`
+    // actually retained in the catalogue. A reason the collection
+    // sealed before any item body was read (`limit_exceeded`) retained
+    // nothing, so the receipt's bytes are refused wire data — never a
+    // classifiable claim, and a `body_id` that was never registered
+    // would dangle as reclaimed evidence for every downstream read.
+    let catalog = store.body_catalog();
+    let member_bytes = |member: &str,
+                        bound: u64|
+     -> Result<Option<(Vec<u8>, WorkerReportEvidence)>, ExecError> {
+        let Some(entry) = record
             .entries
             .iter()
-            .find(|e| canonical_item_id(&e.item_id) == member)?;
-        let item = receipt?.result.get("items")?.as_array()?.iter().find(|i| {
-            i.get("item_id")
-                .and_then(|v| v.as_str())
-                .map(canonical_item_id)
-                == Some(member)
-        })?;
-        let body = base64_decode(item.get("data_b64")?.as_str()?).ok()?;
-        (body.len() as u64 == entry.bytes && item_content_digest(&body) == entry.content_digest)
-            .then_some(body)
+            .find(|e| canonical_item_id(&e.item_id) == member)
+        else {
+            return Ok(None);
+        };
+        let Some(body) = receipt
+            .and_then(|r| r.result.get("items"))
+            .and_then(|items| items.as_array())
+            .and_then(|items| {
+                items.iter().find(|i| {
+                    i.get("item_id")
+                        .and_then(|v| v.as_str())
+                        .map(canonical_item_id)
+                        == Some(member)
+                })
+            })
+            .and_then(|item| item.get("data_b64"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| base64_decode(s).ok())
+        else {
+            return Ok(None);
+        };
+        if body.len() as u64 != entry.bytes || item_content_digest(&body) != entry.content_digest {
+            return Ok(None);
+        }
+        // The retention shape `collect_remote` committed: the bounded
+        // prefix under its CAS content id, honestly flagged.
+        let kept = (bound as usize).min(body.len());
+        let evidence = WorkerReportEvidence {
+            body_id: crate::bodies::content_id(&body[..kept]),
+            bytes: kept as u64,
+            truncated: body.len() as u64 > bound,
+        };
+        let retained = catalog
+            .body_entry(&evidence.body_id)?
+            .is_some_and(|row| row.state == "present" && row.bytes == evidence.bytes);
+        Ok(retained.then_some((body, evidence)))
     };
     let report_entry = record
         .entries
         .iter()
         .find(|e| canonical_item_id(&e.item_id) == "report");
-    let evidence_of = |bytes: &[u8], bound: u64| WorkerReportEvidence {
-        // The retention shape `collect_remote` committed: the bounded
-        // prefix under its CAS content id, honestly flagged.
-        body_id: crate::bodies::content_id(&bytes[..(bound as usize).min(bytes.len())]),
-        bytes: (bound).min(bytes.len() as u64),
-        truncated: bytes.len() as u64 > bound,
-    };
-    let (classification, report_evidence) = match (report_entry, member_bytes("report")) {
-        (Some(_entry), Some(bytes)) => {
+    let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
+    let (classification, report_evidence) = match (report_entry, report_member) {
+        (Some(_entry), Some((bytes, evidence))) => {
             let classified = classify_report(
                 &bytes,
                 &ReportBinding {
@@ -1954,10 +1987,7 @@ fn emit_terminal_collection_report(
                 },
                 wire.budget.max_report_bytes,
             );
-            (
-                classified.classification,
-                Some(evidence_of(&bytes, wire.budget.max_report_bytes)),
-            )
+            (classified.classification, Some(evidence))
         }
         (Some(_entry), None) => (
             ReportClassification::Invalid {
@@ -1973,8 +2003,7 @@ fn emit_terminal_collection_report(
             None,
         ),
     };
-    let log_evidence =
-        member_bytes("log").map(|bytes| evidence_of(&bytes, wire.budget.max_log_bytes));
+    let log_evidence = member_bytes("log", wire.budget.max_log_bytes)?.map(|(_, e)| e);
     emit_remote_report(
         store,
         config,
