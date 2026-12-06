@@ -1141,14 +1141,28 @@ impl ExecutorService {
                             result
                         }
                         Err(result) => {
-                            self.drop_transfer(&manifest.transfer_id);
+                            // `staged_items` only yields `unknown`
+                            // — the same keep-the-directory rule as
+                            // the commit arm: a re-issued finalize
+                            // retries the materialization against
+                            // the kept bytes.
                             result
                         }
                     },
                     Err(e) => {
-                        let resumable = matches!(e, TransferError::Incomplete { .. });
                         let result = self.transfer_result(&manifest, e);
-                        if !resumable {
+                        // Only a terminal `refused` verdict retires
+                        // the staged bytes. `pending` names a
+                        // resumable position and `unknown` — a
+                        // retryable store fault or a corrupt
+                        // journal — keeps the journaled staging so
+                        // a re-issued finalize retries against the
+                        // same bytes; dropping here would strand
+                        // the coordinator with nothing to resume.
+                        if !matches!(
+                            result.get("status").and_then(|v| v.as_str()),
+                            Some("pending") | Some("unknown")
+                        ) {
                             self.drop_transfer(&manifest.transfer_id);
                         }
                         result

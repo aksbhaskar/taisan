@@ -1740,11 +1740,12 @@ impl Seeded {
 fn assert_terminal_shape(role: &InvocationRole, remote: bool, sig: &Signature, tag: &str) {
     let producing = matches!(role, InvocationRole::Coding | InvocationRole::Fix);
     if remote && producing {
-        // `ops` is the recorded op set (sorted) — the full five-phase
-        // op vocabulary must be present, in any serve order.
+        // `ops` is the recorded op sequence in issue order — the
+        // full five-phase vocabulary, served in the only order the
+        // protocol admits.
         assert_eq!(
             sig.ops,
-            ["acknowledge", "collect", "observe", "prepare", "start"],
+            ["prepare", "start", "observe", "collect", "acknowledge"],
             "{tag}: a producing remote run did not complete the op vocabulary: {sig:?}"
         );
         assert_eq!(sig.invocation, "Some(Done)", "{tag}: {sig:?}");

@@ -3913,3 +3913,68 @@ fn a_chunked_finalize_replays_through_the_recorded_receipt() {
     let again = send_finalize(&fx.service, "op-finalize-again", &manifest, &config);
     assert_eq!(again.result["status"], "prepared");
 }
+
+/// A retryable fault at finalize — the store cannot traverse its own
+/// staging — answers `unknown` and keeps the journaled bytes: a
+/// re-issued finalize must retry against the same staged copy, not
+/// find a dropped directory and wedge at `Incomplete`.
+#[test]
+#[cfg(unix)]
+fn a_chunked_finalize_keeps_staging_through_a_retryable_fault() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("chunked-fault-retry");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let input: Vec<u8> = b"retryable-fault-body".repeat(4);
+    let manifest = test_manifest(
+        "tr-in-fault",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-a", "input/a", &input),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (item_id, body) in [
+        ("request", request.as_slice()),
+        ("input-a", input.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+
+    // The staging directory becomes untraversable between the last
+    // chunk and the finalize — a retryable store fault, not a
+    // verdict on the staged bytes.
+    let staging = fx._dir.join("state/transfers/staging/tr-in-fault");
+    let saved = std::fs::metadata(&staging).expect("staging").permissions();
+    let mut locked = saved.clone();
+    locked.set_mode(0o000);
+    std::fs::set_permissions(&staging, locked).expect("lock staging");
+    let faulted = send_finalize(&fx.service, "op-finalize-1", &manifest, &config);
+    std::fs::set_permissions(&staging, saved).expect("restore staging");
+
+    assert_eq!(faulted.result["status"], "unknown");
+    assert!(
+        staging.is_dir(),
+        "an unknown finalize keeps the journaled staging"
+    );
+
+    // A fresh finalize op re-runs the faulted step and commits
+    // against the kept bytes — the only recovery path a coordinator
+    // has when the first receipt never recorded.
+    let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
+    assert_eq!(retried.result["status"], "prepared");
+}
