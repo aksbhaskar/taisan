@@ -17,6 +17,20 @@ operator-private locators, and owner-recorded runtime identities (the
 `actor-*` id quoted from store output below) remain verbatim as
 owner-run record data.
 
+## Tested revision and build identity
+
+| Field | Value |
+| --- | --- |
+| Tested candidate | `9e966bd` on `origin/main` (post-#637) — the deployed taisan dist was built on-host Dec 5 from a source snapshot whose sampled files are sha256-identical to that tree (`sqlite.rs`, `evidence.rs`, `channel.rs`, `isolation.rs`, `Cargo.toml`, `workloop-cli/src/main.rs`) |
+| Coordinator binary rev | `/opt/taisan/current/bin/taisan` sha256 `8ec2676eead02fa2118c223ad6d2ddb69dcb6b10899751a497f73fe931848bf6` (`current -> v0.4.0`, redeployed Dec 5 21:53 UTC) |
+| Endpoint binaries | `taisan-executor` sha256 `e6a8e79b92d821989a9f516df07a25bf6865a674c1164a39792baadf576ae2b9`, `taisan-verifier` `d635ecaf7c33732955ce94d9ad0e7c8273a72255dddbf3a71f7f50fa9bd94e33` — same tree/deploy |
+| Worker build | merged dist of the cw feature branches behind PRs #507/#509/#513 — 467-file dist tree digest `31965e1619c5c18a3c32637ca8f17853ca451f5da1596b05cb8544a7dbbae3f0` (sha256 over the sorted per-file sha256 list); managed entrypoint wrapper sha256 `117c278d97c00148b877f90665eecac2cd5d0e75e92bbf7bee95c23f89b7beb2` |
+| Worker runtime | pi seed-wrapper `/usr/local/bin/pi` sha256 `29e9837ecb350155b12e524984c6829d8ef6bd0903d3fb6f53948fdee375bc3b` → bundled pi CLI under `/usr/local`; `managed describe` declares `runtime:{product:"pi",version:"1.7.0"}` |
+| Config digests | `workloop.config.json` sha256 `5310154b9c8b06fb72a67faf4821ceb51cf1692c9085b82dc4be95b93362719c`; `worker-bindings.json` `7a769141c25d124af860bfa99840a557f6c7e1973b466559e24874ade893fccc`; `endpoint.toml` `650fe8fccaaad1de8a01b4038a0e01fd7f4b55e42bcd454c8a3db37c901d2266`; seed `models.json` `cf9b7cedc1165777520f9441593318c9cb5871a45a5fc4639062d0902cdfb469` |
+| Endpoint identity | endpoint_id `ep-taisan-vps-1`, installation `inst-taisan-vps-1`; store `installation_id store-6fd56751-d931-4af1-a4f8-1b6a2254c80c`, `store_epoch epoch-1869be2e-d198-4723-99f5-85aad3b478f9` |
+| Executed at (UTC) | 2026-12-05 – 2026-12-06 |
+| Authorization | owner-authorized Track B run for #636; live effects confined to the private acceptance repository (owner-only) |
+
 ## Phase 1 — current-state reconnaissance (2026-12-06)
 
 ### VPS component inventory
@@ -160,6 +174,41 @@ executed — the runbook §"Owner bootstrap" steps first:
    `adapter`/`pi_bin` extension members select the Pi adapter; describe probes
    the pi binary. Worker-repo PR #507 (private — owner-only).
 
+### Declared blockers — disposition (how each Phase-1 blocker actually resolved)
+
+The session-resolved list above covers newly surfaced failures; the six
+blockers declared in Phase 1 resolved as follows (all staged on-host this
+session, before the first successful dispatch):
+
+1. **cw#459 bindings-format refusal** → resolved *in the deployed worker
+   build*: the PR #507 branch switched the managed binding consumer's
+   accepted format from `taisan.worker.provider-config/1` to
+   `taisan.worker.bindings/1` (its `PROVIDER_CONFIG_FORMAT` constant —
+   verified on the branch). The live `worker-bindings.json` ships
+   `taisan.worker.bindings/1` with `adapter`/`pi_bin` extension members.
+   cw#459 remains open upstream as the general contract question; this
+   deployment is unblocked by the deployed dist, not by a taisan change.
+2. **Managed path opencode-hardcoded** → resolved by worker-repo PR #507
+   (item 4 above): bindings/1 extension members select the Pi adapter.
+3. **Pi runtime absent on host** → installed host-side Dec 6 ~04:16 under
+   `/usr/local`: seed-wrapper `/usr/local/bin/pi`, bundled runtime under
+   `/usr/local/pi-*`, seed catalog `/usr/local/pi-agent-seed` — all inside
+   the `/usr` system bind, so visible to the contained worker (also
+   resolves item 6's visibility half).
+4. **Credential env-name mismatch (`runtime_auth` vs
+   `${OPENCODE_API_KEY}`)** → resolved on the seed side, not the managed
+   path: the host seed `models.json` templates `${runtime_auth}` — the
+   contract `ctx.secrets` overlay key — so the staged credential reaches
+   the provider config verbatim (recorded in the wrapper's header
+   comment; the `${OPENCODE_API_KEY}`-keyed catalog was never deployed).
+5. **Egress allowlist** → live `endpoint.toml`
+   `worker_model_api_hosts` extended beyond `api.anthropic.com` to the
+   lane provider's API host (host name in the operator's record).
+6. **Seed catalog outside `SYSTEM_BINDS`** → resolved by placement (item
+   3): seed under `/usr/local` inside the `/usr` bind; the `/usr/local/bin/pi`
+   wrapper additionally seeds the per-dispatch agent dir (copy-never-
+   overwrites) before exec'ing the bundled CLI.
+
 ### Evidence — e-28 / inv-33 (coding, smoke#107 ACCPROBE-R6)
 
 - Collection items: `report.json` (success/completed), `runtime.log`,
@@ -200,16 +249,24 @@ instead of parking — possible coordinator-side follow-up issue.
 Runbook item "rui ingest — v0.4 store への rui sync 未実施" (G3) —
 executed this session. **Result: FAIL — a contract-strictness divergence
 between the producer and rui 0.1.0's wire validator, recorded verbatim
-below.** Nothing was committed to the rui index and no logical writes were
-issued against the coordinator store — every command ran a read-path query.
-The store is still opened read-write by `SqliteStore::open` (whose `init`
-runs `PRAGMA journal_mode=WAL`), so `-wal`/`-shm` sidecars and journal-mode
-stamps are possible filesystem effects of the open itself:
-`workloop.db-wal`/`-shm` are present on the host post-run, owned
-`taisan:taisan` like the store (whether this run created or merely updated
-them is not distinguishable — coordinator ops share the same open path).
-Running all probes as the `taisan` user keeps any such sidecar
-owner-consistent with the store.
+below.** Nothing was committed to the rui index, and every command ran a
+read-path *query* — but the store open itself is **not** write-free, so
+"untouched" is not claimable. `SqliteStore::open` runs `init` on every
+open (`crates/workloop-store/src/sqlite.rs`), which issues real writes:
+an unconditional `PRAGMA journal_mode=WAL` and an unconditional
+`INSERT OR REPLACE INTO store_meta ('configured_capacity', …)` on every
+open, plus `INSERT OR IGNORE` for `store_id`/`history_epoch`/
+`capacity_slots` and a `DELETE` of overflow `capacity_slots` (idempotent
+or content no-ops on an already-initialized store, but the `REPLACE`
+still dirties a page each open — dirty WAL frames that later checkpoint
+into `workloop.db`). No *domain* writes occur — no entity/link/seq rows
+change, and the exported snapshot content is unaffected — but WAL side
+effects are real writes to the shared live store, not merely sidecar
+files: `workloop.db-wal`/`-shm` are present on the host post-run, owned
+`taisan:taisan` like the store (whether this run created or merely
+updated them is not distinguishable — coordinator ops share the same
+open path). Running all probes as the `taisan` user keeps any such
+sidecar owner-consistent with the store.
 
 ### Binary surface
 
