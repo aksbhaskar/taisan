@@ -98,8 +98,11 @@
   Run budget until its own `timeout_seconds`; `cwctl cancel` is
   attempted best-effort.
 - `gcloud` auth relies on `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`;
-  tool versions lacking it need the `CLOUDSDK_CONFIG` fallback
-  (recorded in `docs/cloud-review-shim.md` and the invariants ledger).
+  tool versions lacking it need the `CLOUDSDK_CONFIG` fallback —
+  reachable via the opt-in `cloud_review.cloudsdk_config` bindings
+  member naming a bound pre-activated config dir (ambient values stay
+  deny-listed; recorded in `docs/cloud-review-shim.md` and the
+  invariants ledger).
 - The shim is the Worker — per AGENTS "Out of scope", code running
   inside the Worker beyond containment's bounds is not defended
   against; egress is the endpoint's CONNECT proxy allowlist.

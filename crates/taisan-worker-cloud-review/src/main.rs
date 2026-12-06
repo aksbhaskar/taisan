@@ -399,9 +399,10 @@ fn run_delegate(
     match outcome {
         Ok(out) if out.timed_out => {
             // The delegate may have written its report in the kill
-            // window — only synthesize the deadline report when the
-            // slot is genuinely empty, and never overwrite one.
-            if !out_dir.join("report.json").is_file() {
+            // window — only synthesize the deadline report when no
+            // complete report/2 body landed (a torn write is not a
+            // report), and never overwrite a finished one.
+            if !delegate_report_present(out_dir, request) {
                 let mut log = report::RuntimeLog::new();
                 log.note("delegate exceeded the request deadline; killed");
                 let desc = log.finish(out_dir, request.budget.max_log_bytes).ok();
@@ -417,6 +418,29 @@ fn run_delegate(
 // ----------------------------------------------------------------------
 // shared helpers
 // ----------------------------------------------------------------------
+
+/// `true` when `out/report.json` holds a complete `report/2` body the
+/// delegate finished writing — classified against this request's
+/// binding so a torn kill-window write or an envelope answering a
+/// different invocation is not a report and must not suppress
+/// deadline synthesis.
+fn delegate_report_present(out_dir: &Path, request: &WorkerRequestV2) -> bool {
+    let Ok(bytes) = read_bounded(
+        &out_dir.join("report.json"),
+        request.budget.max_report_bytes,
+    ) else {
+        return false;
+    };
+    let binding = workloop_core::worker_v2::ReportBinding {
+        request_id: &request.request_id,
+        invocation_id: &request.invocation_id,
+        request_digest: &request.request_digest,
+        role: request.role.clone(),
+    };
+    workloop_core::worker_v2::classify_report(&bytes, &binding, request.budget.max_report_bytes)
+        .report
+        .is_some()
+}
 
 pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     // Worker- and child-writable paths are read under the repo's
@@ -791,5 +815,27 @@ mod tests {
         // a spent deadline yields now, never a negative duration
         let d = request_deadline(1, 3600, started).unwrap();
         assert!(d <= Instant::now());
+    }
+
+    #[test]
+    fn torn_delegate_report_is_not_a_report() {
+        let tmp = env::temp_dir().join(format!("cr-test5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let out = tmp.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let req = WorkerRequestV2::parse(&request_json("coding", coding_task())).unwrap();
+        assert!(!delegate_report_present(&out, &req));
+        // A torn kill-window write is not a report — deadline
+        // synthesis must not be suppressed by mere file existence.
+        fs::write(
+            out.join("report.json"),
+            b"{\"format_version\":\"taisan.worker.rep",
+        )
+        .unwrap();
+        assert!(!delegate_report_present(&out, &req));
+        // A complete, well-bound report/2 body stands.
+        report::write_typed(&req, &out, "failed", "unsupported_role", None).unwrap();
+        assert!(delegate_report_present(&out, &req));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

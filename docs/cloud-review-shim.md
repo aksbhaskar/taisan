@@ -193,7 +193,10 @@ worker_model_api_hosts = [
 `results_uri` (plus `model_provider`/`model_id` for non-`fixture`
 adapters). `transport` defaults to `gcloud`; with `transport`:
 `"fake"` the optional `fake_root` key is forwarded to cwctl as
-`CWCTL_CLOUD_FAKE_ROOT` (dry runs only — see below).
+`CWCTL_CLOUD_FAKE_ROOT` (dry runs only — see below). The optional
+`cloudsdk_config` key names a bound, pre-activated gcloud config dir
+and is forwarded as `CLOUDSDK_CONFIG` for builds lacking
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` (see below).
 
 `/home/taisan/secrets/cloud-review.env` (staged by the credential
 provider to `/taisan/runtime-auth`, mode 0600, ≤ 4096 bytes):
@@ -208,13 +211,15 @@ pre-staged SA key file (add its path as a `--bind` hint so the mount
 plan binds it). The shim writes the inline JSON to a mode-0600 scratch
 file and sets `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` only on `cwctl`'s
 environment; `GH_TOKEN` reaches only `gh`/`coding-worker` children; the
-delegate child receives neither (INV-001). `gcloud` builds lacking the
-`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` flag need the
-`CLOUDSDK_CONFIG`-based fallback — point `CLOUDSDK_CONFIG` at a scratch
-config dir inside the shim's own temp tree so the credential lookup
-still lands on the staged key, never on ambient operator config (the
-env sweep strips ambient `CLOUDSDK*` names before `cwctl` runs, so the
-fallback can only observe what the shim itself staged).
+delegate child receives neither (INV-001). `gcloud` builds lacking
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` need the `CLOUDSDK_CONFIG`
+fallback instead: stage a **pre-activated** gcloud config dir (one
+`gcloud auth activate-service-account` was run into on the operator
+side), bind it into the sandbox via `--bind`, and name it in the
+optional `cloud_review.cloudsdk_config` bindings member — the shim
+then sets `CLOUDSDK_CONFIG` on `cwctl`'s environment. Ambient
+`CLOUDSDK*` names stay deny-listed, so the fallback can only observe
+the explicitly configured directory, never operator config.
 
 `repo_checkout: true` additionally needs the `CW_REVIEW_GH_*` mint trio
 or a **pre-staged GH_TOKEN secret version** on the Cloud Run job's

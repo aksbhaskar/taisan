@@ -130,6 +130,10 @@ pub struct CloudConfig {
     /// Scratch root for the `fake` cloud transport (dry runs only) —
     /// forwarded to cwctl as `CWCTL_CLOUD_FAKE_ROOT`.
     pub fake_root: Option<String>,
+    /// Operator-staged gcloud config dir for builds lacking
+    /// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` — forwarded to cwctl
+    /// as `CLOUDSDK_CONFIG`; ambient values stay deny-listed.
+    pub cloudsdk_config: Option<String>,
     pub judge: Option<Value>,
 }
 
@@ -228,6 +232,7 @@ pub fn load_cloud_config(path: &Path) -> Result<Option<CloudConfig>, String> {
             .unwrap_or(false),
         transport: field("transport", false)?.unwrap_or_else(|| "gcloud".into()),
         fake_root: field("fake_root", false)?,
+        cloudsdk_config: field("cloudsdk_config", false)?,
         judge,
     }))
 }
@@ -297,6 +302,9 @@ fn cwctl_env(
     env.push(("CWCTL_CLOUD_TRANSPORT".into(), cc.transport.clone()));
     if let Some(root) = &cc.fake_root {
         env.push(("CWCTL_CLOUD_FAKE_ROOT".into(), root.clone()));
+    }
+    if let Some(dir) = &cc.cloudsdk_config {
+        env.push(("CLOUDSDK_CONFIG".into(), dir.clone()));
     }
     if let Some(p) = key_file {
         env.push((
@@ -455,6 +463,22 @@ fn review_inner(
             "target_revision is absent — the bound base-branch revision cannot be proven",
         ));
     };
+    // All three pinned objects land in `git diff` argv — shape-check
+    // them to the 40-lowercase-hex contract before any use; a non-SHA
+    // `base` like `--output=…` would be parsed as a flag.
+    for (name, sha) in [
+        ("target.base", &target.base),
+        ("target.head", &target.head),
+        ("target_revision", &target_revision),
+    ] {
+        if !is_sha40(sha) {
+            return Err(LaneFail::new(
+                "failed",
+                "invalid_request",
+                format!("{name} is not a 40-hex object id"),
+            ));
+        }
+    }
 
     // --- the sealed review source ------------------------------------------
     // R78/WS-24: review input is supervisor-materialized, never fetched.
@@ -1132,6 +1156,14 @@ fn parse_name_status_z(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
         out.push((path, status));
     }
     Ok(out)
+}
+
+/// `DiffTarget` objects are documented 40-lowercase-hex — check the
+/// shape before any argv use.
+fn is_sha40(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The GitHub-status spelling the capture schema carries, from the
@@ -1960,10 +1992,21 @@ mod tests {
         );
 
         cloud = full_cloud();
-        fs::write(&bp, bindings(cloud).to_string()).unwrap();
+        fs::write(&bp, bindings(cloud.clone()).to_string()).unwrap();
         let cc = load_cloud_config(&bp).unwrap().unwrap();
         let cw = cwctl_env(&creds, &cfg, &cc, None);
         assert!(!cw.iter().any(|(k, _)| k == "CWCTL_CLOUD_FAKE_ROOT"));
+        assert!(!cw.iter().any(|(k, _)| k == "CLOUDSDK_CONFIG"));
+
+        // The opt-in config dir reaches cwctl only through the member.
+        cloud["cloudsdk_config"] = serde_json::json!("/gcloud-config");
+        fs::write(&bp, bindings(cloud).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let cw = cwctl_env(&creds, &cfg, &cc, None);
+        assert_eq!(
+            cw.iter().find(|(k, _)| k == "CLOUDSDK_CONFIG"),
+            Some(&("CLOUDSDK_CONFIG".into(), "/gcloud-config".into()))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2064,6 +2107,7 @@ mod tests {
             repo_checkout: false,
             transport: "gcloud".into(),
             fake_root: None,
+            cloudsdk_config: None,
             judge: Some(json!({"verdict_reserve_seconds": 24})),
         };
         // build a minimal parsed request to borrow budget fields
@@ -2166,6 +2210,16 @@ mod tests {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(iso_utc(951_827_999), "2000-02-29T12:39:59Z");
+    }
+
+    #[test]
+    fn non_sha_diff_objects_are_refused() {
+        assert!(is_sha40("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_sha40("--output=/tmp/x"));
+        assert!(!is_sha40("--no-index"));
+        assert!(!is_sha40(&"a".repeat(39)));
+        assert!(!is_sha40(&"A".repeat(40)));
+        assert!(!is_sha40("HEAD"));
     }
 
     #[test]
