@@ -180,7 +180,9 @@ worker_model_api_hosts = [
 `cloud_review` is an adapter-owned extension member; required keys are
 `adapter`, `gcp_project`, `region`, `job_name`, `bundle_uri`,
 `results_uri` (plus `model_provider`/`model_id` for non-`fixture`
-adapters). `transport` defaults to `gcloud`.
+adapters). `transport` defaults to `gcloud`; with `transport`:
+`"fake"` the optional `fake_root` key is forwarded to cwctl as
+`CWCTL_CLOUD_FAKE_ROOT` (dry runs only — see below).
 
 `/home/taisan/secrets/cloud-review.env` (staged by the credential
 provider to `/taisan/runtime-auth`, mode 0600, ≤ 4096 bytes):
@@ -228,7 +230,11 @@ cargo test -p taisan-worker-cloud-review
 ```
 
 Unit tests use synthetic requests and fixture delegates — no real GCP.
-A full-lane dry run is possible on a workstation with
-`CWCTL_CLOUD_TRANSPORT=fake` + `CWCTL_CLOUD_FAKE_ROOT` and stub `gh`/
-`coding-worker` shims on PATH; production requires the real tool set
-and the egress hosts above.
+A full-lane dry run is possible on a workstation by setting the
+bindings member `"transport": "fake"` + `"fake_root": "<dir>"` in
+`cloud_review` and putting stub `gh`/`coding-worker` shims on PATH —
+ambient env vars never reach the cwctl child (`CWCTL_CLOUD_*` names
+are deny-listed and `CWCTL_CLOUD_TRANSPORT` is always set from the
+bindings member), so the transport selection is configuration, not
+environment. Production requires the real tool set and the egress
+hosts above.

@@ -81,16 +81,20 @@ impl LaneFail {
     }
 }
 
-/// A failed `cwctl` invocation defaults to provider-unavailable; a
-/// timed-out call maps to the deadline class. Callers that can
-/// classify further (submit refusals) match on the outcome directly.
-impl From<procutil::Outcome> for LaneFail {
-    fn from(o: procutil::Outcome) -> Self {
-        if o.timed_out {
-            Self::deadline("cwctl call hit its bound")
+/// Classify a failed `cwctl` outcome against the request deadline.
+/// The call's wall clock was capped at `min(tool bound, remaining
+/// deadline)`, so `timed_out` is `deadline_reached` only when the
+/// request budget is actually spent — a spent *call* bound is the
+/// provider being slow (same rule `tool()` applies to other tools).
+fn cwctl_fail(out: procutil::Outcome, deadline: Option<Instant>, name: &str) -> LaneFail {
+    if out.timed_out {
+        if remaining(deadline).is_zero() {
+            LaneFail::deadline(format!("{name} hit the request deadline"))
         } else {
-            Self::unavailable(format!("cwctl failed: {}", o.status_text()))
+            LaneFail::unavailable(format!("{name} exceeded its bound"))
         }
+    } else {
+        LaneFail::unavailable(format!("{name} failed: {}", out.status_text()))
     }
 }
 
@@ -113,6 +117,9 @@ pub struct CloudConfig {
     pub results_uri: String,
     pub repo_checkout: bool,
     pub transport: String,
+    /// Scratch root for the `fake` cloud transport (dry runs only) —
+    /// forwarded to cwctl as `CWCTL_CLOUD_FAKE_ROOT`.
+    pub fake_root: Option<String>,
     pub judge: Option<Value>,
 }
 
@@ -210,6 +217,7 @@ pub fn load_cloud_config(path: &Path) -> Result<Option<CloudConfig>, String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         transport: field("transport", false)?.unwrap_or_else(|| "gcloud".into()),
+        fake_root: field("fake_root", false)?,
         judge,
     }))
 }
@@ -277,6 +285,9 @@ fn cwctl_env(
         cfg.state_root.to_string_lossy().into(),
     ));
     env.push(("CWCTL_CLOUD_TRANSPORT".into(), cc.transport.clone()));
+    if let Some(root) = &cc.fake_root {
+        env.push(("CWCTL_CLOUD_FAKE_ROOT".into(), root.clone()));
+    }
     if let Some(p) = key_file {
         env.push((
             "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE".into(),
@@ -546,7 +557,8 @@ fn review_inner(
             bundle.to_string_lossy().into_owned(),
         ],
         "verify-bundle",
-    )?;
+    )
+    .map_err(|o| cwctl_fail(o, deadline, "verify-bundle"))?;
     let submit = cwctl(
         cfg,
         &cw_env,
@@ -581,10 +593,7 @@ fn review_inner(
                 out.status_text()
             )));
         }
-        return Err(LaneFail::unavailable(format!(
-            "submit failed: {}",
-            out.status_text()
-        )));
+        return Err(cwctl_fail(out, deadline, "submit"));
     }
     log.note(format!("submitted {job}/{run_id}"));
 
@@ -610,7 +619,8 @@ fn review_inner(
             results.to_string_lossy().into_owned(),
         ],
         "collect",
-    )?;
+    )
+    .map_err(|o| cwctl_fail(o, deadline, "collect"))?;
 
     // --- verdict -> report -----------------------------------------------------
     let status_doc = read_json_bounded(
@@ -945,7 +955,10 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String, u64)>) -> Result
             if rel == "manifest.json" {
                 continue;
             }
-            let data = fs::read(entry.path()).map_err(|e| e.to_string())?;
+            // Members under capture/ are child-produced — read them
+            // under the evidence bound instead of buffering untrusted
+            // bytes without a cap.
+            let data = read_bounded(&entry.path(), MAX_EVIDENCE_BYTES)?;
             let mut h = Sha256::new();
             h.update(&data);
             use std::fmt::Write;
@@ -1483,6 +1496,112 @@ mod tests {
         assert!(not_pr.is_err());
     }
 
+    /// Shadow-review R2-F1: a cwctl call hitting only its own bound is
+    /// provider-slow, never `deadline_reached` — the class splits on
+    /// the request budget, the same rule `tool()` applies.
+    #[test]
+    fn cwctl_fail_splits_call_bound_from_request_deadline() {
+        let timed = || procutil::Outcome {
+            success: false,
+            code: None,
+            stdout: vec![],
+            stderr: vec![],
+            timed_out: true,
+        };
+        let f = cwctl_fail(
+            timed(),
+            Some(Instant::now() + Duration::from_secs(60)),
+            "verify-bundle",
+        );
+        assert_eq!(
+            (f.status, f.reason),
+            ("unavailable", "provider_unavailable")
+        );
+        // No request deadline at all → never the deadline class.
+        let f = cwctl_fail(timed(), None, "verify-bundle");
+        assert_eq!(
+            (f.status, f.reason),
+            ("unavailable", "provider_unavailable")
+        );
+        // Budget actually spent → deadline_reached.
+        let f = cwctl_fail(
+            timed(),
+            Some(Instant::now() - Duration::from_secs(1)),
+            "collect",
+        );
+        assert_eq!((f.status, f.reason), ("limit_reached", "deadline_reached"));
+        // A plain non-zero exit stays provider-unavailable.
+        let f = cwctl_fail(
+            procutil::Outcome {
+                success: false,
+                code: Some(2),
+                stdout: vec![],
+                stderr: vec![],
+                timed_out: false,
+            },
+            None,
+            "collect",
+        );
+        assert_eq!(
+            (f.status, f.reason),
+            ("unavailable", "provider_unavailable")
+        );
+    }
+
+    /// Shadow-review R2-F2: bundle members under capture/ are
+    /// child-produced — they are hashed under the evidence bound,
+    /// never buffered without a cap.
+    #[test]
+    fn bundle_members_are_read_under_the_evidence_bound() {
+        let dir = tmpdir("walkbound");
+        fs::create_dir_all(dir.join("capture")).unwrap();
+        fs::write(
+            dir.join("capture/big.bin"),
+            vec![b'x'; (MAX_EVIDENCE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let err = walk(&dir, &dir, &mut out).unwrap_err();
+        assert!(err.contains("bound"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Shadow-review R2-F4: the fake-transport root reaches cwctl only
+    /// through the bindings member — ambient env can never set it.
+    #[test]
+    fn cwctl_env_forwards_fake_root_only_when_configured() {
+        let creds = LaneCreds {
+            gh_token: None,
+            gcp_key_json: None,
+            gcp_key_path: None,
+        };
+        let cfg = crate::tests::test_cfg(&tmpdir("fakecfg"));
+        let dir = tmpdir("fakebind");
+        fs::create_dir_all(&dir).unwrap();
+        let bp = dir.join("bindings.json");
+        let mut cloud = full_cloud();
+        cloud["transport"] = serde_json::json!("fake");
+        cloud["fake_root"] = serde_json::json!("/tmp/cw-fake");
+        fs::write(&bp, bindings(cloud).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let cw = cwctl_env(&creds, &cfg, &cc, None);
+        assert_eq!(
+            cw.iter().find(|(k, _)| k == "CWCTL_CLOUD_TRANSPORT"),
+            Some(&("CWCTL_CLOUD_TRANSPORT".into(), "fake".into()))
+        );
+        assert_eq!(
+            cw.iter().find(|(k, _)| k == "CWCTL_CLOUD_FAKE_ROOT"),
+            Some(&("CWCTL_CLOUD_FAKE_ROOT".into(), "/tmp/cw-fake".into()))
+        );
+
+        cloud = full_cloud();
+        fs::write(&bp, bindings(cloud).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let cw = cwctl_env(&creds, &cfg, &cc, None);
+        assert!(!cw.iter().any(|(k, _)| k == "CWCTL_CLOUD_FAKE_ROOT"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ids_stay_in_the_cwctl_grammar() {
         let j = job_id_for("ttbc-dev/taisan", 644);
@@ -1579,6 +1698,7 @@ mod tests {
             results_uri: "gs://r".into(),
             repo_checkout: false,
             transport: "gcloud".into(),
+            fake_root: None,
             judge: Some(json!({"verdict_reserve_seconds": 24})),
         };
         // build a minimal parsed request to borrow budget fields

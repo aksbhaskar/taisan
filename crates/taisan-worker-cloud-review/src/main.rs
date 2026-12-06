@@ -409,6 +409,14 @@ fn run_delegate(
 // ----------------------------------------------------------------------
 
 pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    // Worker- and child-writable paths are read under the repo's
+    // never-follow convention: symlink_metadata plus a regular-file
+    // gate, so a planted symlink or FIFO is a typed refusal, never a
+    // follow or a blocking open.
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(cap + 1)
@@ -552,6 +560,23 @@ mod tests {
             delegate: Vec::new(),
             state_root: tmp.join("state"),
         }
+    }
+
+    /// Shadow-review R2-F3: worker-writable reads go through
+    /// symlink_metadata + a regular-file gate — a planted symlink is a
+    /// typed refusal, never a follow.
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_refuses_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("cr-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("real.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(dir.join("real.json"), dir.join("link.json")).unwrap();
+        let err = read_bounded(&dir.join("link.json"), 1024).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert_eq!(read_bounded(&dir.join("real.json"), 1024).unwrap(), b"{}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
