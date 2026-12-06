@@ -4266,3 +4266,103 @@ fn a_limit_exceeded_collect_without_the_capability_pauses_for_repair() {
         Some("produced collection exceeded the deliverable bound; operator repair required")
     );
 }
+
+/// The pull's scratch trees are live only while the request's collect
+/// question is open: once the row is Acknowledged and the report slot
+/// has landed, the next pass reclaims both `remote-collect` trees for
+/// the request — and any tree no live request names.
+#[test]
+fn a_finished_collect_reclaims_its_scratch_trees() {
+    let rig = rig("collect-sweep");
+    let seeded = seed_remote_coding(&rig, "remote-collect-sweep");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "cs",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", vec![7u8; 900_000], "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+
+    let drive = || {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    };
+    drive();
+    drive();
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+
+    let key = workloop_exec::isolation::sanitize_key(&seeded.request_id);
+    let collect_dir = rig.scratch.join("remote-collect").join(&key);
+    let transfer_dir = rig.scratch.join("remote-collect-transfer").join(&key);
+    assert!(
+        transfer_dir.is_dir(),
+        "the pass that closed the drive still sees the request's pending slot"
+    );
+    // A tree no live request names is foreign residue under a wholly
+    // owned container — reclaimed alongside the finished request's.
+    let stray = rig
+        .scratch
+        .join("remote-collect-transfer")
+        .join("req-stray");
+    std::fs::create_dir_all(&stray).unwrap();
+
+    drive();
+
+    assert!(
+        !collect_dir.exists() && !transfer_dir.exists() && !stray.exists(),
+        "the closed drive's trees are reclaimed on the next pass"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "reclaim never disturbs the durable row"
+    );
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Success".to_string()]
+    );
+}

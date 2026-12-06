@@ -1123,13 +1123,13 @@ pub fn drive_remote(
     now_unix_seconds: i64,
 ) -> Result<RemoteSweepReport, ExecError> {
     let mut report = RemoteSweepReport::default();
-    let bindings = store.transact(|tx| tx.executor_bindings())?;
+    let bindings: Vec<ExecutorBinding> = store.transact(|tx| tx.executor_bindings())?;
 
     // Bucket the bindings by their recorded endpoint — each request's
     // placement record carries the descriptor, so a config reload can
     // never retarget a bound request.
     let mut by_endpoint: BTreeMap<String, (BoundEndpoint, Vec<ExecutorBinding>)> = BTreeMap::new();
-    for binding in bindings {
+    for binding in &bindings {
         let Some(request) = store.transact(|tx| tx.request(&binding.request_id))? else {
             continue;
         };
@@ -1150,7 +1150,7 @@ pub fn drive_remote(
             .entry(endpoint.endpoint_id.clone())
             .or_insert_with(|| (endpoint, Vec::new()))
             .1
-            .push(binding);
+            .push(binding.clone());
     }
 
     // The durable retry set: resolved invocations whose WorkerReport
@@ -1255,7 +1255,55 @@ pub fn drive_remote(
             }
         }
     }
+    sweep_collect_scratch(store, env, &bindings, &pending);
     Ok(report)
+}
+
+/// Bound `.invocations/remote-collect*` growth: a request's staging
+/// trees are live only while its collect question is open — the
+/// report slot uncollected, or a `Collected` row still owing the
+/// endpoint its acknowledge — because both the pull resume and the
+/// `collect_remote` replay arm re-read them. Once the drive closes
+/// (`Acknowledged` + report landed, or terminally invalid), and once
+/// the reconcile cursor fences the request whatever the slots say,
+/// the bounded-per-request trees are dead weight and the pass
+/// reclaims them.
+fn sweep_collect_scratch(
+    store: &impl Store,
+    env: &RemoteSweepEnv<'_>,
+    bindings: &[ExecutorBinding],
+    pending: &HashSet<String>,
+) {
+    let mut live: HashSet<&str> = pending.iter().map(String::as_str).collect();
+    for binding in bindings {
+        let owed = store
+            .transact(|tx| tx.executor_collection(&binding.request_id))
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.state == ExecutorCollectionState::Collected);
+        if owed {
+            live.insert(&binding.request_id);
+        }
+    }
+    live.retain(|request_id| {
+        !store
+            .transact(|tx| tx.executor_reconcile(request_id))
+            .ok()
+            .flatten()
+            .is_some_and(|cursor| cursor.fenced_class.is_some())
+    });
+    let keep: HashSet<PathBuf> = live
+        .into_iter()
+        .flat_map(|request_id| {
+            let key = crate::isolation::sanitize_key(request_id);
+            [
+                env.scratch_root.join("remote-collect").join(&key),
+                env.scratch_root.join("remote-collect-transfer").join(&key),
+            ]
+        })
+        .collect();
+    crate::isolation::sweep_children(&env.scratch_root.join("remote-collect"), &keep);
+    crate::isolation::sweep_children(&env.scratch_root.join("remote-collect-transfer"), &keep);
 }
 
 /// The `collect` → `acknowledge` drive for one proven-terminal
