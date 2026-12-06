@@ -279,18 +279,24 @@ enum LegReply {
 }
 
 /// Issue one deterministic prepare leg — and its retry series. A
-/// recorded `unknown` receipt is an unproven answer, never
-/// replay-complete: the leg re-mints at the next ordinal of its own
-/// series (`leg_ordinal + k·leg_count` — disjoint per leg, so one
-/// leg's retries can never replay another leg's recorded retry) and
-/// the fresh command re-runs the endpoint step against the kept
-/// state. This is the same mint-fresh-per-attempt rule
-/// `remote_verify`'s persisted `op_counts` gives the single-leg
-/// path; here the durable op ledger is the attempt counter, so a
-/// crash replays the recorded series back to exactly this point. A
-/// fresh send that still answers `unknown` ends the pass — the next
-/// pass walks the recorded series past it and tries once more,
-/// bounding wire attempts to one per leg per pass.
+/// recorded `unknown` or `pending` receipt is an unproven answer,
+/// never replay-complete — only `prepared`/`refused` are terminal
+/// enough to replay verbatim. The leg re-mints at the next ordinal
+/// of its own series (`leg_ordinal + k·leg_count` — disjoint per
+/// leg, so one leg's retries can never replay another leg's
+/// recorded retry) and the fresh command re-runs the endpoint step
+/// against the kept state — for a journaled chunk that re-send is
+/// the resume: `accept_chunk` re-verifies the range (`Replayed`),
+/// accepts it at the staged offset (`Accepted`), or reports the
+/// journaled position (`OutOfOrder`), so re-driving the legs in
+/// order repairs any mid-stream gap. This is the same
+/// mint-fresh-per-attempt rule `remote_verify`'s persisted
+/// `op_counts` gives the single-leg path; here the durable op
+/// ledger is the attempt counter, so a crash replays the recorded
+/// series back to exactly this point. A fresh send that still
+/// answers unproven ends the pass — the next pass walks the
+/// recorded series past it and tries once more, bounding wire
+/// attempts to one per leg per pass.
 fn issue_prepare_leg<F>(
     fields: &ExecutorBindingFields,
     leg_ordinal: usize,
@@ -340,7 +346,13 @@ where
             .get("status")
             .and_then(|s| s.as_str())
             .unwrap_or("unknown");
-        if status == "unknown" && replayed {
+        // A recorded `pending` is no more replay-complete than a
+        // recorded `unknown`: the wire answer was true when it
+        // recorded, but replaying it verbatim can never resume a
+        // mid-stream gap or commit a kept transfer — the leg
+        // re-mints fresh and the endpoint's journaled position
+        // decides the honest answer again.
+        if matches!(status, "unknown" | "pending") && replayed {
             mint_ordinal += leg_count;
             continue;
         }
@@ -449,6 +461,19 @@ where
     let leg_count = payloads.len();
     let mut prepared_id = None;
     for (leg_index, payload) in payloads.into_iter().enumerate() {
+        // The end of this leg's covered range — the `pending`
+        // receipt's `next_offset` is the item's journaled position,
+        // so anything short of the end is the endpoint asking for
+        // bytes this leg was supposed to land.
+        let chunk_end = payload["transfer"]["chunk"]
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .zip(
+                payload["transfer"]["chunk"]
+                    .get("bytes")
+                    .and_then(|v| v.as_u64()),
+            )
+            .map(|(offset, bytes)| offset + bytes);
         let receipt = issue_prepare_leg(fields, leg_index, leg_count, payload, &mut issue)?;
         let status = receipt
             .result
@@ -463,6 +488,18 @@ where
                     return Err(fault(
                         "pending receipt names a foreign transfer — outcome unproven".into(),
                     ));
+                }
+                if let Some(end) = chunk_end {
+                    let reported = receipt
+                        .result
+                        .get("next_offset")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if reported < end {
+                        return Err(fault(format!(
+                            "pending receipt reports {reported} staged of {end} covered — outcome unproven"
+                        )));
+                    }
                 }
             }
             ("prepared", true) => {

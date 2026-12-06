@@ -39,11 +39,16 @@
 - **Every leg is bound to the request before any effect.**
   `transfer_binds_request` refuses a manifest whose `collection_id`
   is not this request (`request_identity_mismatch`), and each chunk
-  re-checks the declared manifest; the launch-config gate
-  (`checked_launch`) still runs on every leg, so a chunked prepare
-  cannot skip the immutable launch validation inline performs —
-  all in `crates/workloop-executor/src/service.rs`
-  `op_prepare_transfer`.
+  re-checks the declared manifest; `finalize` binds the payload
+  manifest byte-equal to the declared
+  `staging/<transfer_id>/manifest.json` — a different item set is
+  `conflicting_replay`, never a commit of the payload's own set,
+  and no declared manifest is `input_invalid`
+  (`crates/workloop-exec/src/remote_transfer.rs` `finalize`); the
+  launch-config gate (`checked_launch`) still runs on every leg, so
+  a chunked prepare cannot skip the immutable launch validation
+  inline performs — all in
+  `crates/workloop-executor/src/service.rs` `op_prepare_transfer`.
 - **The journal, not the file length, is the durable position.**
   Chunks write at the journaled offset and advance an 8-byte
   per-item journal
@@ -63,10 +68,12 @@
   redeclare/rechunk resume at the journaled offset (`pending` +
   `next_offset`); a different digest at an occupied offset is
   `conflicting_replay`. Recorded ops replay their durable receipt
-  byte-for-byte — except a recorded `unknown`, which is unproven:
-  the leg re-mints under a fresh op id instead of accepting the
-  recorded answer as replay-complete, so a faulted leg never
-  wedges the request on a verbatim `unknown`.
+  byte-for-byte — except a recorded `unknown` or `pending`, which
+  is unproven: the leg re-mints under a fresh op id instead of
+  accepting the recorded answer as replay-complete, so a faulted
+  leg never wedges the request on a verbatim `unknown`, and a
+  recorded mid-stream position never pins a gap — the re-sent
+  chunks refill the journal in order.
 - **Reclamation follows the verdict, not the error class.**
   `retire_on_refusal`
   (`crates/workloop-executor/src/service.rs`) removes the staging
@@ -76,7 +83,7 @@
   store fault or corrupt journal — including `runner.stage`'s
   `unavailable` IO failures, which `stage_and_commit` maps to
   `unknown`, never a tombstoning `refused`) keep the journaled
-  bytes. A recorded `unknown` receipt is unproven, not
+  bytes. A recorded `unknown`/`pending` receipt is unproven, not
   replay-complete: the coordinator's retry series re-mints the leg
   under a fresh op id (`leg + k·N` ordinals — the same
   mint-per-attempt rule `remote_verify`'s `op_counts` gives the
@@ -111,13 +118,18 @@
 | Review record cited bare file names (round-3 verdict) | Resolved in-change — crate-relative paths throughout | this document |
 | Recorded `unknown` receipts replayed verbatim — the kept transfer bytes were never committed outside the test, and this record's "a re-issued op retries" claim overstated the mechanism (round-4 verdict) | Resolved in-change — a recorded `unknown` re-mints the leg at the next ordinal of its per-leg retry series (`issue_prepare_leg`), inline and chunked alike | `crates/workloop-exec/src/remote_driver.rs` `issue_prepare_leg` |
 | Missing per-change security-review record for a required-tier diff | Resolved by this document | `docs/security/reviews/` |
+| Recorded `pending` receipts replayed verbatim — a mid-stream gap or an `Incomplete` finalize could never resume (round-5 verdict `8a32724bce74`) | Resolved in-change — a recorded `pending` joins `unknown` in the unproven class (`issue_prepare_leg` re-mints fresh; re-sent chunks repair the journal in order), and a fresh `pending` must report `next_offset` covering the leg's sent range | `crates/workloop-exec/src/remote_driver.rs` `issue_prepare_leg` / `chunked_prepare` |
+| Chunked finalize committed the payload manifest's item set without binding it to the declared manifest (same verdict) | Resolved in-change — `finalize` compares the payload's canonical bytes to `staging/<tid>/manifest.json`: different is `conflicting_replay`, absent is `input_invalid` (`Foreign`); regression `a_chunked_finalize_refuses_a_manifest_unequal_to_the_declared` | `crates/workloop-exec/src/remote_transfer.rs` `finalize` |
 
 ## Residual risk
 
-- **An `unknown`/`pending` finalize receipt is a recorded wedge by
-  design**: if the endpoint genuinely lost journaled bytes, replay
-  answers the same recorded position forever; the honest terminal is
-  deadline-abandon, identical to the inline `unknown` arm.
+- **A permanently unproven endpoint still spends one wire attempt
+  per leg per pass**: a recorded `unknown`/`pending` re-mints fresh
+  every dispatch pass — bounded, but the retry series is unbounded
+  in count, so the honest terminal remains deadline-abandon,
+  identical to the inline `unknown` arm. If the endpoint genuinely
+  lost journaled bytes, each pass re-drives the legs and faults
+  again on the same honest answer.
 - **Aborted-transfer residue remains best-effort**: a refused verdict
   now retires its staging, but a sequence abandoned without any
   terminal verdict (coordinator gives up mid-transfer) still leaves a

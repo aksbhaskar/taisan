@@ -302,6 +302,10 @@ struct Shared {
     /// The next finalize legs answer `unknown` — a retryable
     /// `unavailable` fault at the endpoint's commit step.
     finalize_unknown: u32,
+    /// The next chunk legs answer `pending` at offset zero — the
+    /// endpoint's journaled position never covered the chunk's
+    /// bytes (`OutOfOrder`/lost journal).
+    chunk_underreport: u32,
 }
 
 #[derive(Clone)]
@@ -337,6 +341,7 @@ impl ScriptedFactory {
                 sent: Vec::new(),
                 finalize_pending: false,
                 finalize_unknown: 0,
+                chunk_underreport: 0,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -364,6 +369,12 @@ impl ScriptedFactory {
     /// unproven answer when a retryable fault hits its commit step.
     fn finalize_unknown(&self) {
         self.shared.lock().unwrap().finalize_unknown += 1;
+    }
+
+    /// The next chunk leg answers `pending` reporting nothing
+    /// staged — the journaled position never covered its bytes.
+    fn chunk_underreport(&self) {
+        self.shared.lock().unwrap().chunk_underreport += 1;
     }
 }
 
@@ -431,7 +442,17 @@ impl RemoteTransport for ScriptedTransport {
                     .and_then(|c| c.get("transfer_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default(),
-                "next_offset": 0,
+                // The honest per-item position an `Accepted` chunk
+                // reports — `next_offset` past the covered end.
+                "next_offset": if transfer["phase"].as_str() == Some("chunk")
+                    && shared.chunk_underreport > 0
+                {
+                    shared.chunk_underreport -= 1;
+                    json!(0)
+                } else {
+                    json!(transfer["chunk"]["offset"].as_u64().unwrap_or_default()
+                        + transfer["chunk"]["bytes"].as_u64().unwrap_or_default())
+                },
             })),
             Some("finalize") if shared.finalize_unknown > 0 => {
                 shared.finalize_unknown -= 1;
@@ -2452,13 +2473,13 @@ fn a_remote_dispatch_past_the_inline_bound_refuses_without_the_capability() {
 /// A finalize answered `pending` — the endpoint journaled fewer bytes
 /// than the manifest declares — is an unproven outcome, not a
 /// terminal verdict: the dispatch faults into the bounded-retry class
-/// rather than recording a refusal, and the durably recorded receipt
-/// replays the same honest answer on every later pass. The wedge is
-/// deliberate: journaled-byte loss on the endpoint cannot be repaired
-/// inside the recorded op sequence, so the request stays visibly
-/// unproven until the deadline abandons it.
+/// rather than recording a refusal. A recorded `pending` is not
+/// replay-complete either: every later pass re-mints every leg under
+/// a fresh op id, so the endpoint's journaled position is re-proven
+/// from the wire on each pass until the commit lands or the deadline
+/// abandons the request.
 #[test]
-fn a_chunked_finalize_pending_faults_and_replays_honestly() {
+fn a_chunked_finalize_pending_re_drives_and_stays_unproven() {
     let mut rig = rig("coding-chunked-pending");
     commit_oversized_source(&mut rig);
     let _seeded = seed_remote_coding(&rig, "remote-coding-chunked-pending");
@@ -2471,19 +2492,34 @@ fn a_chunked_finalize_pending_faults_and_replays_honestly() {
         matches!(err, ExecError::Fault(_)),
         "pending finalize is an unproven fault, never a verdict: {err:?}"
     );
+    let legs = factory.sent().len();
 
-    // The recorded pending finalize replays verbatim — no leg
-    // re-crosses the wire, and the dispatch stays honestly unproven.
-    let sent = factory.sent().len();
+    // The next pass re-drives every leg once — recorded `pending`
+    // answers are unproven, never replay-complete — and the finalize
+    // still answers unproven, so the dispatch faults again.
     let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
     assert!(
         matches!(err, ExecError::Fault(_)),
-        "the replayed pending answer keeps the same class: {err:?}"
+        "the re-driven pending answer keeps the same class: {err:?}"
     );
+    let sent = factory.sent();
     assert_eq!(
-        factory.sent().len(),
-        sent,
-        "the recorded pending finalize replays without resending"
+        sent.len(),
+        2 * legs,
+        "each leg re-mints fresh once per pass — no verbatim pending replay"
+    );
+    assert!(
+        sent[legs..]
+            .iter()
+            .all(|c| c.operation_kind == OperationKind::Prepare),
+        "the re-drive is all prepare legs under fresh op ids"
+    );
+    assert!(
+        sent[legs..]
+            .iter()
+            .zip(sent[..legs].iter())
+            .all(|(retry, first)| retry.operation_id != first.operation_id),
+        "every re-driven leg mints a fresh op id"
     );
 }
 
@@ -2512,17 +2548,17 @@ fn a_chunked_finalize_unknown_retries_under_a_fresh_op_id() {
     );
     let legs = factory.sent().len();
 
-    // Pass 2: the legs replay their recorded receipts untouched, the
-    // finalize's recorded `unknown` mints a fresh op id, and the
-    // re-run finalize commits `prepared` — then start.
+    // Pass 2: every recorded `pending`/`unknown` is unproven, so all
+    // legs re-mint fresh and re-send — the re-run finalize commits
+    // `prepared` against the kept transfer, then start.
     sup.consume_requests(&rig.store, NOW).unwrap();
     let sent = factory.sent();
     assert_eq!(
         sent.len(),
-        legs + 2,
-        "one fresh finalize retry plus the start — no leg resent"
+        2 * legs + 1,
+        "every leg re-driven once plus the start — no verbatim replay"
     );
-    let retry = &sent[legs];
+    let retry = &sent[2 * legs - 1];
     assert_eq!(retry.operation_kind, OperationKind::Prepare);
     assert_eq!(
         retry.payload["transfer"]["phase"].as_str(),
@@ -2534,7 +2570,7 @@ fn a_chunked_finalize_unknown_retries_under_a_fresh_op_id() {
         "the retry mints the next ordinal of the finalize leg's series"
     );
     assert_eq!(
-        sent[legs + 1].operation_id,
+        sent[2 * legs].operation_id,
         format!("{}:start:1", seeded.request_id)
     );
     assert_eq!(
@@ -2614,4 +2650,66 @@ fn an_inline_prepare_unknown_retries_under_a_fresh_op_id() {
         invocation_state(&rig.store, &seeded.request_id),
         Some(InvocationState::Prepared)
     );
+}
+
+/// A chunk leg answered `pending` at a staged position short of the
+/// bytes the leg covered — `OutOfOrder`/lost-journal truth on the
+/// wire — is unproven, not progress: the pass faults, and the next
+/// pass re-drives the legs under fresh op ids so the re-sent chunks
+/// refill the journal. Before `pending` joined the unproven class,
+/// the recorded receipt replayed verbatim and the transfer could
+/// never resume mid-stream.
+#[test]
+fn a_chunked_gap_pending_re_drives_and_refills() {
+    let mut rig = rig("coding-chunked-gap");
+    commit_oversized_source(&mut rig);
+    let seeded = seed_remote_coding(&rig, "remote-coding-chunked-gap");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.chunk_underreport();
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // Pass 1: the first chunk leg's `pending` reports 0 staged of
+    // the covered end — a fresh underreport is this pass's spent
+    // attempt, so the dispatch faults unproven.
+    let err = sup.consume_requests(&rig.store, NOW).unwrap_err();
+    assert!(
+        matches!(err, ExecError::Fault(_)),
+        "an underreported pending is unproven, not progress: {err:?}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        2,
+        "declare plus the underreported chunk leg"
+    );
+    let sent_pass_one = 2;
+
+    // Pass 2: recorded `pending` answers re-mint fresh, the
+    // endpoint now accepts at the journaled offsets, and the
+    // sequence runs to `prepared` + start.
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Prepared)
+    );
+    assert_eq!(
+        sent.last().unwrap().operation_id,
+        format!("{}:start:1", seeded.request_id)
+    );
+    // The tail is every leg re-driven once: a recorded leg's retry
+    // mints the next ordinal of its series (`leg + legs`), a leg
+    // first sent this pass keeps its static id.
+    let n_legs = sent.len() - sent_pass_one - 1;
+    for (j, c) in sent[sent_pass_one..sent.len() - 1].iter().enumerate() {
+        assert_eq!(c.operation_kind, OperationKind::Prepare);
+        let ordinal = if j < sent_pass_one {
+            j + n_legs + 1
+        } else {
+            j + 1
+        };
+        assert_eq!(
+            c.operation_id,
+            format!("{}:prepare:{ordinal}", seeded.request_id)
+        );
+    }
 }

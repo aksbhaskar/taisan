@@ -4041,3 +4041,73 @@ fn a_chunked_finalize_maps_a_retryable_stage_fault_to_unknown() {
     let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
     assert_eq!(retried.result["status"], "prepared");
 }
+
+/// A finalize carrying a different manifest under the same
+/// `transfer_id` is `conflicting_replay` — the declared manifest is
+/// the session's identity, never the payload's own item set. A
+/// subset manifest would otherwise commit a `prepared` tree missing
+/// declared bytes.
+#[test]
+fn a_chunked_finalize_refuses_a_manifest_unequal_to_the_declared() {
+    let fx = fixture("chunked-manifest-conflict");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let workspace = b"workspace-body".to_vec();
+    let manifest = test_manifest(
+        "tr-mismatch",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("workspace", "workspace.bin", &workspace),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (item_id, body) in [("request", &request), ("workspace", &workspace)] {
+        for (n, (chunk, chunk_body)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                chunk_body,
+                &config,
+            );
+        }
+    }
+
+    // A finalize that drops the workspace item — the payload's own
+    // item set would stage a request missing declared bytes.
+    let subset = test_manifest(
+        "tr-mismatch",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    let refused = send_finalize(&fx.service, "op-finalize", &subset, &config);
+    assert_eq!(refused.result["status"], "refused");
+    assert_eq!(refused.result["reason"], "conflicting_replay");
+    assert!(
+        !fx._dir.join("state/transfers/staging/tr-mismatch").exists(),
+        "a refused verdict retires the staged bytes"
+    );
+}
+
+/// A finalize for a `transfer_id` that was never declared is
+/// `input_invalid` — no declared session exists to prove the item
+/// set against, so it can never commit.
+#[test]
+fn a_chunked_finalize_without_a_declare_is_refused_foreign() {
+    let fx = fixture("chunked-undeclared-finalize");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-undeclared",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    let refused = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(refused.result["status"], "refused");
+    assert_eq!(refused.result["reason"], "input_invalid");
+}
