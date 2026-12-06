@@ -1616,6 +1616,20 @@ fn drive_collection(
             &mut local_report,
         ),
         "invalid" => {
+            // A resent leg answered `invalid` under `conflicting_replay`
+            // names durable divergence — the same fence the walk's
+            // refusal arm gives, never a terminal seal (#650).
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "collect leg answered conflicting_replay",
+                &receipt,
+                now_unix_seconds,
+                &mut local_report,
+            )? {
+                return Ok(false);
+            }
             record_terminal_collection(
                 store,
                 fields,
@@ -1640,31 +1654,29 @@ fn drive_collection(
             Ok(true)
         }
         "refused" => {
-            let reason = receipt_reason(Some(&receipt));
-            if reason.contains("conflicting_replay") {
-                emit_fence(
-                    store,
-                    config,
-                    request_id,
-                    RemoteFenceClass::ConflictingReplay,
-                    &format!("endpoint refused a recorded collect: {reason}"),
-                    now_unix_seconds,
-                    &mut local_report,
-                )?;
-            } else {
-                count_fault(
-                    store,
-                    config,
-                    request_id,
-                    &prior,
-                    &policy,
-                    max_faults,
-                    RemoteFenceClass::Unanswerable,
-                    &format!("collect refused: {reason}"),
-                    now_unix_seconds,
-                    &mut local_report,
-                )?;
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "endpoint refused a recorded collect",
+                &receipt,
+                now_unix_seconds,
+                &mut local_report,
+            )? {
+                return Ok(false);
             }
+            count_fault(
+                store,
+                config,
+                request_id,
+                &prior,
+                &policy,
+                max_faults,
+                RemoteFenceClass::Unanswerable,
+                &format!("collect refused: {}", receipt_reason(Some(&receipt))),
+                now_unix_seconds,
+                &mut local_report,
+            )?;
             Ok(false)
         }
         _ => {
@@ -1696,6 +1708,36 @@ fn collect_transfer_in_flight(ops: &[ExecutorOperation]) -> bool {
         .filter(|o| o.operation_kind == OperationKind::Collect)
         .filter_map(|o| ExecutorCommandV1::parse(&o.command_body).ok())
         .any(|c| c.payload.get("transfer").is_some())
+}
+
+/// The `conflicting_replay` verdict — wherever a collect answer
+/// carries it — names durable divergence, never an undeliverable
+/// collection: fence the request instead of sealing or faulting.
+/// `true` when the fence stands.
+#[allow(clippy::too_many_arguments)]
+fn fence_conflicting_collect(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    request_id: &str,
+    context: &str,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<bool, ExecError> {
+    let reason = receipt_reason(Some(receipt));
+    if !reason.contains("conflicting_replay") {
+        return Ok(false);
+    }
+    emit_fence(
+        store,
+        config,
+        request_id,
+        RemoteFenceClass::ConflictingReplay,
+        &format!("{context}: {reason}"),
+        now_unix_seconds,
+        report,
+    )?;
+    Ok(true)
 }
 
 /// The recorded `collect` receipt that committed this durable row —
@@ -1877,17 +1919,15 @@ fn collect_transfer_refusal(
             // finalize manifest that does not re-derive — durable
             // state divergence, the same fence class the `refused`
             // arm names; only a plain `invalid` seals the row.
-            let reason = receipt_reason(Some(receipt));
-            if reason.contains("conflicting_replay") {
-                emit_fence(
-                    store,
-                    config,
-                    request_id,
-                    RemoteFenceClass::ConflictingReplay,
-                    &format!("collect leg answered conflicting_replay: {reason}"),
-                    now_unix_seconds,
-                    report,
-                )?;
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "collect leg answered conflicting_replay",
+                receipt,
+                now_unix_seconds,
+                report,
+            )? {
                 return Ok(false);
             }
             record_terminal_collection(
@@ -1914,31 +1954,29 @@ fn collect_transfer_refusal(
             Ok(true)
         }
         "refused" => {
-            let reason = receipt_reason(Some(receipt));
-            if reason.contains("conflicting_replay") {
-                emit_fence(
-                    store,
-                    config,
-                    request_id,
-                    RemoteFenceClass::ConflictingReplay,
-                    &format!("endpoint refused a recorded collect: {reason}"),
-                    now_unix_seconds,
-                    report,
-                )?;
-            } else {
-                count_fault(
-                    store,
-                    config,
-                    request_id,
-                    prior,
-                    policy,
-                    max_faults,
-                    RemoteFenceClass::Unanswerable,
-                    &format!("collect refused: {reason}"),
-                    now_unix_seconds,
-                    report,
-                )?;
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "endpoint refused a recorded collect",
+                receipt,
+                now_unix_seconds,
+                report,
+            )? {
+                return Ok(false);
             }
+            count_fault(
+                store,
+                config,
+                request_id,
+                prior,
+                policy,
+                max_faults,
+                RemoteFenceClass::Unanswerable,
+                &format!("collect refused: {}", receipt_reason(Some(receipt))),
+                now_unix_seconds,
+                report,
+            )?;
             Ok(false)
         }
         other => {
@@ -1987,6 +2025,31 @@ fn drive_collect_transfer(
 ) -> Result<bool, ExecError> {
     let request_id = fields.request_id.clone();
     let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
+    // Capability honesty is per session, not per series (#650): a
+    // session that does not declare `chunked_collect` gets no
+    // `transfer` member — no fresh mint, no recorded resend — even
+    // when the recorded pull began under a session that declared it.
+    // A `pending` answer that reaches here on such a session is out
+    // of vocabulary either way: count the bounded fault.
+    if !transport
+        .capabilities()
+        .iter()
+        .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+    {
+        count_fault(
+            store,
+            config,
+            &request_id,
+            &prior,
+            policy,
+            max_faults,
+            RemoteFenceClass::Unanswerable,
+            "collect transfer legs require the chunked_collect capability",
+            now_unix_seconds,
+            report,
+        )?;
+        return Ok(false);
+    }
     let store_root = env
         .scratch_root
         .join("remote-collect-transfer")

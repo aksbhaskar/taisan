@@ -1247,6 +1247,71 @@ fn an_overbound_output_member_is_refused_and_reclaimed() {
     assert!(!request_dir.join("out").exists());
 }
 
+/// An over-bound gather's refusal is durable (#650): the reclaimed
+/// `out/` cannot be re-gathered, so a replayed collect or a
+/// chunked-pull `declare` must re-derive `limit_exceeded` — never
+/// `collection_incomplete` — from the tombstone the refusal left.
+#[test]
+fn an_overbound_reclaim_replays_limit_exceeded() {
+    let fx = fixture("output-bound-replay");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(!request_dir.join("out").exists());
+
+    // A fresh collect — new op id, same verdict: the reclaimed tree
+    // is a produced-but-undeliverable output, never an absent one.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect again");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // The pull's `declare` re-derives the same verdict — the
+    // coordinator seals `limit_exceeded` and pauses for repair
+    // instead of misclassifying the collection as absent.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
 #[test]
 fn produced_output_shares_the_endpoint_storage_bound() {
     let dir = test_dir("state-bound");

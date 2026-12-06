@@ -53,6 +53,13 @@ const OUT_WHITELIST: &[&str] = &[
 /// `base..produced` for producing roles.
 const OBJECTS_ITEM: &str = "objects.bundle";
 
+/// The tombstone an over-bound gather leaves in the request dir when
+/// it reclaims `out/` (#650): the `limit_exceeded` verdict survives
+/// restarts so a replayed collect or a chunked-pull `declare`
+/// re-derives it instead of mis-reading the stripped tree as
+/// `collection_incomplete`. Lane state, never Worker-writable.
+const COLLECTION_OVER_BOUND: &str = "collection-over-bound";
+
 /// Headroom the inline budget reserves inside the receipt envelope:
 /// the receipt's own members plus every item descriptor around the
 /// `data_b64` bodies — far above what a collect result can carry.
@@ -2418,6 +2425,19 @@ impl Runner {
         if let Ok(Some(existing)) = self.state.collection(&record.request_id) {
             return Ok(existing);
         }
+        // A prior gather's over-bound refusal reclaimed `out/` to
+        // hold the storage bound — the tombstone preserves the
+        // `limit_exceeded` verdict so a replayed collect or a
+        // chunked-pull `declare` never mis-reads the stripped tree
+        // as `collection_incomplete` over a produced-but-
+        // undeliverable output (#650).
+        let dir = self.request_dir(record);
+        if dir.join(COLLECTION_OVER_BOUND).exists() {
+            return Err(CollectOutcome::Incomplete {
+                code: "limit_exceeded",
+                detail: "collection reclaimed over the output bound".into(),
+            });
+        }
         if record.task_kind == "verify" {
             self.ensure_collection_verify(record)
         } else {
@@ -2486,14 +2506,16 @@ impl Runner {
                 // An over-bound member is refused before its body is
                 // buffered — and the over-limit bodies are reclaimed
                 // so the storage bound holds on disk, not only on the
-                // wire.
+                // wire. The tombstone keeps the verdict durable for
+                // every later collect or declare replay.
                 Err(ReadFailure::OverBound { bytes, bound }) => {
+                    let detail =
+                        format!("{name} is {bytes} bytes; {bound} remain inside the output bound");
+                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
                     let _ = std::fs::remove_dir_all(&out_dir);
                     Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
-                        detail: format!(
-                            "{name} is {bytes} bytes; {bound} remain inside the output bound"
-                        ),
+                        detail,
                     })
                 }
                 // out/ is Worker-writable: a member that exists but is
@@ -2570,12 +2592,14 @@ impl Runner {
                     ));
                 }
                 Err(BundleFailure::OverBound { bytes, bound }) => {
+                    let detail = format!(
+                        "produced object bundle is {bytes} bytes; {bound} remain inside the output bound"
+                    );
+                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
                     let _ = std::fs::remove_dir_all(&out_dir);
                     return Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
-                        detail: format!(
-                            "produced object bundle is {bytes} bytes; {bound} remain inside the output bound"
-                        ),
+                        detail,
                     });
                 }
                 Err(BundleFailure::Failed(detail)) => {
@@ -2750,12 +2774,13 @@ impl Runner {
                     }
                 }
                 Err(ReadFailure::OverBound { bytes, bound }) => {
+                    let detail =
+                        format!("{name} is {bytes} bytes; {bound} remain inside the output bound");
+                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
                     let _ = std::fs::remove_dir_all(&out_dir);
                     return Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
-                        detail: format!(
-                            "{name} is {bytes} bytes; {bound} remain inside the output bound"
-                        ),
+                        detail,
                     });
                 }
                 Err(ReadFailure::NotRegular(detail)) => {
