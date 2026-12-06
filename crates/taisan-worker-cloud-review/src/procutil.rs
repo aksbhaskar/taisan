@@ -52,8 +52,8 @@ impl Outcome {
     }
 }
 
-/// Run `argv0` + `args` with `extra_env` merged onto the ambient
-/// environment, bounded by `timeout`.
+/// Run `argv0` + `args` with `extra_env` overlaid on the sanitized
+/// ambient environment (never inherited), bounded by `timeout`.
 pub fn run(
     argv0: &[String],
     args: &[String],
@@ -106,6 +106,13 @@ fn run_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Never inherit: a deny-listed name in the shim's own environment
+    // must not ride into any child (INV-001). The sanitized ambient set
+    // is the base; `extra_env` overlays it.
+    cmd.env_clear();
+    for (k, v) in ambient_env_sanitized() {
+        cmd.env(k, v);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -135,16 +142,20 @@ fn run_inner(
         let tx = tx.clone();
         {
             thread::spawn(move || {
+                // Drain to EOF even past the capture cap: closing the
+                // read end early would EPIPE-kill a verbose child.
                 let mut left = out_cap + 8192;
                 let mut chunk = [0u8; 8192];
-                while left > 0 {
+                loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => return,
                         Ok(n) => {
-                            if tx.send((tag, chunk[..n].to_vec())).is_err() {
-                                return;
+                            if left > 0 {
+                                if tx.send((tag, chunk[..n].to_vec())).is_err() {
+                                    return;
+                                }
+                                left = left.saturating_sub(n);
                             }
-                            left = left.saturating_sub(n);
                         }
                     }
                 }
@@ -274,4 +285,63 @@ pub fn ambient_env_sanitized() -> Vec<(String, String)> {
     env::vars()
         .filter(|(k, _)| !DENY.contains(&k.as_str()))
         .collect()
+}
+
+// ----------------------------------------------------------------------
+// tests
+// ----------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FIND-002: a deny-listed name in the shim's own environment must
+    /// not reach a spawned child — env_clear + sanitized base, never
+    /// inheritance.
+    #[cfg(unix)]
+    #[test]
+    fn child_env_never_inherits_denied_names() {
+        unsafe {
+            std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", "/leak/me.json");
+            std::env::set_var("GH_TOKEN", "leaktok");
+        }
+        let out = run(
+            &["/usr/bin/env".to_string()],
+            &[],
+            &[],
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .unwrap();
+        unsafe {
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+            std::env::remove_var("GH_TOKEN");
+        }
+        assert!(out.success);
+        let text = out.stdout_text();
+        assert!(!text.contains("GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(!text.contains("GH_TOKEN"));
+        // And the sanitized base still carries PATH so tools resolve.
+        assert!(text.contains("PATH="));
+    }
+
+    /// FIND-003: a child writing past out_cap must drain to EOF, never
+    /// die on EPIPE.
+    #[cfg(unix)]
+    #[test]
+    fn oversized_child_output_drains_without_killing() {
+        let out = run(
+            &["/bin/sh".to_string()],
+            &[
+                "-c".into(),
+                "head -c 65536 /dev/zero | tr '\\0' 'x'; exit 0".into(),
+            ],
+            &[],
+            Duration::from_secs(10),
+            0,
+        )
+        .unwrap();
+        assert!(out.success);
+        assert!(out.stdout.is_empty());
+    }
 }

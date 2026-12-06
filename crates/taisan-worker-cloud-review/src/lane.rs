@@ -362,6 +362,13 @@ pub fn run_review(cfg: &Config, request: &WorkerRequestV2, out_dir: &Path) -> Re
     let started = Instant::now();
 
     let outcome = review_inner(cfg, request, deadline, &mut log);
+    // The staged SA key is secret material at rest — remove it with the
+    // lane regardless of outcome.
+    let _ = fs::remove_file(
+        std::env::temp_dir()
+            .join(format!("taisan-cloud-{}", run_id_for(request)))
+            .join("gcp-key.json"),
+    );
     if let Err(f) = &outcome {
         log.note(format!("{}:{} — {}", f.status, f.reason, f.detail));
     }
@@ -456,18 +463,7 @@ fn review_inner(
 
     // --- resolve the change id → PR number + pin --------------------------
     let pr = resolve_pull(&cfg.gh, &gh_env, &repo, &target.change, deadline, log)?;
-    if pr.head_oid != target.head {
-        return Err(LaneFail::missing(format!(
-            "review target stale: live head {} != bound head {}",
-            pr.head_oid, target.head
-        )));
-    }
-    if pr.base_oid != target_revision {
-        return Err(LaneFail::missing(format!(
-            "review target stale: live base {} != bound target revision {}",
-            pr.base_oid, target_revision
-        )));
-    }
+    check_pull_pins(&pr, &target.head, &target_revision)?;
     log.note(format!("resolved {} -> PR #{}", target.change, pr.number));
 
     // --- capture + snapshot ----------------------------------------------
@@ -751,6 +747,24 @@ fn resolve_pull(
     })
 }
 
+/// The live ref pins must equal the bound target — a moved head or base
+/// means the request's review target no longer exists (INV-002).
+fn check_pull_pins(pr: &PullRef, bound_head: &str, bound_revision: &str) -> Result<(), LaneFail> {
+    if pr.head_oid != bound_head {
+        return Err(LaneFail::missing(format!(
+            "review target stale: live head {} != bound head {}",
+            pr.head_oid, bound_head
+        )));
+    }
+    if pr.base_oid != bound_revision {
+        return Err(LaneFail::missing(format!(
+            "review target stale: live base {} != bound target revision {}",
+            pr.base_oid, bound_revision
+        )));
+    }
+    Ok(())
+}
+
 fn check_capture(
     capture: &Value,
     repo: &str,
@@ -842,15 +856,23 @@ fn write_member(path: &Path, doc: &Value) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Secret material at rest: the file must exist 0600 from creation —
+/// never a umask-window write followed by a chmod (INV-001).
+#[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut f, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `review-bundle-manifest` v1 — every regular file declared with
@@ -1060,10 +1082,12 @@ fn poll(
                 }
             }
             Err(o) => {
+                // A single status call exhausting its own bound is a
+                // transient — loop back and let the top-of-loop check
+                // decide whether the request deadline itself fired.
                 if o.timed_out {
-                    return Err(LaneFail::deadline("status poll hit the deadline"));
+                    log.note("status call hit its bound; re-polling");
                 }
-                // transient — keep polling
             }
         }
         std::thread::sleep(STATUS_POLL.min(remaining(deadline)));
@@ -1356,6 +1380,38 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// INV-002 / FIND-006: live ref pins must equal the bound target —
+    /// a moved head or moved base is a typed miss, never a submission.
+    #[test]
+    fn pull_pins_refuse_a_moved_target() {
+        let pr = PullRef {
+            number: 7,
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+        };
+        assert!(check_pull_pins(&pr, &"b".repeat(40), &"a".repeat(40)).is_ok());
+        let moved_head = PullRef {
+            number: 7,
+            base_oid: "a".repeat(40),
+            head_oid: "c".repeat(40),
+        };
+        let err = check_pull_pins(&moved_head, &"b".repeat(40), &"a".repeat(40)).unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "missing_required_input")
+        );
+        let moved_base = PullRef {
+            number: 7,
+            base_oid: "d".repeat(40),
+            head_oid: "b".repeat(40),
+        };
+        let err = check_pull_pins(&moved_base, &"b".repeat(40), &"a".repeat(40)).unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "missing_required_input")
+        );
     }
 
     #[test]
