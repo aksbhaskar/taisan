@@ -81,6 +81,11 @@ const CHUNKED_PREPARE_CAPABILITY: &str = "chunked_prepare";
 /// `transfer` member — an older endpoint's `incomplete` stays on the
 /// closed inline vocabulary.
 const CHUNKED_COLLECT_CAPABILITY: &str = "chunked_collect";
+/// The most collect legs one pass issues for one request — the pull
+/// drains and mints inside a single shared session, so a large
+/// collection spans passes instead of starving the endpoint's other
+/// bound requests; journaled progress carries what is still owed.
+const MAX_COLLECT_OPS_PER_PASS: usize = 8;
 /// The deterministic transfer id the endpoint declares for a
 /// request's output collection — the same `tr-out-` name
 /// `runner::collection_manifest` mints.
@@ -2136,6 +2141,9 @@ fn drive_collect_transfer(
     // over an accepted prefix neither re-serves nor mis-reads the
     // recorded legs (#650).
     let mut declared: Option<(ExecutorTransferV1, BTreeMap<String, u64>)> = None;
+    // Wire issuances this pass — resends and fresh mints alike count
+    // against the shared session (see MAX_COLLECT_OPS_PER_PASS).
+    let mut issued = 0usize;
     let mut cursor = 1usize;
     while let Some(recorded) = series.get(cursor) {
         cursor += 1;
@@ -2157,19 +2165,25 @@ fn drive_collect_transfer(
                 }
                 receipt
             }
-            None => match issue_or_replay(store, transport, recorded)? {
-                Answer::Receipt(receipt) => *receipt,
-                Answer::Fault => {
-                    faulted(
-                        report,
-                        format!(
-                            "transport fault reissuing collect leg {}",
-                            recorded.operation_id
-                        ),
-                    )?;
+            None => {
+                if issued == MAX_COLLECT_OPS_PER_PASS {
                     return Ok(false);
                 }
-            },
+                issued += 1;
+                match issue_or_replay(store, transport, recorded)? {
+                    Answer::Receipt(receipt) => *receipt,
+                    Answer::Fault => {
+                        faulted(
+                            report,
+                            format!(
+                                "transport fault reissuing collect leg {}",
+                                recorded.operation_id
+                            ),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
         };
         let status = || {
             receipt
@@ -2366,9 +2380,13 @@ fn drive_collect_transfer(
     let (manifest, mut progress) = match declared {
         Some(declared) => declared,
         None => {
+            if issued == MAX_COLLECT_OPS_PER_PASS {
+                return Ok(false);
+            }
             let mut payload = deadline_payload(fields, now_unix_seconds);
             payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
             payload["transfer"] = json!({"phase": "declare"});
+            issued += 1;
             let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)?
             else {
                 faulted(report, "transport fault issuing collect declare".into())?;
@@ -2451,6 +2469,9 @@ fn drive_collect_transfer(
                 break;
             }
             let want = (item.bytes - staged).min(manifest.chunk_size);
+            if issued == MAX_COLLECT_OPS_PER_PASS {
+                return Ok(false);
+            }
             let mut payload = deadline_payload(fields, now_unix_seconds);
             payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
             payload["transfer"] = json!({
@@ -2461,6 +2482,7 @@ fn drive_collect_transfer(
                 "offset": staged,
                 "bytes": want,
             });
+            issued += 1;
             let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)?
             else {
                 faulted(report, "transport fault issuing collect chunk".into())?;
@@ -2608,6 +2630,9 @@ fn drive_collect_transfer(
             faulted(report, format!("collection transfer finalize: {e}"))?;
             return Ok(false);
         }
+    }
+    if issued == MAX_COLLECT_OPS_PER_PASS {
+        return Ok(false);
     }
     let manifest_json = serde_json::to_value(&manifest)
         .map_err(|e| ExecError::Fault(format!("transfer manifest cannot serialize: {e}")))?;

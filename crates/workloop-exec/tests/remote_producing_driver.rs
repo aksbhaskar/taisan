@@ -4366,3 +4366,224 @@ fn a_finished_collect_reclaims_its_scratch_trees() {
         vec!["Success".to_string()]
     );
 }
+
+/// A declared manifest whose serving granularity implies more legs
+/// than the receiver's op bound is a deterministic `limit_exceeded`
+/// — produced-but-undeliverable, pausing for repair — never a
+/// million-leg wedge on the shared session.
+#[test]
+fn a_degenerate_chunk_size_seals_limit_exceeded() {
+    let rig = rig("collect-degenerate-chunk");
+    let seeded = seed_remote_coding(&rig, "remote-collect-degenerate");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest_req = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "dg",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest_req)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    let big_log: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log.clone(), "out/runtime.log"),
+        ],
+    );
+    // The endpoint declares a wire-valid but degenerate manifest:
+    // chunk_size 1 implies ~1.2M recorded legs for this collection.
+    let degenerate = ExecutorTransferV1::declared(
+        format!("tr-out-{}", seeded.request_id),
+        "col-1",
+        1,
+        vec![
+            TransferItemV1 {
+                item_id: "handoff.json".into(),
+                path: "handoff.json".into(),
+                bytes: product.handoff.len() as u64,
+                digest: item_content_digest(&product.handoff),
+            },
+            TransferItemV1 {
+                item_id: "runtime.log".into(),
+                path: "runtime.log".into(),
+                bytes: big_log.len() as u64,
+                digest: item_content_digest(&big_log),
+            },
+        ],
+    )
+    .expect("degenerate manifest still parses");
+    factory.collect_declare_answer(json!({
+        "status": "pending",
+        "transfer_id": degenerate.transfer_id,
+        "next_offset": 0,
+        "manifest": serde_json::to_value(&degenerate).unwrap(),
+    }));
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("limit_exceeded"));
+    assert_eq!(row.state, ExecutorCollectionState::Invalid);
+    // No chunk leg ever mints against the degenerate declaration.
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .all(|c| c.payload["transfer"]["phase"] != "chunk"),
+        "a manifest over the leg bound mints no chunk ops"
+    );
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(
+        execution.state,
+        ExecutionState::Paused,
+        "the undeliverable collection pauses for repair"
+    );
+}
+
+/// One pass issues at most MAX_COLLECT_OPS_PER_PASS legs for one
+/// request — a collection whose pull needs more spans passes over
+/// journaled progress instead of holding the shared session.
+#[test]
+fn a_large_pull_spreads_its_legs_across_passes() {
+    let rig = rig("collect-leg-cap");
+    let seeded = seed_remote_coding(&rig, "remote-collect-leg-cap");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(
+        &rig,
+        "lc",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    // declare + 4 log chunks + 3 small items + finalize = 9 legs —
+    // one over the per-pass bound.
+    let big_log: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("objects.bundle", product.bundle.clone(), "git:bundle"),
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+
+    let collect_legs = |factory: &ScriptedFactory| -> usize {
+        factory
+            .sent()
+            .iter()
+            .filter(|c| {
+                c.operation_kind == OperationKind::Collect && c.payload.get("transfer").is_some()
+            })
+            .count()
+    };
+    let drive = || {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    };
+    drive();
+    drive();
+
+    assert_eq!(
+        collect_legs(&factory),
+        8,
+        "the pull stops at the per-pass leg bound"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        None,
+        "the collection is still open mid-pull"
+    );
+
+    drive();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "the journaled resume finishes the pull on the next pass"
+    );
+    assert_eq!(collect_legs(&factory), 9);
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Success".to_string()]
+    );
+}
