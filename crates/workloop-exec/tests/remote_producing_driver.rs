@@ -2158,6 +2158,30 @@ fn an_unavailable_report_on_an_incomplete_collection_records_its_own_class() {
     );
 }
 
+/// A positive claim can never ride over the collection's sealed
+/// verdict: `success`/`negative` reports on an invalid collection
+/// record the row's closed `invalid` reason, never their own class —
+/// only the terminal classes carry the produce lane's verdict (#641).
+#[test]
+fn a_positive_report_on_an_incomplete_collection_records_the_rows_reason() {
+    for key in ["positive-success", "positive-negative"] {
+        let rig = rig(key);
+        let (status, reason) = if key == "positive-success" {
+            ("success", "completed")
+        } else {
+            ("negative", "checks_failed")
+        };
+        let seeded = drive_incomplete_report_collection(&rig, key, status, reason);
+        let row = collection_row(&rig.store, &seeded.request_id);
+        assert_eq!(row.invalid_reason.as_deref(), Some("collection_incomplete"));
+        assert_eq!(
+            report_classifications(&rig.store, &seeded.execution_id),
+            vec!["Invalid { reasons: [\"collection_incomplete\"] }".to_string()],
+            "{key}: a {status} claim falls back to the sealed verdict"
+        );
+    }
+}
+
 /// A handoff that names the branch-start commit as `produced_commit`
 /// — the writer committed nothing — records the same
 /// `nothing_produced` verdict the local handoff records.

@@ -1877,9 +1877,11 @@ fn fence_corrupt_collection(
 /// evidence, so a reason sealed before any item read
 /// (`limit_exceeded`) keeps its closed class instead of classifying
 /// refused wire bytes — then classify under the request's recorded
-/// binding exactly as `collect_items` classifies a `Collected` row's —
-/// a worker's `failed`/`unavailable` report records its own class
-/// instead of the collection's invalid reason lumped over it (#641).
+/// binding exactly as `collect_items` classifies a `Collected` row's.
+/// Only a worker's `failed`/`unavailable` report records its own
+/// class over the sealed row (#641); a `success`/`negative` claim can
+/// never upgrade produce the contract refused to adopt, so it falls
+/// back to the collection's closed reason.
 /// A `collection_incomplete` row that carried no report member is
 /// `Absent`; a member whose bytes cannot be re-derived or were never
 /// retained — no recorded receipt, a decoded body that fails the
@@ -1987,7 +1989,23 @@ fn emit_terminal_collection_report(
                 },
                 wire.budget.max_report_bytes,
             );
-            (classified.classification, Some(evidence))
+            // Only the report's terminal classes may ride over the
+            // collection's sealed verdict (#641): a `success`/
+            // `negative` claim over an invalid collection is a rosy
+            // claim against produce the contract never adopted, so it
+            // falls back to the row's closed reason — while a
+            // malformed report keeps its own `invalid` diagnosis.
+            let classification = match classified.classification {
+                failure @ ReportClassification::Failure { .. } => failure,
+                ReportClassification::Unavailable => ReportClassification::Unavailable,
+                ReportClassification::Invalid { reasons } => {
+                    ReportClassification::Invalid { reasons }
+                }
+                _ => ReportClassification::Invalid {
+                    reasons: vec![reason],
+                },
+            };
+            (classification, Some(evidence))
         }
         (Some(_entry), None) => (
             ReportClassification::Invalid {
