@@ -262,7 +262,11 @@ session handle.
   `inconclusive` member — `inconclusive` when any verdicts
   `inconclusive` (a completed-but-unproven assessment — never
   `success`, never `failed`), and `success` only when every member
-  conforms.
+  conforms. The supervisor applies the same precedence when a report
+  contradicts it: `status: inconclusive` carrying a `violates` member
+  classifies `negative`, and one backing no well-formed
+  `inconclusive` member is `invalid` (`report.contradictory`, v0.3
+  §6.1) — never `unproven`.
 - **Claims are mechanical.** `claimed_head` is `git rev-parse HEAD`
   read by the shim, `claimed_checks` are the declared
   `verification_argv` commands **run by the shim itself** (argv, exit

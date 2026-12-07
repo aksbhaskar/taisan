@@ -1774,7 +1774,42 @@ pub fn classify_report(
     let classification = match report.status {
         WorkerReportStatus::Success => ReportClassification::Success,
         WorkerReportStatus::Negative => ReportClassification::Negative,
-        WorkerReportStatus::Inconclusive => ReportClassification::Unproven,
+        WorkerReportStatus::Inconclusive => {
+            // `inconclusive` claims the pass completed with at least
+            // one honestly unproven item and no violation (#660). The
+            // member claims outrank the status where they contradict
+            // it — a `violates` member classifies `negative` (the
+            // same disposition a status-level violation earns), and
+            // a member list backing no `inconclusive` claim, or
+            // carrying a member the closed member grammar rejects,
+            // never validates at all. Member-aware classification
+            // keeps the pre-publication and post-publication
+            // dispositions of one report identical.
+            let mut violates = false;
+            let mut unproven = false;
+            let mut malformed = false;
+            for member in &report.invariant_items {
+                match ReportInvariantItem::parse_member(member) {
+                    Ok(item) => match item.verdict {
+                        ReportItemVerdict::Violates => violates = true,
+                        ReportItemVerdict::Inconclusive => unproven = true,
+                        ReportItemVerdict::Conforms => {}
+                    },
+                    Err(_) => malformed = true,
+                }
+            }
+            if violates {
+                ReportClassification::Negative
+            } else if malformed || !unproven {
+                return invalid(vec![
+                    "report.contradictory: status inconclusive backed by no well-formed \
+                     inconclusive invariant_items member"
+                        .into(),
+                ]);
+            } else {
+                ReportClassification::Unproven
+            }
+        }
         WorkerReportStatus::Unavailable => ReportClassification::Unavailable,
         WorkerReportStatus::Refused
         | WorkerReportStatus::LimitReached
@@ -2666,6 +2701,66 @@ mod tests {
         let classified = classify_report(&raw, &binding, 1_048_576);
         assert_eq!(classified.classification, ReportClassification::Unproven);
         assert!(classified.report.is_some());
+    }
+
+    /// An `inconclusive` report whose members contradict the status
+    /// never classifies `unproven` (#660): a `violates` member
+    /// outranks the status's "no violation" implication — the carried
+    /// violation claim classifies `negative`; a member list backing
+    /// no well-formed `inconclusive` claim is `invalid`
+    /// (`report.contradictory`). One member-aware classification
+    /// keeps the pre-publication and post-publication dispositions of
+    /// the same report identical.
+    #[test]
+    fn a_contradictory_inconclusive_report_never_classifies_unproven() {
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            ..doc_binding()
+        };
+        for (items, expect_negative) in [
+            (
+                serde_json::json!([
+                    {"id": "no-todo", "verdict": "violates", "refs": []},
+                    {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
+                ]),
+                true,
+            ),
+            (
+                serde_json::json!([
+                    {"id": "no-todo", "verdict": "conforms", "refs": []},
+                    {"id": "tests-pass", "verdict": "conforms", "refs": []},
+                ]),
+                false,
+            ),
+            (serde_json::json!([]), false),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+            value["role"] = serde_json::Value::String("invariant_check".into());
+            value["status"] = serde_json::Value::String("inconclusive".into());
+            value["reason"] = serde_json::json!({"code": "completed"});
+            value["invariant_items"] = items;
+            value["report_digest"] =
+                serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+            let raw = canonical_json(&value);
+            let classified = classify_report(&raw, &binding, 1_048_576);
+            if expect_negative {
+                assert_eq!(
+                    classified.classification,
+                    ReportClassification::Negative,
+                    "a carried violation claim classifies negative"
+                );
+            } else {
+                match classified.classification {
+                    ReportClassification::Invalid { ref reasons } => assert!(
+                        reasons
+                            .iter()
+                            .any(|r| r.starts_with("report.contradictory")),
+                        "{reasons:?}"
+                    ),
+                    ref other => panic!("expected invalid, got {other:?}"),
+                }
+            }
+        }
     }
 
     /// `inconclusive` admits only `completed`: any other reason code

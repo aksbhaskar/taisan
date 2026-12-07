@@ -376,8 +376,10 @@ fn bind_invariant_check(
     // `violates` member, or no `inconclusive` member at all — is a
     // contradictory claim (`inconclusive` means the pass completed
     // with at least one honestly unproven item and no violation):
-    // contradictory claims never seal either — recorded incomplete
-    // evidence (#660).
+    // `classify_report` already reclassifies that shape `negative` /
+    // `invalid` at ingestion; this guard is the binding-depth check
+    // that a contradictory claim can never seal either — recorded
+    // incomplete evidence (#660).
     let unproven_contradiction = matches!(gathered.classification, ReportClassification::Unproven)
         && (items
             .iter()

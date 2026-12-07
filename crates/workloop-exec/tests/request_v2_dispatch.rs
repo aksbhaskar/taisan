@@ -5424,9 +5424,11 @@ fn an_inconclusive_invariant_check_binds_a_complete_unproven_assessment() {
 }
 
 /// #660: an `inconclusive` report carrying a `violates` member
-/// contradicts its own status — the assessment never seals complete;
-/// the violation claim itself is still recorded evidence the lane
-/// dispositions as `invariant_violation`.
+/// contradicts its own status — `classify_report` classifies the
+/// carried violation claim `negative` (the member outranks the
+/// status's "no violation" implication), so the assessment never
+/// seals complete; the violation claim itself is still recorded
+/// evidence the lane dispositions as `invariant_violation`.
 #[test]
 fn an_inconclusive_report_carrying_a_violation_is_contradictory() {
     let rig = assess_rig(
@@ -5477,10 +5479,11 @@ fn an_inconclusive_report_carrying_a_violation_is_contradictory() {
 /// #660: an `inconclusive` report whose members all `conforms`
 /// contradicts its own status just as a carried `violates` does —
 /// the pass claims at least one unproven item its members do not
-/// name. The contradictory claim never seals complete: the bound
-/// assessment stays `complete:false` evidence and the lane takes the
-/// bounded re-check path instead of wedging `waiting` on a report
-/// the completion gate can never count.
+/// name. `classify_report` refuses the contradictory claim at
+/// ingestion (`invalid`, `report.contradictory`): no assessment
+/// binds, and the lane takes the bounded re-check path on every
+/// subject the way it does for any rejected report — never a wedge,
+/// never a publish.
 #[test]
 fn an_inconclusive_report_with_no_unproven_member_is_contradictory() {
     let rig = assess_rig(
@@ -5497,19 +5500,21 @@ fn an_inconclusive_report_with_no_unproven_member_is_contradictory() {
         true,
     );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
-    let facts = assessment_facts(&rig.store, &rig.work_id);
-    assert_eq!(facts.len(), 1, "{facts:?}");
     assert!(
-        !facts[0].0,
-        "an unproven claim no member backs never seals complete: {facts:?}"
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "a contradictory claim binds no assessment"
     );
-    assert_eq!(
-        facts[0].1.as_slice(),
-        [
-            ("no-todo".to_string(), AssessmentVerdict::Positive),
-            ("tests-pass".to_string(), AssessmentVerdict::Positive),
-        ],
-        "the claim evidence is retained, complete:false"
+    assert!(
+        report_facts(&rig.store, &rig.execution_id)
+            .iter()
+            .any(|f| matches!(
+                f,
+                ObservationFact::WorkerReport {
+                    classification: ReportClassification::Invalid { reasons },
+                    ..
+                } if reasons.iter().any(|r| r.starts_with("report.contradictory"))
+            )),
+        "the contradictory claim records the invalid classification"
     );
     // The incomplete assessment re-drives the lane through the bounded
     // recheck mint — never the publish gate, never an open-ended
@@ -5569,6 +5574,94 @@ fn a_pending_inconclusive_check_settles_invariant_unproven() {
             .iter()
             .all(|i| i.work_id != rig.work_id),
         "no publication intent mints over an unproven revision"
+    );
+}
+
+/// #660 pre-publication shape: a `violates` member inside an
+/// `inconclusive` report is classified `negative` at ingestion —
+/// the carried violation claim settles the pending revision as
+/// `invariant_violation` paused for an operator decision, exactly
+/// the disposition the identical report earns on the current head.
+/// The status's "no violation" implication never downgrades a
+/// member's violation claim to `invariant_unproven`.
+#[test]
+fn a_pending_inconclusive_check_carrying_a_violation_pauses_invariant_violation() {
+    let rig = assess_rig(
+        "ic-pend-inc-viol",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the pending revision's violation claim pauses the lane: {decisions:?}"
+    );
+}
+
+/// #660 pre-publication shape: an `inconclusive` report backing no
+/// `inconclusive` member is `invalid` at ingestion — the pending
+/// revision takes the same bounded re-check the rejected report
+/// earns on the current head instead of settling `invariant_unproven`
+/// on a claim no member backs.
+#[test]
+fn a_pending_inconclusive_check_with_no_unproven_member_rechecks() {
+    let rig = assess_rig(
+        "ic-pend-inc-conform",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_ne!(
+        e.state,
+        ExecutionState::Failed,
+        "a contradictory claim never settles a terminal code: {e:?}"
+    );
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the rejected report re-drives the lane: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
     );
 }
 
