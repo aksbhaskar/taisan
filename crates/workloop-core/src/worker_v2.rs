@@ -1815,17 +1815,19 @@ pub fn classify_report(
             if violates {
                 ReportClassification::Negative
             } else {
-                // Exact coverage when the approved set resolved:
-                // each approved id claimed exactly once, nothing
-                // else. `None` — a non-check role or an unresolved
-                // set — cannot verify coverage at this boundary and
-                // checks shape only.
+                // Exact coverage when the approved set resolved —
+                // the same predicate the binder's `assess_items`
+                // applies: each approved id claimed exactly once and
+                // every claimed id approved (a set with duplicate
+                // entries still asks for one claim per id). `None` —
+                // a non-check role or an unresolved set — cannot
+                // verify coverage at this boundary and checks shape
+                // only.
                 let covered = !malformed
                     && binding.invariant_set.is_none_or(|set| {
-                        claimed.len() == set.len()
-                            && set
-                                .iter()
-                                .all(|id| claimed.iter().filter(|c| *c == id).count() == 1)
+                        set.iter()
+                            .all(|id| claimed.iter().filter(|c| *c == id).count() == 1)
+                            && claimed.iter().all(|c| set.contains(c))
                     });
                 if !unproven || !covered {
                     return invalid(vec![
@@ -2816,6 +2818,41 @@ mod tests {
                     ref other => panic!("expected invalid, got {other:?}"),
                 }
             }
+        }
+        // Coverage is the binder's `assess_items` predicate verbatim:
+        // an approved set the installation config permits to carry
+        // duplicate ids still asks for one claim per id and lets no
+        // unknown id satisfy a count — `[no-todo, bogus]` is never
+        // exact coverage of `[no-todo, tests-pass, tests-pass]`.
+        let dup_set = vec![
+            "no-todo".to_string(),
+            "tests-pass".to_string(),
+            "tests-pass".to_string(),
+        ];
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            invariant_set: Some(&dup_set),
+            ..doc_binding()
+        };
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["role"] = serde_json::Value::String("invariant_check".into());
+        value["status"] = serde_json::Value::String("inconclusive".into());
+        value["reason"] = serde_json::json!({"code": "completed"});
+        value["invariant_items"] = serde_json::json!([
+            {"id": "no-todo", "verdict": "conforms", "refs": []},
+            {"id": "bogus", "verdict": "inconclusive", "refs": []},
+        ]);
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        match classify_report(&raw, &binding, 1_048_576).classification {
+            ReportClassification::Invalid { ref reasons } => assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.starts_with("report.contradictory")),
+                "{reasons:?}"
+            ),
+            ref other => panic!("expected invalid, got {other:?}"),
         }
     }
 
