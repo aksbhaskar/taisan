@@ -1,10 +1,14 @@
 # Per-change security review — issue #658 / PR #662 (remote-verify over the §6 chunked transfer)
 
-- **Reviewed head**: `f4a98e71` (branch `issue-658-agent`, plus the
-  review-round fixes recorded below; this document rides in the same
-  commit as those fixes and reviews the same code).
-- **Reviewer**: conv662 converge pass against PR verdict
-  `2269ebe79be6` (head `f4a98e716ec0`), 2026-12-07.
+- **Reviewed heads**: `f4a98e71` (implementation head) and the
+  review-round fix heads `4aea3d25`, `ec06befa`, `b0b5d18e`, plus the
+  collect-tail deadline terminal recorded in the findings table —
+  this document rides in the same commit as that fix (branch
+  `issue-658-agent`).
+- **Reviewer**: conv662 converge pass against PR verdicts
+  `2269ebe79be6` (head `f4a98e716ec0`), `c43df25e6e9f` (head
+  `4aea3d258a6a`), and `2959697571ea` (head `b0b5d18eea19`),
+  2026-12-07.
 - **Scope**: coordinator-side
   `crates/workloop-exec/src/remote_verify.rs`
   (`drive_prepare_transfer`, `issue_prepare_leg`, `leg_answer`,
@@ -98,14 +102,16 @@
 | `sweep_collect_scratch` kept only live worker request ids / pending report requests, so every reconcile pass reclaimed an in-flight (or completed) verify pull's `remote-collect-transfer/<verification_id>` journal — defeating the journaled resume and forcing full re-downloads or deadline failure (same verdict, remote_verify.rs:1660) | Resolved in-change — the keep set covers `sanitize_key(verification_id)` for every non-terminal verification run via `live_verification_runs`; terminal runs' trees reclaim on the next pass | `crates/workloop-exec/src/remote_driver.rs` `sweep_collect_scratch`, `crates/workloop-core/src/store.rs` `live_verification_runs`, `crates/workloop-store/src/sqlite.rs` |
 | The first keep-set revision derived live runs from `incomplete_handoffs()`, which excludes the `Acknowledged` state verification only ever runs under — in production the verify journal was still never kept (verdict `c43df25e6e9f`, remote_driver.rs:1308) | Resolved in-change — the keep derives from the run set itself (`live_verification_runs`), never the handoff scan; the regression now seeds `HandoffState::Acknowledged`, the state verification actually runs under | `crates/workloop-exec/tests/remote_producing_driver.rs` `a_live_verify_pull_journal_survives_the_collect_sweep` |
 | Missing per-change security-review record for a required-tier diff (same verdict, docs tier) | Resolved by this document | `docs/security/reviews/` |
+| A `collect_pull` run on a session that never declares `chunked_collect` deferred forever — the collect tail's only deadline terminal lived inside the no-stop-proof arm, so stop proof held + `collect_pull` set meant `CollectLeg::Pending` every pass, the run never terminated, and `sweep_collect_scratch` kept its `remote-collect-transfer` journal indefinitely (verdict `2959697571ea`, remote_verify.rs:1672) | Resolved in-change — a spent run deadline with the collection still outstanding now terminates `refused` from the stop-proof-held arm, covering the bare-probe wait and the pull deferral alike; `VERIFY_RUN_MARGIN_SECONDS` prices collection into that deadline. Regression `a_collect_pull_outstanding_past_the_run_deadline_refuses` fails on the unbounded code | `crates/workloop-exec/src/remote_verify.rs` `drive_run` collect arm, `crates/workloop-exec/tests/remote_verify_driver.rs` |
 
 ## Residual risk
 
-- **A pull open on a permanently non-capable session waits for the
-  run deadline**: the gate mints nothing, so the wait spends no
-  wire attempts — the honest terminal stays deadline-abandon, the
-  same shape #650's note accepts for a permanently unproven
-  endpoint.
+- **A pull open on a permanently non-capable session terminates at
+  the run deadline**: the gate mints nothing, so the wait spends no
+  wire attempts, and a spent deadline with the collection still
+  outstanding refuses terminally — `VERIFY_RUN_MARGIN_SECONDS`
+  already prices the collect tail into that bound, the same shape
+  #650's note accepts for a permanently unproven endpoint.
 - **Journaled pull prefixes are bounded per run, reclaimed on
   terminal**: `remote-collect-transfer/<verification_id>` is
   capped by `TransferBound::output` (`max_output_bytes`,

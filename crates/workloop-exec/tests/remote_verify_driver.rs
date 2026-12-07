@@ -2099,6 +2099,61 @@ fn a_resumed_collect_pull_never_mints_on_a_non_capable_session() {
 }
 
 #[test]
+fn a_collect_pull_outstanding_past_the_run_deadline_refuses() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("collect-pull-overdue", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // Same in-flight pull as the resume regression, but the run's
+    // deadline — which prices staging and collection into its margin
+    // — is already spent: a session that can never serve the pull
+    // leaves the run waiting forever, so the collect tail refuses at
+    // the deadline instead.
+    let run = VerificationRunRecord {
+        verification_id: verification_id.clone(),
+        artifact_id: aid.clone(),
+        endpoint_id: EXECUTOR.into(),
+        bound_incarnation_id: INCARNATION.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW - 1,
+        phase: "stopping".into(),
+        stop_intent: true,
+        collection_body: None,
+        collection_digest: None,
+        detail: Some(json!({"stop_receipt": "d".repeat(64), "collect_pull": true}).to_string()),
+        updated_seq: 0,
+    };
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = run.clone();
+            row.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) =
+        ScriptedFactory::capable(vec![], vec!["artifact_verification", "chunked_prepare"]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert!(
+        factory.sent().is_empty(),
+        "a spent deadline mints nothing: {:?}",
+        factory.sent()
+    );
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+}
+
+#[test]
 fn a_served_body_failing_the_manifest_refuses_the_collection() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("collect-corrupt", argv_set.clone(), vec![]);

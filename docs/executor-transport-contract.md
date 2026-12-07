@@ -313,13 +313,19 @@ receipt is immutable and replays byte-for-byte.
 
 `transfer_id` and `collection_id` are bounded wire tokens in the request-safe
 identifier grammar — a `verify/<artifact_id>[/<attempt>]` request id, carrying
-`/`, is not one. A request whose id is a valid token binds `collection_id` to
-that id; any other request binds the deterministic derived token
+`/`, is not one. A request's bound collection token is the request id itself
+when it is already a valid token, else the deterministic derived token
 `col-<sha256_hex("taisan.executor.collection-id.v1", request_id)[..16]>`, which
-both peers compute from the request id alone. The collection's input and output
-transfers declare `tr-in-`/`tr-out-` over the bound token. A manifest naming
-any other collection is `request_identity_mismatch`, the same refusal as a
-foreign request id.
+both peers compute from the request id alone; the input and output transfer
+sessions declare `tr-in-`/`tr-out-` over that bound token. In the input
+direction the coordinator is the sender, and a manifest naming any collection
+other than the bound token is `request_identity_mismatch`, the same refusal as
+a foreign request id. The durable output collection the endpoint commits —
+served inline or over the chunked pull — always carries the derived
+`col-<digest>` token, even when the request id is itself a valid token; in the
+collect direction a leg naming a foreign transfer or collection is
+`conflicting_replay`/`invalid`, and an acknowledgement mismatching the durable
+identity is `acknowledgement_conflict`.
 
 The same machinery carries the collect direction when the endpoint declares
 `chunked_collect`. The endpoint is the sender and its retained collection

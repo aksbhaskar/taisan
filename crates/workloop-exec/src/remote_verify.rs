@@ -1173,11 +1173,29 @@ fn drive_run(
                         return Ok(());
                     }
                 }
-                // Stop proof held — collect is authorized by the
-                // proving receipt's digest. A pull in flight skips the
-                // bare probe and resumes directly: the bare answer it
-                // would get is the `incomplete`/`limit_exceeded` that
-                // engaged the pull in the first place.
+                // Stop proof held — the collect tail (bare probe or
+                // §6 pull) is budgeted inside the run's deadline:
+                // VERIFY_RUN_MARGIN_SECONDS prices staging and
+                // collection into it, so a spent deadline with the
+                // body still outstanding refuses rather than waiting
+                // on sessions that may never arrive.
+                if now_unix_seconds >= run.deadline_unix_seconds {
+                    return terminal_refused(
+                        store,
+                        remote,
+                        run,
+                        &mut detail,
+                        handoff,
+                        &seed.verification_argv,
+                        recorded,
+                        "verification deadline elapsed with the collection still outstanding",
+                    );
+                }
+                // Collect is authorized by the proving receipt's
+                // digest. A pull in flight skips the bare probe and
+                // resumes directly: the bare answer it would get is
+                // the `incomplete`/`limit_exceeded` that engaged the
+                // pull in the first place.
                 let receipt = if detail.collect_pull {
                     None
                 } else {
