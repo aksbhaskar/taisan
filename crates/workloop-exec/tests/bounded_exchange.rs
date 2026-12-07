@@ -447,14 +447,14 @@ fn read_pgid_marker(path: &Path) -> Option<i32> {
 /// proves the kill — not the children's own exit — emptied the group.
 const GROUP_TEARDOWN_BACKSTOP: Duration = Duration::from_secs(20);
 
-/// Wait until no process carries `pgid`, returning as soon as the
-/// group is observed empty. The wait is driven by that observation;
+/// Wait until no live process carries `pgid`, returning as soon as
+/// the group is observed dead. The wait is driven by that observation;
 /// the backstop only bounds a group that never goes away, so a
 /// loaded host delays the result instead of failing it.
 fn wait_for_group_teardown(pgid: i32) -> bool {
     let backstop = Instant::now() + GROUP_TEARDOWN_BACKSTOP;
     loop {
-        if group_member_count(pgid) == 0 {
+        if live_group_member_count(pgid) == 0 {
             return true;
         }
         if Instant::now() >= backstop {
@@ -464,19 +464,23 @@ fn wait_for_group_teardown(pgid: i32) -> bool {
     }
 }
 
-/// Count processes whose process group id equals `pgid`.
-fn group_member_count(pgid: i32) -> usize {
+/// Count live processes whose process group id equals `pgid`. A
+/// killed member stays in the table as a zombie, still carrying the
+/// pgid, until its parent reaps it — and an orphan's new parent may
+/// never do so (CI's PID 1 does not) — so zombies are not counted:
+/// they are proof the kill landed, not survivors.
+fn live_group_member_count(pgid: i32) -> usize {
     let out = std::process::Command::new("ps")
-        .args(["-axo", "pid=,pgid="])
+        .args(["-axo", "pgid=,stat="])
         .output()
         .expect("ps runs");
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
-            l.split_whitespace()
-                .nth(1)
-                .and_then(|p| p.parse::<i32>().ok())
-                == Some(pgid)
+            let mut cols = l.split_whitespace();
+            let member = cols.next().and_then(|p| p.parse::<i32>().ok()) == Some(pgid);
+            let zombie = cols.next().is_some_and(|stat| stat.starts_with('Z'));
+            member && !zombie
         })
         .count()
 }
