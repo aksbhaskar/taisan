@@ -28,6 +28,17 @@
 
 - PR titles and descriptions are written in English.
 
+## Development
+
+- Follow [docs/development-policy.md](docs/development-policy.md).
+  Classify the change and define contract-derived verification before
+  behavior-changing implementation. Use decision tables, contract
+  matrices or fault models where the affected behavior warrants them;
+  keep localized changes lightweight.
+- Retain the plan, expected outcomes and verification evidence in the
+  Issue/PR or referenced design note. Update the contract and regression
+  tests when review exposes a missing design case.
+
 ## Releases
 
 - Plan and execute release acceptance according to `docs/release-policy.md`.

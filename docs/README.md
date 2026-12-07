@@ -24,6 +24,7 @@ Start with the [installation and operation guide](v0.3-installation.md) and [pub
 - [v0.3 installation and operation](v0.3-installation.md) — clean install, the executable Worker wire, pinned delivery, operation with captured non-live output, cutover, drain, and rollback.
 - [v0.3 owner-run checklist](v0.3-owner-acceptance-checklist.md) — real-Worker acceptance scenarios and expected results.
 - [v0.3 evidence template](v0.3-evidence-template.md) — labeled fixture/contract versus owner-run live evidence for the real-Worker run.
+- [Development policy](development-policy.md) — risk-based verification planning, contract-derived tests, review and continuous improvement.
 - [Release policy](release-policy.md) — acceptance classes, release gates, evidence reuse, candidate identity, and owner sign-off.
 - [Binary distribution](distribution.md) — the cargo-dist release pipeline, shipped packages, binary install routes, and owner-side release prerequisites.
 - [Decisions and open questions](decisions.md) — assumptions to test before expanding the design.
