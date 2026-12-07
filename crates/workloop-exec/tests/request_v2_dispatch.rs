@@ -5474,6 +5474,68 @@ fn an_inconclusive_report_carrying_a_violation_is_contradictory() {
     );
 }
 
+/// #660: an `inconclusive` report whose members all `conforms`
+/// contradicts its own status just as a carried `violates` does —
+/// the pass claims at least one unproven item its members do not
+/// name. The contradictory claim never seals complete: the bound
+/// assessment stays `complete:false` evidence and the lane takes the
+/// bounded re-check path instead of wedging `waiting` on a report
+/// the completion gate can never count.
+#[test]
+fn an_inconclusive_report_with_no_unproven_member_is_contradictory() {
+    let rig = assess_rig(
+        "ic-inc-conform",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(
+        !facts[0].0,
+        "an unproven claim no member backs never seals complete: {facts:?}"
+    );
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Positive),
+            ("tests-pass".to_string(), AssessmentVerdict::Positive),
+        ],
+        "the claim evidence is retained, complete:false"
+    );
+    // The incomplete assessment re-drives the lane through the bounded
+    // recheck mint — never the publish gate, never an open-ended
+    // `waiting` that only the work-wide time limit would break.
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the contradictory report re-drives the lane: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
 /// #660 pre-publication shape: the check judged the pending produced
 /// revision and honestly reported it unproven — the publish it judged
 /// never lands; the lane settles `invariant_unproven` directly rather
