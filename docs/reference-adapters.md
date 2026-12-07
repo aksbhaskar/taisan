@@ -257,6 +257,11 @@ session handle.
   validated against the closed member shapes before entering the
   report — a malformed member or missing block is a typed `failed`
   report, never a silently dropped member and never an empty success.
+  A completed `invariant_check` pass reports `negative` when any
+  member verdicts `violates`, `inconclusive` when any verdicts
+  `inconclusive` (a completed-but-unproven assessment — never
+  `success`, never `failed`), and `success` only when every member
+  conforms.
 - **Claims are mechanical.** `claimed_head` is `git rev-parse HEAD`
   read by the shim, `claimed_checks` are the declared
   `verification_argv` commands **run by the shim itself** (argv, exit

@@ -6461,6 +6461,21 @@ fn invariant_lane_gate(
                             // assessment decides completion.
                             return Ok(true);
                         }
+                        if classification == ReportClassification::Unproven {
+                            // A completed-but-unproven verdict on the
+                            // pending revision is settled evidence
+                            // (#575): the publish it judged can never
+                            // land, and a recheck re-judges the same
+                            // bound revision — the same named terminal
+                            // the post-publish path settles under.
+                            fail_terminal(
+                                tx,
+                                execution,
+                                "invariant_unproven",
+                                "invariant check completed but unproven on the pending revision",
+                            )?;
+                            return Ok(false);
+                        }
                         // A settled negative claim on the pending
                         // revision never authorizes the publish it
                         // already judged.

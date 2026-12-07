@@ -1564,6 +1564,15 @@ fn write_report(
                     .any(|m| m.get("verdict").and_then(|v| v.as_str()) == Some("violates"))
                 {
                     ("negative", "invariant_violated")
+                } else if invariant_items
+                    .iter()
+                    .any(|m| m.get("verdict").and_then(|v| v.as_str()) == Some("inconclusive"))
+                {
+                    // #660: a completed pass with unproven items is
+                    // its own class — never `success` (unproven must
+                    // not read as a positive claim) and never
+                    // `failed` (nothing about the evaluation failed).
+                    ("inconclusive", "completed")
                 } else {
                     ("success", "completed")
                 }

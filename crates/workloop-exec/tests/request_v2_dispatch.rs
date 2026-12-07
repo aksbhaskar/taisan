@@ -5363,6 +5363,153 @@ fn invariant_item_verdicts_map_to_assessment_verdicts() {
     );
 }
 
+/// #660: an `inconclusive`/`completed` report is the
+/// completed-but-unproven class — the binder mints a complete
+/// assessment carrying the honest per-item verdicts, the report fact
+/// records `unproven`, and the lane settles the `invariant_unproven`
+/// terminal (#575) instead of reading the items as a positive claim.
+#[test]
+fn an_inconclusive_invariant_check_binds_a_complete_unproven_assessment() {
+    let rig = assess_rig(
+        "ic-unproven",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(
+        facts[0].0,
+        "a completed unproven pass is complete evidence: {facts:?}"
+    );
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Positive),
+            ("tests-pass".to_string(), AssessmentVerdict::Inconclusive),
+        ]
+    );
+    // The classification is recorded on the report fact itself — the
+    // durable evidence names the settled class the worker claimed.
+    let classifications: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&rig.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::WorkerReport { classification, .. } => Some(classification),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        classifications.contains(&ReportClassification::Unproven),
+        "the report fact records the unproven class: {classifications:?}"
+    );
+    // The lane settles the named terminal — settled evidence, never
+    // a publish and never an open-ended hold.
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
+/// #660: an `inconclusive` report carrying a `violates` member
+/// contradicts its own status — the assessment never seals complete;
+/// the violation claim itself is still recorded evidence the lane
+/// dispositions as `invariant_violation`.
+#[test]
+fn an_inconclusive_report_carrying_a_violation_is_contradictory() {
+    let rig = assess_rig(
+        "ic-inc-viol",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(
+        !facts[0].0,
+        "a contradictory claim never seals complete: {facts:?}"
+    );
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Negative),
+            ("tests-pass".to_string(), AssessmentVerdict::Inconclusive),
+        ],
+        "the claim evidence is retained, complete:false"
+    );
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the recorded violation claim settles the lane: {decisions:?}"
+    );
+}
+
+/// #660 pre-publication shape: the check judged the pending produced
+/// revision and honestly reported it unproven — the publish it judged
+/// never lands; the lane settles `invariant_unproven` directly rather
+/// than minting a publication intent over an unproven revision.
+#[test]
+fn a_pending_inconclusive_check_settles_invariant_unproven() {
+    let rig = assess_rig(
+        "ic-pend-unproven",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+    assert!(
+        rig.store
+            .transact(|tx| tx.action_intents())
+            .unwrap()
+            .iter()
+            .all(|i| i.work_id != rig.work_id),
+        "no publication intent mints over an unproven revision"
+    );
+}
+
 #[test]
 fn an_invariant_check_on_a_moved_head_never_binds() {
     let rig = assess_rig("ic-stale", ic_argv(IC_CONFORMS), true);

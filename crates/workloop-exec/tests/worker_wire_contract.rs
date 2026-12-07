@@ -473,6 +473,7 @@ fn class_name(c: &ReportClassification) -> String {
     match c {
         ReportClassification::Success => "success".into(),
         ReportClassification::Negative => "negative".into(),
+        ReportClassification::Unproven => "unproven".into(),
         ReportClassification::Unavailable => "unavailable".into(),
         ReportClassification::Failure { code } => format!("failure:{code}"),
         ReportClassification::Invalid { reasons } => {

@@ -371,8 +371,18 @@ fn bind_invariant_check(
     let set = resolve_invariant_set(store, bodies, invariant_set)?;
     let (covered, items) = assess_items(&gathered.report.invariant_items, set.as_ref());
     // A Negative report is the check's own failure claim — never a
-    // completed assessment, whatever its member coverage says.
-    let complete = covered && !matches!(gathered.classification, ReportClassification::Negative);
+    // completed assessment, whatever its member coverage says. An
+    // Unproven report carrying a `violates` member contradicts its own
+    // status (`inconclusive` means the pass completed with no
+    // violation): contradictory claims never seal either — recorded
+    // incomplete evidence (#660).
+    let unproven_violation = matches!(gathered.classification, ReportClassification::Unproven)
+        && items
+            .iter()
+            .any(|i| i.verdict == AssessmentVerdict::Negative);
+    let complete = covered
+        && !matches!(gathered.classification, ReportClassification::Negative)
+        && !unproven_violation;
     Ok(Some(ObservationFact::Assessment {
         target,
         set_digest: invariant_set.digest.clone(),

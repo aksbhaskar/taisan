@@ -1489,11 +1489,21 @@ impl WorkerDeclarationV1 {
 }
 
 /// The Worker-authored report status — the closed set of §6.2.
+/// `Inconclusive` (#660) is the completed-but-unproven class: the
+/// assessment pass ran under contract and honestly judged every
+/// approved item, but at least one is unproven. It is defined only
+/// for the `invariant_check` role — a positive claim it is not
+/// (`success` would let a gate read unproven items as proven), and a
+/// processing failure it is not either (`failed`/`internal_error`
+/// would conflate it with a pass that never ran). A peer that does
+/// not know the status fails closed on the unknown variant — never
+/// publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerReportStatus {
     Success,
     Negative,
+    Inconclusive,
     Unavailable,
     Refused,
     LimitReached,
@@ -1506,6 +1516,7 @@ impl WorkerReportStatus {
         let allowed: &[&str] = match self {
             Self::Success => &["completed"],
             Self::Negative => &["checks_failed", "invariant_violated", "findings_reported"],
+            Self::Inconclusive => &["completed"],
             Self::Unavailable => &[
                 "provider_unavailable",
                 "auth_unavailable",
@@ -1632,6 +1643,13 @@ pub enum ReportClassification {
     /// A valid negative result (failed checks, invariant violations,
     /// findings) — never success and never a publication.
     Negative,
+    /// A valid completed-but-unproven assessment (`status:
+    /// inconclusive`, `invariant_check` only): the pass ran and judged
+    /// the full approved set, and at least one item is honestly
+    /// unproven. Settled evidence — never a positive claim and never
+    /// a processing failure the lane could recheck into a different
+    /// verdict on the same bound revision.
+    Unproven,
     /// The Worker or a required input was unavailable — distinct from
     /// a negative result and from absence of findings.
     Unavailable,
@@ -1738,12 +1756,25 @@ pub fn classify_report(
             report.reason.code, report.status
         ));
     }
+    // `inconclusive` is role-scoped (#660): only `invariant_check`
+    // defines a completed-but-unproven verdict. Any other role
+    // reporting it is malformed — the status carries no meaning
+    // outside the approved-set verdict it was minted for.
+    if report.status == WorkerReportStatus::Inconclusive
+        && binding.role != InvocationRole::InvariantCheck
+    {
+        reasons.push(format!(
+            "report.malformed: status inconclusive is only defined for role invariant_check, not {:?}",
+            binding.role
+        ));
+    }
     if !reasons.is_empty() {
         return invalid(reasons);
     }
     let classification = match report.status {
         WorkerReportStatus::Success => ReportClassification::Success,
         WorkerReportStatus::Negative => ReportClassification::Negative,
+        WorkerReportStatus::Inconclusive => ReportClassification::Unproven,
         WorkerReportStatus::Unavailable => ReportClassification::Unavailable,
         WorkerReportStatus::Refused
         | WorkerReportStatus::LimitReached
@@ -2609,6 +2640,74 @@ mod tests {
             other => panic!("expected invalid, got {other:?}"),
         }
         assert!(classified.report.is_none());
+    }
+
+    /// An `inconclusive`/`completed` report on the `invariant_check`
+    /// role is the completed-but-unproven class (#660): the pass ran
+    /// under contract and judged the full set — settled evidence,
+    /// never the `failure` class and never a positive claim.
+    #[test]
+    fn an_inconclusive_invariant_report_classifies_unproven() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["role"] = serde_json::Value::String("invariant_check".into());
+        value["status"] = serde_json::Value::String("inconclusive".into());
+        value["reason"] = serde_json::json!({"code": "completed"});
+        value["invariant_items"] = serde_json::json!([
+            {"id": "no-todo", "verdict": "conforms", "refs": []},
+            {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
+        ]);
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            ..doc_binding()
+        };
+        let classified = classify_report(&raw, &binding, 1_048_576);
+        assert_eq!(classified.classification, ReportClassification::Unproven);
+        assert!(classified.report.is_some());
+    }
+
+    /// `inconclusive` admits only `completed`: any other reason code
+    /// is malformed, and the status itself is undefined outside the
+    /// `invariant_check` role — a coding report cannot declare a
+    /// completed-but-unproven verdict it has no grammar for.
+    #[test]
+    fn an_inconclusive_report_is_invalid_outside_its_contract() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("inconclusive".into());
+        // A wrong reason code is a malformed envelope...
+        value["reason"] = serde_json::json!({"code": "internal_error"});
+        value["role"] = serde_json::Value::String("invariant_check".into());
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            ..doc_binding()
+        };
+        match classify_report(&raw, &binding, 1_048_576).classification {
+            ReportClassification::Invalid { reasons } => assert!(
+                reasons.iter().any(|r| r.contains("not allowed for status")),
+                "{reasons:?}"
+            ),
+            other => panic!("expected invalid, got {other:?}"),
+        }
+        // ...and the same status on a coding report is undefined.
+        value["reason"] = serde_json::json!({"code": "completed"});
+        value["role"] = serde_json::Value::String("coding".into());
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        match classify_report(&raw, &doc_binding(), 1_048_576).classification {
+            ReportClassification::Invalid { reasons } => assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("only defined for role invariant_check")),
+                "{reasons:?}"
+            ),
+            other => panic!("expected invalid, got {other:?}"),
+        }
     }
 
     #[test]

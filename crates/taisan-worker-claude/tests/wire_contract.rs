@@ -1313,6 +1313,55 @@ fn invariant_check_conforms_is_success() {
     ));
 }
 
+/// #660: a completed assessment pass whose items the runtime could
+/// not prove reports the `inconclusive`/`completed` class — never
+/// `success` (unproven is not a positive claim) and never `failed`
+/// (the evaluation itself ran under contract).
+#[test]
+fn invariant_check_inconclusive_reports_unproven() {
+    let dir = tmp("inv-inc");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let block = "```taisan-result\n{\"invariant_items\":[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"inv-b\",\"verdict\":\"inconclusive\"}]}\n```";
+    let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": ["inv-a", "inv-b"],
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "inv-inc",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[("FAKE_EVENTS", events.to_str().unwrap())],
+    );
+    assert!(out.status.success());
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "inconclusive");
+    assert_eq!(r["reason"]["code"], "completed");
+    assert!(matches!(
+        classified(&out_dir, &req),
+        ReportClassification::Unproven
+    ));
+}
+
 #[test]
 fn invariant_check_prompt_carries_verification_evidence() {
     let dir = tmp("inv-ev");
