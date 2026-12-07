@@ -39,7 +39,7 @@ use workloop_core::work::current_target;
 use workloop_core::worker_v2::{
     InvariantSetBody, MAX_REPORT_MEMBERS, ReportClassification, ReportFinding, ReportInvariantItem,
     ReportItemVerdict, TaskBody, WORKER_REQUEST_V2_FORMAT, WorkerReportV2, WorkerRequestV2,
-    member_claim_digest,
+    invariant_coverage_exact, member_claim_digest,
 };
 
 use crate::bodies::{BodyError, BodyStore, CAS_CATEGORY};
@@ -453,15 +453,9 @@ fn assess_items(
             }
         }
     }
-    let mut coverage_exact = false;
-    if let Some(set) = set {
-        coverage_exact = set
-            .items
-            .iter()
-            .all(|id| parsed.iter().filter(|item| &item.id == id).count() == 1)
-            && parsed.iter().all(|item| set.items.contains(&item.id))
-            && !malformed;
-    }
+    // The classifier's exact-coverage predicate, verbatim — a report
+    // can never be `success` at ingestion and incomplete at bind.
+    let coverage_exact = set.is_some_and(|set| invariant_coverage_exact(&parsed, &set.items));
     let complete = !malformed && coverage_exact;
     let ordered: Vec<&ReportInvariantItem> = if complete {
         // Canonical order is the approved set's declared order.

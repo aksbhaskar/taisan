@@ -25,7 +25,7 @@ use workloop_core::identity::*;
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
-    ProcessStateFact,
+    ProcessStateFact, RefRelation,
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::store::{
@@ -5296,8 +5296,13 @@ fn an_invariant_check_binds_assessment_only_once_its_artifact_is_the_current_hea
     assert_eq!(assessment_facts(&rig.store, &rig.work_id).len(), 1);
 }
 
+/// #660 batch A: a judgment-status report whose members do not
+/// exactly cover the approved set classifies `invalid` at ingestion —
+/// it was `complete: false` evidence before the batch. The retained
+/// report body remains the diagnostic record; nothing binds an
+/// Assessment fact from claims that never verified.
 #[test]
-fn an_invariant_check_with_incomplete_coverage_records_complete_false() {
+fn an_invariant_check_with_incomplete_coverage_is_invalid_and_binds_nothing() {
     // Missing member: `tests-pass` is never claimed.
     let rig = assess_rig(
         "ic-missing",
@@ -5305,17 +5310,25 @@ fn an_invariant_check_with_incomplete_coverage_records_complete_false() {
         true,
     );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
-    let facts = assessment_facts(&rig.store, &rig.work_id);
-    assert_eq!(facts.len(), 1, "{facts:?}");
-    assert!(!facts[0].0, "missing coverage is never complete");
-    assert_eq!(
-        facts[0].1.as_slice(),
-        [("no-todo".to_string(), AssessmentVerdict::Positive)]
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    let ReportClassification::Invalid { reasons } = classification else {
+        panic!("incomplete coverage is invalid, got {classification:?}")
+    };
+    assert!(
+        reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+        "unverifiable reason recorded: {reasons:?}"
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "an unverifiable report binds no assessment fact"
     );
 }
 
 #[test]
-fn an_invariant_check_with_unknown_or_duplicate_members_records_incomplete() {
+fn an_invariant_check_with_unknown_or_duplicate_members_is_invalid() {
     for (tag, items) in [
         (
             "ic-unknown",
@@ -5333,15 +5346,26 @@ fn an_invariant_check_with_unknown_or_duplicate_members_records_incomplete() {
     ] {
         let rig = assess_rig(tag, ic_argv(items), true);
         run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
-        let facts = assessment_facts(&rig.store, &rig.work_id);
-        assert_eq!(facts.len(), 1, "{tag}: {facts:?}");
+        let reports = report_facts(&rig.store, &rig.execution_id);
+        let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+            unreachable!()
+        };
         assert!(
-            !facts[0].0,
-            "{tag}: unverifiable coverage is never complete"
+            matches!(classification, ReportClassification::Invalid { .. }),
+            "{tag}: unverifiable coverage classifies invalid, got {classification:?}"
+        );
+        assert!(
+            assessment_facts(&rig.store, &rig.work_id).is_empty(),
+            "{tag}: an unverifiable report binds no assessment fact"
         );
     }
 }
 
+/// #660 batch A: `status: success` carrying a verified `violates`
+/// member is demoted to the member-derived `negative` class at
+/// ingestion — the report is the members' verdict, never the
+/// status's. The verified items still bind as recorded evidence, but
+/// a Negative classification is never a complete assessment.
 #[test]
 fn invariant_item_verdicts_map_to_assessment_verdicts() {
     let rig = assess_rig(
@@ -5354,7 +5378,10 @@ fn invariant_item_verdicts_map_to_assessment_verdicts() {
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
     let facts = assessment_facts(&rig.store, &rig.work_id);
     assert_eq!(facts.len(), 1, "{facts:?}");
-    assert!(facts[0].0, "coverage is exact — the verdicts are the claim");
+    assert!(
+        !facts[0].0,
+        "a verified violation under an over-claiming status is never complete"
+    );
     assert_eq!(
         facts[0].1.as_slice(),
         [
@@ -5706,6 +5733,242 @@ fn a_pending_inconclusive_check_with_partial_coverage_rechecks() {
             .iter()
             .any(|r| r.role == InvocationRole::InvariantCheck),
         "a fresh check is minted under the lane bound"
+    );
+}
+
+// ------------------------------------------------------------------
+// #660 bounded fix batch — evidence-authority counterexamples.
+// A judgment status (`success`/`negative`/`inconclusive`) is only a
+// claim until its `invariant_items` verify against the approved set
+// the request bound: member verification decides the classification,
+// never the status alone.
+// ------------------------------------------------------------------
+
+/// Consume the lane-minted invariant-check request and drive it to
+/// `Done` — the `waiting → ready` re-mint's real dispatch, not a
+/// synthetic request.
+fn drive_minted_check(rig: &AssessRig) -> String {
+    let rid = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::InvariantCheck)
+        .expect("the lane minted a check request")
+        .request_id;
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    rid
+}
+
+/// This Work's recorded host-action intents.
+fn work_intents(rig: &AssessRig) -> Vec<HostActionIntent> {
+    rig.store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.work_id == rig.work_id)
+        .collect()
+}
+
+/// #660 batch A/C pre-publication: `status: success` alone never
+/// certifies the positive claim — the verified members say the
+/// pending revision is unproven, so the lane settles
+/// `invariant_unproven` and no PushRef mints.
+#[test]
+fn a_pending_success_report_with_an_unproven_member_never_publishes() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-pend-succ-inc",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+    assert!(
+        work_intents(&rig).is_empty(),
+        "a success label never publishes a verified-unproven claim"
+    );
+}
+
+/// #660 batch A/C: `status: success` carrying a verified `violates`
+/// member is the confirmed `negative` class — the pending revision's
+/// violation pauses the lane for an operator decision, never a
+/// publish.
+#[test]
+fn a_pending_success_report_with_a_violation_never_publishes() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-pend-succ-viol",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the verified violation pauses the lane: {decisions:?}"
+    );
+    assert!(
+        work_intents(&rig).is_empty(),
+        "a success label never publishes a verified violation"
+    );
+}
+
+/// #660 batch A/C: `status: success` with coverage that fails
+/// verification — a missing id, an unknown id, or a member the closed
+/// grammar rejects — is `invalid`: the lane takes the bounded
+/// recheck, never a publish, never a settled verdict.
+#[test]
+fn a_pending_success_report_with_unverifiable_coverage_never_publishes() {
+    for (tag, items) in [
+        (
+            "ic-pend-succ-missing",
+            r#"[{"id":"no-todo","verdict":"conforms"}]"#,
+        ),
+        (
+            "ic-pend-succ-unknown",
+            r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"conforms"},{"id":"bogus","verdict":"conforms"}]"#,
+        ),
+        ("ic-pend-succ-malformed", r#"[{"id":"no-todo"}]"#),
+    ] {
+        let mut cfg = config();
+        cfg.allowed_effects.host_write = true;
+        let rig = assess_rig_cfg(
+            tag,
+            v2_argv(
+                "clean-exit",
+                &["--report-mode", "success", "--invariant-items", items],
+            ),
+            false,
+            &cfg,
+        );
+        authorize_push(&rig.store);
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        for _ in 0..10 {
+            if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+                break;
+            }
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Ready,
+            "{tag}: the unverifiable claim re-drives the lane: {e:?}"
+        );
+        assert!(
+            rig.store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .any(|r| r.role == InvocationRole::InvariantCheck),
+            "{tag}: a fresh check is minted under the lane bound"
+        );
+        assert!(
+            work_intents(&rig).is_empty(),
+            "{tag}: no publication over an unverifiable claim"
+        );
+    }
+}
+
+/// #660 M02 pre-publication: a `violates` member inside a report that
+/// does not cover the approved set is diagnostic evidence only — it
+/// never mints the confirmed `invariant_violation` disposition. The
+/// lane takes the bounded recheck and exhausts it into
+/// `invariant_check_unsatisfied`, and the incomplete report never
+/// publishes either.
+#[test]
+fn a_pending_violation_with_incomplete_coverage_is_only_diagnostic() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-pend-neg-partial",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    // The lane re-mints bounded checks over the same subject until
+    // the recheck bound spends — every minted check re-reports the
+    // same unverifiable claim.
+    for _ in 0..8 {
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Ready {
+            drive_minted_check(&rig);
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_check_unsatisfied"),
+        "the unverifiable report exhausts the bounded recheck: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "an unverified violation never mints the confirmed pause: {decisions:?}"
+    );
+    assert!(
+        work_intents(&rig).is_empty(),
+        "the incomplete report never publishes either"
     );
 }
 
@@ -6172,8 +6435,11 @@ fn a_review_for_a_moved_head_emits_no_gate_fact() {
     assert!(sealed_rounds(&rig.store, &rig.work_id).is_empty());
 }
 
-/// A Negative report is the check's own failure claim — all-conform
-/// member coverage can never turn it into a completed assessment.
+/// A Negative report claiming failure while every member verifies
+/// `conforms` is a contradictory claim — #660 batch A classifies it
+/// `invalid` at ingestion (the members verified less than the status
+/// claims, so neither is certifiable). It binds no Assessment fact;
+/// the retained report body stays the diagnostic record.
 #[test]
 fn a_negative_invariant_report_is_never_a_complete_assessment() {
     let argv = v2_argv(
@@ -6187,16 +6453,22 @@ fn a_negative_invariant_report_is_never_a_complete_assessment() {
     );
     let rig = assess_rig("ic-negative", argv, true);
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
-    let facts = assessment_facts(&rig.store, &rig.work_id);
-    assert_eq!(facts.len(), 1, "{facts:?}");
-    assert!(!facts[0].0, "a negative report is never complete");
-    assert_eq!(
-        facts[0].1.as_slice(),
-        [
-            ("no-todo".to_string(), AssessmentVerdict::Positive),
-            ("tests-pass".to_string(), AssessmentVerdict::Positive),
-        ],
-        "member claims stay recorded evidence"
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    let ReportClassification::Invalid { reasons } = classification else {
+        panic!("a self-contradicting report is invalid, got {classification:?}")
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("report.contradictory")),
+        "contradictory reason recorded: {reasons:?}"
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "a contradictory report binds no assessment fact"
     );
 }
 

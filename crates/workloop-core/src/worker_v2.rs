@@ -1628,13 +1628,77 @@ pub struct ReportBinding<'a> {
     pub request_digest: &'a str,
     pub role: InvocationRole,
     /// The approved invariant set's member ids when the caller
-    /// resolved them (`invariant_check` only): `status: inconclusive`
-    /// claims the pass judged every approved item, so coverage is
-    /// part of the claim the classification verifies. `None` means
-    /// coverage is unverifiable at this boundary — a non-check role
-    /// or an unresolved set — and classification checks member shape
-    /// only.
+    /// resolved them (`invariant_check` only): every judgment status
+    /// claims the pass judged that exact set, so coverage is part of
+    /// the claim the classification verifies. `None` means the set
+    /// did not resolve — a non-check role or an unresolvable body —
+    /// and no judgment status can certify at this boundary.
     pub invariant_set: Option<&'a [String]>,
+}
+
+/// The member-claim verification an `invariant_check` report's
+/// judgment statuses must pass: the `invariant_items` claims verified
+/// against the approved set the request bound. The classifier and the
+/// assessment binder share this one predicate so a report cannot be
+/// `success` at ingestion and incomplete at bind (#660).
+pub enum InvariantClaimVerification {
+    /// Members parse under the closed grammar and coverage is exact —
+    /// each approved id claimed exactly once, no unknown ids, no
+    /// duplicates. The member-derived verdict decides the class.
+    Verified { violates: bool, unproven: bool },
+    /// A member the closed grammar rejects or the member bound —
+    /// never coverage-verifiable.
+    Malformed,
+    /// Well-formed members whose claimed ids do not exactly cover the
+    /// approved set.
+    Incomplete,
+}
+
+/// Parse the closed `invariant_items` member grammar; `None` when any
+/// member is malformed or the member bound is exceeded.
+pub fn parse_invariant_members(members: &[serde_json::Value]) -> Option<Vec<ReportInvariantItem>> {
+    if members.len() > MAX_REPORT_MEMBERS {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(members.len());
+    for member in members {
+        match ReportInvariantItem::parse_member(member) {
+            Ok(item) => parsed.push(item),
+            Err(_) => return None,
+        }
+    }
+    Some(parsed)
+}
+
+/// Exact coverage of the approved set: each approved id claimed
+/// exactly once and every claimed id approved — a set carrying
+/// duplicate entries still asks for one claim per id.
+pub fn invariant_coverage_exact(parsed: &[ReportInvariantItem], set: &[String]) -> bool {
+    set.iter()
+        .all(|id| parsed.iter().filter(|item| &item.id == id).count() == 1)
+        && parsed.iter().all(|item| set.contains(&item.id))
+}
+
+/// Verify a report's `invariant_items` against the approved set —
+/// the pure predicate behind judgment-status classification.
+pub fn verify_invariant_claims(
+    members: &[serde_json::Value],
+    set: &[String],
+) -> InvariantClaimVerification {
+    let Some(parsed) = parse_invariant_members(members) else {
+        return InvariantClaimVerification::Malformed;
+    };
+    if !invariant_coverage_exact(&parsed, set) {
+        return InvariantClaimVerification::Incomplete;
+    }
+    InvariantClaimVerification::Verified {
+        violates: parsed
+            .iter()
+            .any(|item| item.verdict == ReportItemVerdict::Violates),
+        unproven: parsed
+            .iter()
+            .any(|item| item.verdict == ReportItemVerdict::Inconclusive),
+    }
 }
 
 /// The supervisor-owned report classification (§6.1): what the
@@ -1780,71 +1844,81 @@ pub fn classify_report(
         return invalid(reasons);
     }
     let classification = match report.status {
-        WorkerReportStatus::Success => ReportClassification::Success,
-        WorkerReportStatus::Negative => ReportClassification::Negative,
-        WorkerReportStatus::Inconclusive => {
-            // `inconclusive` claims the pass completed with at least
-            // one honestly unproven item, no violation, and coverage
-            // of the whole approved set (#660). The member claims
-            // outrank the status where they contradict it — a
-            // `violates` member classifies `negative` (the same
-            // disposition a status-level violation earns), and a
-            // member list backing no `inconclusive` claim, missing or
-            // duplicating approved ids, naming unknown ids, or
-            // carrying a member the closed grammar rejects never
-            // validates at all. Member-aware classification keeps the
-            // pre-publication and post-publication dispositions of
-            // one report identical.
-            let mut violates = false;
-            let mut unproven = false;
-            let mut malformed = false;
-            let mut claimed: Vec<String> = Vec::with_capacity(report.invariant_items.len());
-            for member in &report.invariant_items {
-                match ReportInvariantItem::parse_member(member) {
-                    Ok(item) => {
-                        match item.verdict {
-                            ReportItemVerdict::Violates => violates = true,
-                            ReportItemVerdict::Inconclusive => unproven = true,
-                            ReportItemVerdict::Conforms => {}
-                        }
-                        claimed.push(item.id);
-                    }
-                    Err(_) => malformed = true,
-                }
-            }
-            if violates {
-                ReportClassification::Negative
-            } else {
-                // Exact coverage when the approved set resolved —
-                // the same predicate the binder's `assess_items`
-                // applies: each approved id claimed exactly once and
-                // every claimed id approved (a set with duplicate
-                // entries still asks for one claim per id). `None` —
-                // a non-check role or an unresolved set — cannot
-                // verify coverage at this boundary and checks shape
-                // only.
-                let covered = !malformed
-                    && binding.invariant_set.is_none_or(|set| {
-                        set.iter()
-                            .all(|id| claimed.iter().filter(|c| *c == id).count() == 1)
-                            && claimed.iter().all(|c| set.contains(c))
-                    });
-                if !unproven || !covered {
+        // Judgment statuses on the check role certify nothing on the
+        // envelope's word (#660): the member claims must verify
+        // against the approved set the request bound — the same pure
+        // predicate the assessment binder applies — and the
+        // member-derived verdict must not contradict a status that
+        // claims more than the verified members show. Member-aware
+        // classification keeps the pre-publication and
+        // post-publication dispositions of one report identical.
+        WorkerReportStatus::Success
+        | WorkerReportStatus::Negative
+        | WorkerReportStatus::Inconclusive
+            if binding.role == InvocationRole::InvariantCheck =>
+        {
+            // The approved set must resolve for any judgment status
+            // to certify: an unresolvable set makes coverage — hence
+            // the judgment itself — unverifiable, never a certified
+            // claim.
+            let Some(set) = binding.invariant_set else {
+                return invalid(vec![
+                    "report.unverifiable: the approved invariant set did not resolve".into(),
+                ]);
+            };
+            let (violates, unproven) = match verify_invariant_claims(&report.invariant_items, set) {
+                InvariantClaimVerification::Verified { violates, unproven } => (violates, unproven),
+                _ => {
                     return invalid(vec![
-                        "report.contradictory: status inconclusive is not backed by a \
-                         complete well-formed inconclusive claim over the approved set"
+                        "report.unverifiable: invariant_items do not exactly cover the \
+                             approved set"
                             .into(),
                     ]);
                 }
-                ReportClassification::Unproven
+            };
+            // The member-derived verdict may demote an over-claiming
+            // status — a `violates` member under `status: success` is
+            // `negative`, an `inconclusive` member is `unproven` —
+            // but never promote an under-claiming one: a `negative`
+            // status whose members verify no violation, or an
+            // `inconclusive` status with nothing unproven, is a
+            // contradictory report, not a certified judgment.
+            let derived = if violates {
+                2
+            } else if unproven {
+                1
+            } else {
+                0
+            };
+            let claimed = match report.status {
+                WorkerReportStatus::Success => 0,
+                WorkerReportStatus::Inconclusive => 1,
+                _ => 2,
+            };
+            if derived < claimed {
+                return invalid(vec![
+                    "report.contradictory: the status claims more than the verified \
+                     invariant_items show"
+                        .into(),
+                ]);
+            }
+            match derived {
+                2 => ReportClassification::Negative,
+                1 => ReportClassification::Unproven,
+                _ => ReportClassification::Success,
             }
         }
+        WorkerReportStatus::Success => ReportClassification::Success,
+        WorkerReportStatus::Negative => ReportClassification::Negative,
         WorkerReportStatus::Unavailable => ReportClassification::Unavailable,
         WorkerReportStatus::Refused
         | WorkerReportStatus::LimitReached
         | WorkerReportStatus::Failed => ReportClassification::Failure {
             code: report.reason.code.clone(),
         },
+        WorkerReportStatus::Inconclusive => {
+            unreachable!("inconclusive is rejected as malformed for non-check roles")
+        }
     };
     ClassifiedReport {
         classification,
@@ -2710,7 +2784,9 @@ mod tests {
     /// An `inconclusive`/`completed` report on the `invariant_check`
     /// role is the completed-but-unproven class (#660): the pass ran
     /// under contract and judged the full set — settled evidence,
-    /// never the `failure` class and never a positive claim.
+    /// never the `failure` class and never a positive claim. A set
+    /// that does not resolve is not a completed judgment:
+    /// `report.unverifiable`.
     #[test]
     fn an_inconclusive_invariant_report_classifies_unproven() {
         let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
@@ -2729,10 +2805,16 @@ mod tests {
             ..doc_binding()
         };
         let classified = classify_report(&raw, &binding, 1_048_576);
-        assert_eq!(classified.classification, ReportClassification::Unproven);
-        assert!(classified.report.is_some());
-        // ...and stays `unproven` when the approved set resolved and
-        // coverage verifies exactly.
+        match classified.classification {
+            ReportClassification::Invalid { ref reasons } => assert!(
+                reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+                "{reasons:?}"
+            ),
+            ref other => panic!("expected invalid, got {other:?}"),
+        }
+        assert!(classified.report.is_none());
+        // ...and classifies `unproven` once the approved set resolves
+        // and coverage verifies exactly.
         let set = vec!["no-todo".to_string(), "tests-pass".to_string()];
         let binding = ReportBinding {
             invariant_set: Some(&set),
@@ -2746,9 +2828,10 @@ mod tests {
     /// never classifies `unproven` (#660): a `violates` member
     /// outranks the status's "no violation" implication — the carried
     /// violation claim classifies `negative`; a member list backing
-    /// no well-formed `inconclusive` claim, or failing exact coverage
-    /// of the resolved approved set, is `invalid`
-    /// (`report.contradictory`). One member-aware classification
+    /// no well-formed `inconclusive` claim is `invalid`
+    /// (`report.contradictory`), and member claims failing exact
+    /// coverage of the resolved approved set are `invalid`
+    /// (`report.unverifiable`). One member-aware classification
     /// keeps the pre-publication and post-publication dispositions of
     /// the same report identical.
     #[test]
@@ -2759,27 +2842,27 @@ mod tests {
             invariant_set: Some(&set),
             ..doc_binding()
         };
-        for (items, expect_negative) in [
+        for (items, expected) in [
             (
                 serde_json::json!([
                     {"id": "no-todo", "verdict": "violates", "refs": []},
                     {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
                 ]),
-                true,
+                "negative",
             ),
             (
                 serde_json::json!([
                     {"id": "no-todo", "verdict": "conforms", "refs": []},
                     {"id": "tests-pass", "verdict": "conforms", "refs": []},
                 ]),
-                false,
+                "report.contradictory",
             ),
             // Partial coverage: `tests-pass` is never claimed.
             (
                 serde_json::json!([
                     {"id": "no-todo", "verdict": "inconclusive", "refs": []},
                 ]),
-                false,
+                "report.unverifiable",
             ),
             // An unknown id is claimed beside the covered set.
             (
@@ -2788,9 +2871,9 @@ mod tests {
                     {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
                     {"id": "bogus", "verdict": "inconclusive", "refs": []},
                 ]),
-                false,
+                "report.unverifiable",
             ),
-            (serde_json::json!([]), false),
+            (serde_json::json!([]), "report.unverifiable"),
         ] {
             let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
             value["role"] = serde_json::Value::String("invariant_check".into());
@@ -2801,7 +2884,7 @@ mod tests {
                 serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
             let raw = canonical_json(&value);
             let classified = classify_report(&raw, &binding, 1_048_576);
-            if expect_negative {
+            if expected == "negative" {
                 assert_eq!(
                     classified.classification,
                     ReportClassification::Negative,
@@ -2810,9 +2893,7 @@ mod tests {
             } else {
                 match classified.classification {
                     ReportClassification::Invalid { ref reasons } => assert!(
-                        reasons
-                            .iter()
-                            .any(|r| r.starts_with("report.contradictory")),
+                        reasons.iter().any(|r| r.starts_with(expected)),
                         "{reasons:?}"
                     ),
                     ref other => panic!("expected invalid, got {other:?}"),
@@ -2847,9 +2928,7 @@ mod tests {
         let raw = canonical_json(&value);
         match classify_report(&raw, &binding, 1_048_576).classification {
             ReportClassification::Invalid { ref reasons } => assert!(
-                reasons
-                    .iter()
-                    .any(|r| r.starts_with("report.contradictory")),
+                reasons.iter().any(|r| r.starts_with("report.unverifiable")),
                 "{reasons:?}"
             ),
             ref other => panic!("expected invalid, got {other:?}"),

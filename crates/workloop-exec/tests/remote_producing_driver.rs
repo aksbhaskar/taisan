@@ -882,6 +882,46 @@ fn worker_report(
     reason: &str,
     claimed_head: Option<&str>,
 ) -> Vec<u8> {
+    membered_report(
+        request_id,
+        invocation_id,
+        request_digest,
+        role,
+        status,
+        reason,
+        claimed_head,
+        json!([]),
+    )
+}
+
+/// An `invariant_check` report whose member claims exactly cover the
+/// staged approved set (`["no-todo"]`) — the coverage the
+/// coordinator's member-aware classifier requires of any judgment
+/// status before it can classify `success` (#660).
+fn invariant_worker_report(request_id: &str, invocation_id: &str, request_digest: &str) -> Vec<u8> {
+    membered_report(
+        request_id,
+        invocation_id,
+        request_digest,
+        "invariant_check",
+        "success",
+        "completed",
+        None,
+        json!([{"id": "no-todo", "verdict": "conforms", "refs": []}]),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn membered_report(
+    request_id: &str,
+    invocation_id: &str,
+    request_digest: &str,
+    role: &str,
+    status: &str,
+    reason: &str,
+    claimed_head: Option<&str>,
+    invariant_items: Value,
+) -> Vec<u8> {
     let mut value = json!({
         "format_version": "taisan.worker.report/2",
         "request_id": request_id,
@@ -893,7 +933,7 @@ fn worker_report(
         "claimed_head": claimed_head,
         "claimed_checks": [],
         "findings": [],
-        "invariant_items": [],
+        "invariant_items": invariant_items,
         "continuation": {"report_refs": [], "workspace_commit": claimed_head},
     });
     let digest = report_v2_digest(&report_canonical_body(&value));
@@ -2005,15 +2045,8 @@ fn a_remote_invariant_check_collects_report_only() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     assert!(invocation.required_artifacts.is_empty());
     let wire = wire_request(&rig.store, &seeded.request_id);
-    let report = worker_report(
-        &seeded.request_id,
-        &invocation.id.0,
-        &wire.request_digest,
-        "invariant_check",
-        "success",
-        "completed",
-        None,
-    );
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
     factory.feed(vec![
         collected(
             "col-1",
@@ -2081,15 +2114,8 @@ fn a_stop_proof_without_exit_code_records_no_pass() {
     sup.consume_requests(&rig.store, NOW).unwrap();
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
-    let report = worker_report(
-        &seeded.request_id,
-        &invocation.id.0,
-        &wire.request_digest,
-        "invariant_check",
-        "success",
-        "completed",
-        None,
-    );
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
     factory.feed(vec![
         collected("col-1", &[("report.json", &report, "out/report.json")]),
         acknowledged(),

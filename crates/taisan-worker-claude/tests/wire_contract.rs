@@ -280,13 +280,25 @@ fn report(out: &Path) -> Value {
 /// The supervisor-side classification: the report must validate as a
 /// real `taisan.worker.report/2` for this exact request.
 fn classified(out: &Path, request: &Value) -> ReportClassification {
+    classified_with_set(out, request, None)
+}
+
+/// The same classification with the approved invariant set resolved —
+/// the supervisor's collect path always resolves the staged set for
+/// an `invariant_check` before classifying, so judgment statuses
+/// verify against it rather than the worker's word.
+fn classified_with_set(
+    out: &Path,
+    request: &Value,
+    invariant_set: Option<&[String]>,
+) -> ReportClassification {
     let bytes = fs::read(out.join("report.json")).expect("report.json must exist");
     let binding = ReportBinding {
         request_id: request["request_id"].as_str().unwrap(),
         invocation_id: request["invocation_id"].as_str().unwrap(),
         request_digest: request["request_digest"].as_str().unwrap(),
         role: serde_json::from_value::<InvocationRole>(request["role"].clone()).unwrap(),
-        invariant_set: None,
+        invariant_set,
     };
     classify_report(
         &bytes,
@@ -1265,7 +1277,7 @@ fn invariant_check_violation_reports_negative() {
     assert_eq!(r["reason"]["code"], "invariant_violated");
     assert_eq!(r["invariant_items"][1]["verdict"], "violates");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
         ReportClassification::Negative
     ));
 }
@@ -1309,7 +1321,7 @@ fn invariant_check_conforms_is_success() {
     let r = report(&out_dir);
     assert_eq!(r["status"], "success");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into()])),
         ReportClassification::Success
     ));
 }
@@ -1358,7 +1370,7 @@ fn invariant_check_inconclusive_reports_unproven() {
     assert_eq!(r["status"], "inconclusive");
     assert_eq!(r["reason"]["code"], "completed");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
         ReportClassification::Unproven
     ));
 }
