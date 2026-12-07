@@ -1247,12 +1247,16 @@ impl ExecutorService {
 
     /// The transfer's collection names this request — a chunk or
     /// manifest claiming a foreign collection is the same refusal a
-    /// mismatched request binding is.
+    /// mismatched request binding is. A request id outside the
+    /// transfer-id grammar (`verify/...` carries `/`) binds through
+    /// the deterministic derived token both peers compute.
     fn transfer_binds_request(
         command: &ExecutorCommandV1,
         manifest: &ExecutorTransferV1,
     ) -> Result<(), serde_json::Value> {
-        if manifest.collection_id == command.request_id {
+        if manifest.collection_id
+            == workloop_core::executor::request_collection_id(&command.request_id)
+        {
             Ok(())
         } else {
             Err(json!({

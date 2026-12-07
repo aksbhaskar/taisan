@@ -48,16 +48,18 @@
 //!   bounded retry mints a fresh attempt identity.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use workloop_core::domain::{ArtifactHandoff, VerificationOutcome, VerificationResult};
 use workloop_core::executor::{
-    ExecutorBindingFields, ExecutorHelloReplyV1, ExecutorLimits, ExecutorReceiptV1,
-    HandoffRepository, MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind,
+    CollectionEntry, ExecutorBindingFields, ExecutorChunkV1, ExecutorHelloReplyV1, ExecutorLimits,
+    ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_COMMAND_BYTES,
+    MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind, TransferItemV1,
     VerificationRunRecord, VerifyBounds, VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1,
-    executor_canonical_json, launch_config_digest, verify_command_set_digest,
+    collection_digest, executor_canonical_json, input_transfer_id, item_content_digest,
+    launch_config_digest, request_collection_id, verify_command_set_digest,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError};
@@ -67,7 +69,11 @@ use crate::handoff::{
     self, HandoffError, HandoffLayout, HandoffSeed, artifact_ref, placement_bound_marker,
 };
 use crate::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
-use crate::remote_reconcile::{RemoteTransport, deadline_payload, mint_command, receipt_reason};
+use crate::remote_reconcile::{
+    CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport, deadline_payload,
+    mint_command, receipt_reason,
+};
+use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_path};
 
 /// The total remote run attempts one artifact's verification admits —
 /// a fresh attempt mints only when the previous run is terminal
@@ -83,14 +89,11 @@ const VERIFY_STOP_GRACE_MS: u64 = 5_000;
 const VERIFY_RUN_MARGIN_SECONDS: i64 = 120;
 /// The staged `verification.json` collection item id.
 const VERIFICATION_JSON_ITEM: &str = "verification.json";
-/// The byte bound the staged source bundle must fit before it is read
-/// or encoded: the prepare payload carries the bundle base64-inline
-/// beside the task item inside one `MAX_COMMAND_BYTES` frame, so the
-/// raw bundle stays under ~4/3 inflation plus the task item and the
-/// envelope. An artifact closure larger than this refuses before any
-/// byte is staged — the same bounded verdict worker dispatch gives an
-/// oversized transfer, never an unbounded read.
-const MAX_VERIFY_BUNDLE_BYTES: u64 = 448 * 1024;
+/// A sanity bound on transfer legs one pass issues — far past any
+/// legitimate manifest (the declared input/output bound over the
+/// chunk size), so reaching it means a misbehaving peer's answers
+/// never advanced the journaled position.
+const MAX_TRANSFER_LEGS_PER_PASS: usize = 4096;
 
 /// The wired remote-verification drive carried on the handoff layout:
 /// present exactly when the placement policy pins verification remote
@@ -155,6 +158,18 @@ struct RunDetail {
     /// drive never spends another attempt identity on it.
     #[serde(default)]
     deterministic_refusal: bool,
+    /// The endpoint's journaled per-item position mid chunked
+    /// prepare: the `pending` answer's `next_offset` for the item the
+    /// leg covered — the resume cursor a later pass continues from
+    /// instead of re-sending landed bytes.
+    #[serde(default)]
+    prepare_offsets: BTreeMap<String, u64>,
+    /// A chunked collect pull is in flight — later passes skip the
+    /// bare `collect` probe and resume the pull directly, since the
+    /// bare answer (`incomplete`/`limit_exceeded`) only re-engages
+    /// the same pull anyway.
+    #[serde(default)]
+    collect_pull: bool,
 }
 
 impl RunDetail {
@@ -164,12 +179,22 @@ impl RunDetail {
     }
 }
 
+/// One staged input body — the verify task or the produced object
+/// closure — carried to the endpoint either inline (`data_b64`
+/// inside one `MAX_COMMAND_BYTES` command) or as a chunked
+/// `ExecutorTransferV1` manifest item.
+struct StagedItem {
+    item_id: &'static str,
+    path: &'static str,
+    body: Vec<u8>,
+}
+
 /// The inputs one run attempt is minted from — everything a resumed
 /// `bound` run re-derives byte-identically.
 struct RunMaterial {
     task: VerifyTaskV1,
     launch_config: Value,
-    items: Vec<Value>,
+    items: Vec<StagedItem>,
 }
 
 /// The material build's two outcomes: the sealed staging inputs, or a
@@ -266,14 +291,32 @@ pub fn drive(
     if live.is_none() && runs.len() >= MAX_VERIFY_ATTEMPTS {
         return Ok(());
     }
-    // A deterministic refusal (the staged bundle can never fit the
-    // inline bound) is durable knowledge — a fresh attempt mints the
-    // identical task and refuses identically, so no further attempt
-    // identity is spent on it.
+    // A recorded deterministic refusal is durable knowledge under
+    // the material rules that wrote it — but the staged-input
+    // surface has since grown a chunked path, so the verdict is
+    // re-derived before another pass stands down on it: if the next
+    // attempt's material still refuses deterministically, no attempt
+    // identity is spent; if it now builds, the fresh attempt mints
+    // below under its own verification identity.
     if live.is_none()
         && runs.last().is_some_and(|r| {
             r.phase == "refused" && RunDetail::decode(r.detail.as_deref()).deterministic_refusal
         })
+        && matches!(
+            attempt_material(
+                store,
+                remote,
+                layout,
+                handoff,
+                seed,
+                argv_set,
+                &produced,
+                runs.len(),
+                now_unix_seconds,
+            )?
+            .material,
+            Material::Refused { .. }
+        )
     {
         return Ok(());
     }
@@ -388,8 +431,18 @@ fn is_terminal(phase: &str) -> bool {
 /// record committed before any operation exists. `attempt` is the
 /// count of prior runs — the verification identity derives it, so a
 /// lost run's retry never reuses a spent request id.
+/// The identity, deadline, and staged material one attempt
+/// re-derives — shared by the bound-row mint and the
+/// deterministic-refusal probe so a re-derived attempt is judged by
+/// the identical inputs it would mint under.
+struct AttemptMaterial {
+    verification_id: String,
+    deadline: i64,
+    material: Material,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn mint_run(
+fn attempt_material(
     store: &impl Store,
     remote: &RemoteVerifyDrive,
     layout: &HandoffLayout,
@@ -398,9 +451,8 @@ fn mint_run(
     argv_set: &[Vec<String>],
     produced: &str,
     attempt: usize,
-    transport: &mut dyn RemoteTransport,
     now_unix_seconds: i64,
-) -> Result<Option<VerificationRunRecord>, HandoffError> {
+) -> Result<AttemptMaterial, HandoffError> {
     let verification_id = if attempt == 0 {
         format!("verify/{}", handoff.artifact_id)
     } else {
@@ -430,6 +482,40 @@ fn mint_run(
         (timeout, output_cap),
         deadline,
     )?;
+    Ok(AttemptMaterial {
+        verification_id,
+        deadline,
+        material,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_run(
+    store: &impl Store,
+    remote: &RemoteVerifyDrive,
+    layout: &HandoffLayout,
+    handoff: &ArtifactHandoff,
+    seed: &HandoffSeed,
+    argv_set: &[Vec<String>],
+    produced: &str,
+    attempt: usize,
+    transport: &mut dyn RemoteTransport,
+    now_unix_seconds: i64,
+) -> Result<Option<VerificationRunRecord>, HandoffError> {
+    let attempt_inputs = attempt_material(
+        store,
+        remote,
+        layout,
+        handoff,
+        seed,
+        argv_set,
+        produced,
+        attempt,
+        now_unix_seconds,
+    )?;
+    let verification_id = attempt_inputs.verification_id;
+    let deadline = attempt_inputs.deadline;
+    let material = attempt_inputs.material;
     let (task, launch_config, refusal) = match material {
         Material::Ready(m) => (m.task, m.launch_config, None),
         Material::Refused {
@@ -594,38 +680,36 @@ fn build_material(
     // The produced object closure: one bundle pinning the artifact
     // ref the produced commit is acknowledged under — the endpoint
     // verifies the bundle, imports the pinned commit, and checks it
-    // out detached. The byte bound is checked on the staged file
-    // before a single byte is read or encoded: the bundle travels
-    // base64-inline inside one command frame.
+    // out detached. The declared input bound is checked on the
+    // staged file before a single byte is read: an input no
+    // staging path can ever carry refuses deterministically rather
+    // than reading unbounded bytes.
     let bundle_path = stage_source_bundle(layout, handoff, produced, verification_id)?;
     let bundle_bytes = std::fs::metadata(&bundle_path)?.len();
-    if bundle_bytes > MAX_VERIFY_BUNDLE_BYTES {
+    let total = task_bytes.len() as u64 + bundle_bytes;
+    if total > remote.limits.max_input_bytes {
         return Ok(Material::Refused {
             task,
             launch_config,
             reason: format!(
-                "source bundle {bundle_bytes} bytes exceeds the staged-item bound {MAX_VERIFY_BUNDLE_BYTES}"
+                "staged input {total} bytes (task {} + bundle {bundle_bytes}) exceeds the declared input bound {}",
+                task_bytes.len(),
+                remote.limits.max_input_bytes
             ),
         });
     }
     let bundle = std::fs::read(&bundle_path)?;
     let items = vec![
-        json!({
-            "item_id": crate::remote_export::REQUEST_ITEM,
-            "dest": "request",
-            "path": crate::remote_export::REQUEST_PATH,
-            "digest": workloop_core::executor::item_content_digest(&task_bytes),
-            "bytes": task_bytes.len(),
-            "data_b64": base64_encode(&task_bytes),
-        }),
-        json!({
-            "item_id": crate::remote_export::SOURCE_ITEM,
-            "dest": "workspace",
-            "path": crate::remote_export::SOURCE_PATH,
-            "digest": workloop_core::executor::item_content_digest(&bundle),
-            "bytes": bundle.len(),
-            "data_b64": base64_encode(&bundle),
-        }),
+        StagedItem {
+            item_id: crate::remote_export::REQUEST_ITEM,
+            path: crate::remote_export::REQUEST_PATH,
+            body: task_bytes,
+        },
+        StagedItem {
+            item_id: crate::remote_export::SOURCE_ITEM,
+            path: crate::remote_export::SOURCE_PATH,
+            body: bundle,
+        },
     ];
     Ok(Material::Ready(RunMaterial {
         task,
@@ -899,7 +983,93 @@ fn drive_run(
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["launch_config"] = material.launch_config.clone();
                 payload["launch_config_digest"] = json!(run.launch_config_digest);
-                payload["items"] = Value::Array(material.items);
+                // The inline-vs-chunked decision is priced from the
+                // staged byte counts before any wire shape is built:
+                // the canonical command is strictly larger than the
+                // raw bodies it base64-encodes, so a raw total past
+                // the frame bound can only ride the transfer legs —
+                // materializing the oversized inline shape just to
+                // measure it would hold several hundred MB for a
+                // `max_input_bytes`-sized closure on every pass.
+                let raw_items: u64 = material.items.iter().map(|i| i.body.len() as u64).sum();
+                // The inline prepare stays the wire shape whenever the
+                // sealed command fits one `MAX_COMMAND_BYTES` frame —
+                // byte-identical to the pre-transfer path. Past the
+                // bound the staged items ride the §6 transfer legs
+                // instead (#658): the same declare → chunk×N →
+                // finalize sequence Invocation dispatch drives, the
+                // endpoint's journaled store resuming exactly where a
+                // faulted pass left off.
+                let chunked = raw_items > MAX_COMMAND_BYTES || {
+                    payload["items"] = Value::Array(inline_items(&material));
+                    mint_command(
+                        &fields,
+                        OperationKind::Prepare,
+                        detail
+                            .op_counts
+                            .get(OperationKind::Prepare.as_str())
+                            .copied()
+                            .unwrap_or(0) as usize,
+                        payload.clone(),
+                    )
+                    .map_err(|e| HandoffError::Transport(format!("{e:?}")))?
+                    .to_canonical_bytes()
+                    .map_err(|e| HandoffError::Transport(format!("prepare command: {e}")))?
+                    .len() as u64
+                        > MAX_COMMAND_BYTES
+                };
+                if chunked {
+                    // The chunked sequence is the endpoint's declared
+                    // mechanism — an endpoint that only speaks the
+                    // inline shape refuses the attempt before any
+                    // transfer leg mints, the same terminal verdict
+                    // the inline bound itself was.
+                    if !transport
+                        .capabilities()
+                        .iter()
+                        .any(|c| c == CHUNKED_PREPARE_CAPABILITY)
+                    {
+                        return terminal_refused(
+                            store,
+                            remote,
+                            run,
+                            &mut detail,
+                            handoff,
+                            &seed.verification_argv,
+                            recorded,
+                            "staged input exceeds the inline prepare bound and the endpoint does not declare chunked_prepare",
+                        );
+                    }
+                    match drive_prepare_transfer(
+                        store,
+                        run,
+                        &mut detail,
+                        transport,
+                        &fields,
+                        &material,
+                        now_unix_seconds,
+                    )? {
+                        PrepareLeg::Prepared { prepared_id } => {
+                            detail.prepared_id = prepared_id;
+                            run.phase = "prepared".into();
+                            persist_run(store, run, &detail)?;
+                        }
+                        PrepareLeg::Refused { reason } => {
+                            return terminal_refused(
+                                store,
+                                remote,
+                                run,
+                                &mut detail,
+                                handoff,
+                                &seed.verification_argv,
+                                recorded,
+                                &reason,
+                            );
+                        }
+                        PrepareLeg::Pending => return Ok(()),
+                    }
+                    continue;
+                }
                 let Some(receipt) = mint_and_issue(
                     store,
                     run,
@@ -1014,21 +1184,69 @@ fn drive_run(
                         return Ok(());
                     }
                 }
-                // Stop proof held — collect is authorized by the
-                // proving receipt's digest.
-                let mut payload = deadline_payload(&fields, now_unix_seconds);
-                payload["stop_proof_receipt"] = json!(detail.stop_receipt);
-                let Some(receipt) = mint_and_issue(
-                    store,
-                    run,
-                    &mut detail,
-                    transport,
-                    &fields,
-                    OperationKind::Collect,
-                    payload,
-                )?
-                else {
-                    return Ok(());
+                // Stop proof held — the collect tail (bare probe or
+                // §6 pull) is budgeted inside the run's deadline:
+                // VERIFY_RUN_MARGIN_SECONDS prices staging and
+                // collection into it, so a spent deadline with the
+                // body still outstanding refuses rather than waiting
+                // on sessions that may never arrive.
+                if now_unix_seconds >= run.deadline_unix_seconds {
+                    return terminal_refused(
+                        store,
+                        remote,
+                        run,
+                        &mut detail,
+                        handoff,
+                        &seed.verification_argv,
+                        recorded,
+                        "verification deadline elapsed with the collection still outstanding",
+                    );
+                }
+                // Collect is authorized by the proving receipt's
+                // digest. A pull in flight skips the bare probe and
+                // resumes directly: the bare answer it would get is
+                // the `incomplete`/`limit_exceeded` that engaged the
+                // pull in the first place.
+                let receipt = if detail.collect_pull {
+                    None
+                } else {
+                    let mut payload = deadline_payload(&fields, now_unix_seconds);
+                    payload["stop_proof_receipt"] = json!(detail.stop_receipt);
+                    mint_and_issue(
+                        store,
+                        run,
+                        &mut detail,
+                        transport,
+                        &fields,
+                        OperationKind::Collect,
+                        payload,
+                    )?
+                };
+                let Some(receipt) = receipt else {
+                    match drive_collect_pull(
+                        store,
+                        remote,
+                        run,
+                        &mut detail,
+                        transport,
+                        &fields,
+                        now_unix_seconds,
+                    )? {
+                        CollectLeg::Collected => continue,
+                        CollectLeg::Refused { reason } => {
+                            return terminal_refused(
+                                store,
+                                remote,
+                                run,
+                                &mut detail,
+                                handoff,
+                                &seed.verification_argv,
+                                recorded,
+                                &reason,
+                            );
+                        }
+                        CollectLeg::Pending => return Ok(()),
+                    }
                 };
                 match receipt_status(&receipt).as_str() {
                     "collected" => {
@@ -1061,7 +1279,56 @@ fn drive_run(
                         run.phase = "collected".into();
                         persist_run(store, run, &detail)?;
                     }
-                    "incomplete" | "invalid" => {
+                    "incomplete" => {
+                        // An over-budget collection is only
+                        // undeliverable inline: an endpoint
+                        // advertising `chunked_collect` serves it over
+                        // the §6 pull (#650) instead of sealing the
+                        // refusal.
+                        if receipt_reason(Some(&receipt)) == "limit_exceeded"
+                            && transport
+                                .capabilities()
+                                .iter()
+                                .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+                        {
+                            detail.collect_pull = true;
+                            match drive_collect_pull(
+                                store,
+                                remote,
+                                run,
+                                &mut detail,
+                                transport,
+                                &fields,
+                                now_unix_seconds,
+                            )? {
+                                CollectLeg::Collected => continue,
+                                CollectLeg::Refused { reason } => {
+                                    return terminal_refused(
+                                        store,
+                                        remote,
+                                        run,
+                                        &mut detail,
+                                        handoff,
+                                        &seed.verification_argv,
+                                        recorded,
+                                        &reason,
+                                    );
+                                }
+                                CollectLeg::Pending => return Ok(()),
+                            }
+                        }
+                        return terminal_refused(
+                            store,
+                            remote,
+                            run,
+                            &mut detail,
+                            handoff,
+                            &seed.verification_argv,
+                            recorded,
+                            &receipt_reason(Some(&receipt)),
+                        );
+                    }
+                    "invalid" => {
                         return terminal_refused(
                             store,
                             remote,
@@ -1123,6 +1390,639 @@ fn drive_run(
         }
     }
     Ok(())
+}
+
+/// The staged items in their inline wire shape — `data_b64` bodies
+/// inside the prepare payload's `items` array, the exact members the
+/// pre-transfer prepare carried.
+fn inline_items(material: &RunMaterial) -> Vec<Value> {
+    material
+        .items
+        .iter()
+        .map(|i| {
+            json!({
+                "item_id": i.item_id,
+                "dest": if i.item_id == crate::remote_export::REQUEST_ITEM {
+                    "request"
+                } else {
+                    "workspace"
+                },
+                "path": i.path,
+                "digest": item_content_digest(&i.body),
+                "bytes": i.body.len(),
+                "data_b64": base64_encode(&i.body),
+            })
+        })
+        .collect()
+}
+
+/// The declared input transfer the staged items ride when the inline
+/// command cannot carry them: `tr-in-`/collection identities derive
+/// from the verification identity — safe inside the transfer-id
+/// grammar even though `verify/...` request ids carry `/` (#658).
+fn prepare_manifest(run: &VerificationRunRecord, material: &RunMaterial) -> ExecutorTransferV1 {
+    ExecutorTransferV1::declared(
+        input_transfer_id(&run.verification_id),
+        request_collection_id(&run.verification_id),
+        crate::remote_driver::PREPARE_CHUNK_BYTES,
+        material
+            .items
+            .iter()
+            .map(|i| TransferItemV1 {
+                item_id: i.item_id.into(),
+                path: i.path.into(),
+                bytes: i.body.len() as u64,
+                digest: item_content_digest(&i.body),
+            })
+            .collect(),
+    )
+    .expect("staged items always declare a valid transfer manifest")
+}
+
+/// One chunked prepare's outcome for this pass: the staged tree
+/// committed (`prepared`), a terminal typed refusal, or an
+/// unproven/deferred answer the next pass resumes from.
+enum PrepareLeg {
+    Prepared { prepared_id: Option<String> },
+    Refused { reason: String },
+    Pending,
+}
+
+/// Drive the §6 `declare → chunk×N → finalize` sequence carrying the
+/// staged inputs — the same mechanism Invocation dispatch uses
+/// (#642), minted as `Prepare` operations under the run's ordinal
+/// ledger. The endpoint's journaled store is the resume authority:
+/// `detail.prepare_offsets` mirrors each item's acknowledged position
+/// so a faulted pass re-sends only what the journal lacks, and an
+/// endpoint answer reporting a position behind the cursor resyncs the
+/// cursor rather than faulting the pass.
+fn drive_prepare_transfer(
+    store: &impl Store,
+    run: &mut VerificationRunRecord,
+    detail: &mut RunDetail,
+    transport: &mut dyn RemoteTransport,
+    fields: &ExecutorBindingFields,
+    material: &RunMaterial,
+    now_unix_seconds: i64,
+) -> Result<PrepareLeg, HandoffError> {
+    let manifest = prepare_manifest(run, material);
+    let manifest_json = serde_json::to_value(&manifest)
+        .map_err(|e| HandoffError::Transport(format!("transfer manifest: {e}")))?;
+
+    // declare — the journaled position the endpoint already holds
+    // replays as `pending`; a `prepared` verdict is the bound-request
+    // shortcut answering for a committed request.
+    let mut legs = 0usize;
+    match issue_prepare_leg(
+        store,
+        run,
+        detail,
+        transport,
+        fields,
+        material,
+        &manifest,
+        now_unix_seconds,
+        json!({"phase": "declare", "manifest": manifest_json}),
+    )? {
+        LegAnswer::Prepared { prepared_id } => return Ok(PrepareLeg::Prepared { prepared_id }),
+        LegAnswer::Refused { reason } => return Ok(PrepareLeg::Refused { reason }),
+        LegAnswer::Pending => return Ok(PrepareLeg::Pending),
+        LegAnswer::At { .. } | LegAnswer::Staged => {}
+    }
+    legs += 1;
+
+    // chunks — per-item cursors resume at the position the endpoint
+    // last acknowledged; an answer behind the cursor rewinds it (the
+    // endpoint's journal is authoritative), an answer past it skips
+    // landed bytes.
+    for item in &material.items {
+        loop {
+            let staged = detail
+                .prepare_offsets
+                .get(item.item_id)
+                .copied()
+                .unwrap_or(0);
+            if staged >= item.body.len() as u64 {
+                break;
+            }
+            if legs >= MAX_TRANSFER_LEGS_PER_PASS {
+                return Ok(PrepareLeg::Pending);
+            }
+            let end = (staged + manifest.chunk_size).min(item.body.len() as u64);
+            let body = &item.body[staged as usize..end as usize];
+            let chunk = ExecutorChunkV1::new(
+                manifest.transfer_id.clone(),
+                manifest.collection_id.clone(),
+                item.item_id,
+                staged,
+                body,
+            );
+            let transfer = json!({
+                "phase": "chunk",
+                "chunk": serde_json::to_value(&chunk)
+                    .map_err(|e| HandoffError::Transport(format!("chunk header: {e}")))?,
+                "data_b64": base64_encode(body),
+            });
+            match issue_prepare_leg(
+                store,
+                run,
+                detail,
+                transport,
+                fields,
+                material,
+                &manifest,
+                now_unix_seconds,
+                transfer,
+            )? {
+                LegAnswer::Prepared { prepared_id } => {
+                    return Ok(PrepareLeg::Prepared { prepared_id });
+                }
+                LegAnswer::Refused { reason } => return Ok(PrepareLeg::Refused { reason }),
+                // A chunk answer without the journaled position is the
+                // wire's unproven outcome — the pass defers rather
+                // than re-sending a leg the endpoint may have
+                // sequenced.
+                LegAnswer::Pending | LegAnswer::Staged => return Ok(PrepareLeg::Pending),
+                LegAnswer::At { next_offset } => {
+                    legs += 1;
+                    detail
+                        .prepare_offsets
+                        .insert(item.item_id.to_string(), next_offset);
+                }
+            }
+        }
+    }
+
+    // finalize — the endpoint commits the declared manifest into the
+    // same prepared tree the inline path produces.
+    if legs >= MAX_TRANSFER_LEGS_PER_PASS {
+        return Ok(PrepareLeg::Pending);
+    }
+    match issue_prepare_leg(
+        store,
+        run,
+        detail,
+        transport,
+        fields,
+        material,
+        &manifest,
+        now_unix_seconds,
+        json!({"phase": "finalize", "manifest": manifest_json}),
+    )? {
+        LegAnswer::Prepared { prepared_id } => Ok(PrepareLeg::Prepared { prepared_id }),
+        LegAnswer::Refused { reason } => Ok(PrepareLeg::Refused { reason }),
+        LegAnswer::Pending | LegAnswer::Staged | LegAnswer::At { .. } => Ok(PrepareLeg::Pending),
+    }
+}
+
+/// Mint and issue one chunked-prepare leg under the run's `Prepare`
+/// ordinal ledger — the declared envelope members the inline prepare
+/// carries (`launch_config`/`launch_config_digest`/deadline) plus the
+/// `transfer` frame, so the endpoint validates the same binding a
+/// bare prepare names.
+#[allow(clippy::too_many_arguments)]
+fn issue_prepare_leg(
+    store: &impl Store,
+    run: &mut VerificationRunRecord,
+    detail: &mut RunDetail,
+    transport: &mut dyn RemoteTransport,
+    fields: &ExecutorBindingFields,
+    material: &RunMaterial,
+    manifest: &ExecutorTransferV1,
+    now_unix_seconds: i64,
+    transfer: Value,
+) -> Result<LegAnswer, HandoffError> {
+    let mut payload = deadline_payload(fields, now_unix_seconds);
+    payload["launch_config"] = material.launch_config.clone();
+    payload["launch_config_digest"] = json!(run.launch_config_digest);
+    payload["transfer"] = transfer;
+    let Some(receipt) = mint_and_issue(
+        store,
+        run,
+        detail,
+        transport,
+        fields,
+        OperationKind::Prepare,
+        payload,
+    )?
+    else {
+        return Ok(LegAnswer::Pending);
+    };
+    Ok(leg_answer(&receipt, manifest))
+}
+
+/// A `pending` receipt's journaled position for the leg's item, or
+/// the terminal answer the leg carried — `pending` without an
+/// attached position is the declare leg's progress signal.
+enum LegAnswer {
+    /// `pending`, no per-item position to apply (declare replay).
+    Staged,
+    /// `pending` reporting the journaled end for the leg's item.
+    At {
+        next_offset: u64,
+    },
+    Prepared {
+        prepared_id: Option<String>,
+    },
+    Refused {
+        reason: String,
+    },
+    /// Transport fault or an unproven status — the pass defers.
+    Pending,
+}
+
+/// Classify one transfer leg's receipt: `pending` answers carry the
+/// endpoint's journaled position (validated against the leg's own
+/// transfer id), `prepared` commits, `refused` is the typed terminal
+/// verdict, anything else is unproven.
+fn leg_answer(receipt: &ExecutorReceiptV1, manifest: &ExecutorTransferV1) -> LegAnswer {
+    match receipt_status(receipt).as_str() {
+        "pending" => {
+            if receipt.result.get("transfer_id").and_then(|t| t.as_str())
+                != Some(manifest.transfer_id.as_str())
+            {
+                return LegAnswer::Pending;
+            }
+            match receipt.result.get("next_offset").and_then(|n| n.as_u64()) {
+                Some(next_offset) => LegAnswer::At { next_offset },
+                None => LegAnswer::Staged,
+            }
+        }
+        "prepared" => LegAnswer::Prepared {
+            prepared_id: receipt
+                .result
+                .get("prepared_id")
+                .and_then(|p| p.as_str())
+                .map(str::to_string),
+        },
+        "refused" => LegAnswer::Refused {
+            reason: receipt_reason(Some(receipt)),
+        },
+        _ => LegAnswer::Pending,
+    }
+}
+
+/// One chunked collect pull's outcome for this pass.
+enum CollectLeg {
+    Collected,
+    Refused { reason: String },
+    Pending,
+}
+
+/// Drive the §6 `declare → chunk×N → finalize` pull the endpoint
+/// serves an over-inline collection under (#650): `Collect`
+/// operations minted under the run's ordinal ledger, staged bodies
+/// journaled into the coordinator's own transfer store so a faulted
+/// pull re-serves nothing. The finalize `collected` receipt's
+/// descriptors re-verify against the staged bytes before any evidence
+/// lands — the same binding the inline arm's `data_b64` bodies carry.
+#[allow(clippy::too_many_arguments)]
+fn drive_collect_pull(
+    store: &impl Store,
+    remote: &RemoteVerifyDrive,
+    run: &mut VerificationRunRecord,
+    detail: &mut RunDetail,
+    transport: &mut dyn RemoteTransport,
+    fields: &ExecutorBindingFields,
+    now_unix_seconds: i64,
+) -> Result<CollectLeg, HandoffError> {
+    // Capability honesty is per session, not per pull (#650): both
+    // entries into a recorded pull — the persisted `collect_pull`
+    // resume and the faulted bare probe's fallback — re-check the
+    // live session before any leg mints, so a session that does not
+    // declare `chunked_collect` never sees a `transfer` member. The
+    // pull stays open: a later capable session resumes it from the
+    // journaled position, and the run's deadline bounds the wait.
+    if !transport
+        .capabilities()
+        .iter()
+        .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+    {
+        return Ok(CollectLeg::Pending);
+    }
+    let store_root = remote
+        .scratch_root
+        .join("remote-collect-transfer")
+        .join(crate::isolation::sanitize_key(&run.verification_id));
+    let transfers = TransferStore::new(store_root);
+    let bound = TransferBound::output(&remote.limits);
+    let stop_receipt = detail.stop_receipt.clone();
+
+    // declare — the endpoint commits (or replays) its durable
+    // collection and names the manifest its retained bodies serve
+    // under; the coordinator's store journals what the pull still
+    // owes.
+    let Some(receipt) = issue_collect_leg(
+        store,
+        run,
+        detail,
+        transport,
+        fields,
+        stop_receipt.clone(),
+        now_unix_seconds,
+        json!({"phase": "declare"}),
+    )?
+    else {
+        return Ok(CollectLeg::Pending);
+    };
+    let status = receipt_status(&receipt);
+    if status != "pending" {
+        return Ok(collect_leg_refusal(&receipt, &status));
+    }
+    let manifest = receipt
+        .result
+        .get("manifest")
+        .and_then(|m| serde_json::to_vec(m).ok())
+        .and_then(|raw| ExecutorTransferV1::parse(&raw).ok());
+    let Some(manifest) = manifest else {
+        return Ok(CollectLeg::Refused {
+            reason: "declare receipt carries no parseable manifest".into(),
+        });
+    };
+    let mut progress: BTreeMap<String, u64> = match transfers.declare(&manifest, &bound) {
+        Ok(progress) => progress.into_iter().collect(),
+        Err(TransferError::ConflictingReplay { detail: d }) => {
+            return Ok(CollectLeg::Refused {
+                reason: format!("collection transfer conflicts: {d}"),
+            });
+        }
+        Err(TransferError::LimitExceeded { detail: d }) => {
+            return Ok(CollectLeg::Refused {
+                reason: format!("limit_exceeded: {d}"),
+            });
+        }
+        Err(e) => {
+            return Ok(CollectLeg::Refused {
+                reason: format!("collection transfer declare: {e}"),
+            });
+        }
+    };
+
+    // chunks — only the ranges the coordinator's journal still owes.
+    let mut legs = 1usize;
+    for item in &manifest.items {
+        loop {
+            let staged = progress.get(&item.item_id).copied().unwrap_or(0);
+            if staged >= item.bytes {
+                break;
+            }
+            if legs >= MAX_TRANSFER_LEGS_PER_PASS {
+                return Ok(CollectLeg::Pending);
+            }
+            let want = (item.bytes - staged).min(manifest.chunk_size);
+            let Some(receipt) = issue_collect_leg(
+                store,
+                run,
+                detail,
+                transport,
+                fields,
+                stop_receipt.clone(),
+                now_unix_seconds,
+                json!({
+                    "phase": "chunk",
+                    "transfer_id": manifest.transfer_id,
+                    "collection_id": manifest.collection_id,
+                    "item_id": item.item_id,
+                    "offset": staged,
+                    "bytes": want,
+                }),
+            )?
+            else {
+                return Ok(CollectLeg::Pending);
+            };
+            let status = receipt_status(&receipt);
+            if status != "pending" {
+                return Ok(collect_leg_refusal(&receipt, &status));
+            }
+            // The served header names the slice this leg requested —
+            // anything else is the wire's unproven outcome.
+            let chunk = receipt
+                .result
+                .get("chunk")
+                .and_then(|c| serde_json::to_vec(c).ok())
+                .and_then(|raw| ExecutorChunkV1::parse(&raw).ok());
+            let body = receipt
+                .result
+                .get("data_b64")
+                .and_then(|d| d.as_str())
+                .and_then(|s| base64_decode(s).ok());
+            let (Some(chunk), Some(body)) = (chunk, body) else {
+                return Ok(CollectLeg::Pending);
+            };
+            if chunk.item_id != item.item_id || chunk.offset != staged {
+                return Ok(CollectLeg::Pending);
+            }
+            match transfers.accept_chunk(&manifest, &bound, &chunk, &body) {
+                Ok(crate::remote_transfer::ChunkOutcome::Accepted { next_offset })
+                | Ok(crate::remote_transfer::ChunkOutcome::Replayed { next_offset })
+                | Err(TransferError::OutOfOrder { next_offset }) => {
+                    progress.insert(item.item_id.clone(), next_offset);
+                    legs += 1;
+                }
+                // Served bytes that fail the declared descriptor are
+                // the endpoint's own evidence refusing the manifest —
+                // `collection_invalid`, the same verdict an inline
+                // digest mismatch carries.
+                Err(TransferError::DigestMismatch { .. }) | Err(TransferError::Foreign { .. }) => {
+                    return Ok(CollectLeg::Refused {
+                        reason: "collection_invalid".into(),
+                    });
+                }
+                Err(TransferError::ConflictingReplay { detail: d }) => {
+                    return Ok(CollectLeg::Refused {
+                        reason: format!("collection transfer conflicts: {d}"),
+                    });
+                }
+                Err(TransferError::LimitExceeded { detail: d }) => {
+                    return Ok(CollectLeg::Refused {
+                        reason: format!("limit_exceeded: {d}"),
+                    });
+                }
+                Err(_) => {
+                    return Ok(CollectLeg::Pending);
+                }
+            }
+        }
+    }
+
+    // finalize — local verification runs before the sealing op:
+    // every declared item whole and re-digesting to the manifest.
+    let staged_dir = match transfers.finalize(&manifest) {
+        Ok(dir) => dir,
+        // The whole set landed but fails its declared digests — the
+        // endpoint's retained bodies refuse the manifest the declare
+        // leg named; `collection_invalid`, never evidence.
+        Err(TransferError::DigestMismatch { .. })
+        | Err(TransferError::ConflictingReplay { .. }) => {
+            return Ok(CollectLeg::Refused {
+                reason: "collection_invalid".into(),
+            });
+        }
+        Err(TransferError::LimitExceeded { detail: d }) => {
+            return Ok(CollectLeg::Refused {
+                reason: format!("limit_exceeded: {d}"),
+            });
+        }
+        Err(_) => return Ok(CollectLeg::Pending),
+    };
+    let manifest_json = serde_json::to_value(&manifest)
+        .map_err(|e| HandoffError::Transport(format!("transfer manifest: {e}")))?;
+    let Some(receipt) = issue_collect_leg(
+        store,
+        run,
+        detail,
+        transport,
+        fields,
+        stop_receipt.clone(),
+        now_unix_seconds,
+        json!({"phase": "finalize", "manifest": manifest_json}),
+    )?
+    else {
+        return Ok(CollectLeg::Pending);
+    };
+    let status = receipt_status(&receipt);
+    if status != "collected" {
+        return Ok(collect_leg_refusal(&receipt, &status));
+    }
+    match verified_collect_bodies(&receipt, &manifest, &staged_dir, remote) {
+        Ok(bodies) => {
+            let Some((_, body)) = bodies.iter().find(|(id, _)| id == VERIFICATION_JSON_ITEM) else {
+                return Ok(CollectLeg::Refused {
+                    reason: "collected set lacks verification.json".into(),
+                });
+            };
+            run.collection_body = Some(body.clone());
+            detail.collect_pull = false;
+            detail.collection_id = receipt
+                .result
+                .get("collection_id")
+                .and_then(|c| c.as_str())
+                .map(str::to_string);
+            run.collection_digest = receipt
+                .result
+                .get("collection_digest")
+                .and_then(|c| c.as_str())
+                .map(str::to_string);
+            run.phase = "collected".into();
+            persist_run(store, run, detail)?;
+            Ok(CollectLeg::Collected)
+        }
+        Err(reason) => Ok(CollectLeg::Refused { reason }),
+    }
+}
+
+/// Mint and issue one chunked-collect leg under the run's `Collect`
+/// ordinal ledger — the proving receipt the bare collect carries
+/// plus the `transfer` frame, so the endpoint validates the same
+/// stop-proof binding.
+#[allow(clippy::too_many_arguments)]
+fn issue_collect_leg(
+    store: &impl Store,
+    run: &mut VerificationRunRecord,
+    detail: &mut RunDetail,
+    transport: &mut dyn RemoteTransport,
+    fields: &ExecutorBindingFields,
+    stop_receipt: Option<String>,
+    now_unix_seconds: i64,
+    transfer: Value,
+) -> Result<Option<ExecutorReceiptV1>, HandoffError> {
+    let mut payload = deadline_payload(fields, now_unix_seconds);
+    payload["stop_proof_receipt"] = json!(stop_receipt);
+    payload["transfer"] = transfer;
+    mint_and_issue(
+        store,
+        run,
+        detail,
+        transport,
+        fields,
+        OperationKind::Collect,
+        payload,
+    )
+}
+
+/// A non-`pending`/`collected` leg answer mapped to the pull's
+/// outcome: the endpoint's typed `incomplete`/`invalid` are terminal
+/// refusals; `unknown` and anything else is the wire's unproven
+/// answer the next pass re-drives.
+fn collect_leg_refusal(receipt: &ExecutorReceiptV1, status: &str) -> CollectLeg {
+    match status {
+        "incomplete" | "invalid" | "refused" | "conflict" => CollectLeg::Refused {
+            reason: receipt_reason(Some(receipt)),
+        },
+        _ => CollectLeg::Pending,
+    }
+}
+
+/// The staged bodies a finalize `collected` receipt names — each
+/// re-digested against the manifest's declared descriptor, the
+/// receipt's own `content_digest`, and the receipt's
+/// `collection_digest` over the whole set. A body that fails any
+/// binding is `collection_invalid`, never evidence.
+fn verified_collect_bodies(
+    receipt: &ExecutorReceiptV1,
+    manifest: &ExecutorTransferV1,
+    dir: &Path,
+    remote: &RemoteVerifyDrive,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let items = receipt
+        .result
+        .get("items")
+        .and_then(|i| i.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.len() as u64 > remote.limits.max_item_count {
+        return Err("limit_exceeded".into());
+    }
+    let mut bodies = Vec::with_capacity(items.len());
+    let mut entries = Vec::with_capacity(items.len());
+    let mut total = 0u64;
+    for item in &items {
+        let item_id = item
+            .get("item_id")
+            .and_then(|i| i.as_str())
+            .ok_or_else(|| "collection_invalid".to_string())?;
+        let Some(declared) = manifest.item(item_id) else {
+            return Err("collection_invalid".into());
+        };
+        let body = std::fs::read(item_path(dir, item_id))
+            .map_err(|e| format!("staged collection body {item_id:?}: {e}"))?;
+        total = total.saturating_add(body.len() as u64);
+        if total > remote.limits.max_output_bytes {
+            return Err("limit_exceeded".into());
+        }
+        let digest = item_content_digest(&body);
+        if body.len() as u64 != declared.bytes || digest != declared.digest {
+            return Err("collection_invalid".into());
+        }
+        if item
+            .get("content_digest")
+            .and_then(|d| d.as_str())
+            .is_some_and(|d| d != digest)
+        {
+            return Err("collection_invalid".into());
+        }
+        entries.push(CollectionEntry {
+            item_id: item_id.to_string(),
+            bytes: body.len() as u64,
+            content_digest: digest,
+            source: item
+                .get("source")
+                .and_then(|s| s.as_str())
+                .unwrap_or("out")
+                .to_string(),
+        });
+        bodies.push((item_id.to_string(), body));
+    }
+    let computed = collection_digest(&entries).map_err(|e| format!("collection digest: {e}"))?;
+    let named = receipt
+        .result
+        .get("collection_digest")
+        .and_then(|c| c.as_str())
+        .unwrap_or_default();
+    if computed != named {
+        return Err("collection_invalid".into());
+    }
+    Ok(bodies)
 }
 
 /// The `verification.json` member body inside a `collected` receipt's

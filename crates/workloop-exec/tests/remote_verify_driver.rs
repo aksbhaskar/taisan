@@ -19,10 +19,11 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCommandV1, ExecutorIdentity, ExecutorLimits,
-    ExecutorReceiptV1, HandoffRepository, OperationKind, VERIFY_RESULT_V1_FORMAT,
-    VerificationRunRecord, VerifyCommandEvidence, VerifyEnvironmentReport, VerifyResultV1,
-    VerifyTaskV1, collection_digest, item_content_digest, verify_argv_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorChunkV1, ExecutorCommandV1, ExecutorIdentity,
+    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, OperationKind,
+    TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord, VerifyCommandEvidence,
+    VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1, collection_digest, input_transfer_id,
+    item_content_digest, output_transfer_id, request_collection_id, verify_argv_digest,
     verify_command_set_digest, verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::identity::*;
@@ -200,6 +201,19 @@ struct Fixture {
 }
 
 fn fixture(tag: &str, argv_set: Vec<Vec<String>>, egress: Vec<String>) -> Fixture {
+    fixture_filled(tag, argv_set, egress, 0)
+}
+
+/// The same fixture with `fill_bytes` of incompressible staged
+/// content in the produced tree — the bundle the verify run exports
+/// grows past `MAX_COMMAND_BYTES`, which is what engages the chunked
+/// prepare legs (#658). xorshift bytes defeat pack compression.
+fn fixture_filled(
+    tag: &str,
+    argv_set: Vec<Vec<String>>,
+    egress: Vec<String>,
+    fill_bytes: usize,
+) -> Fixture {
     let root = tmp_root(tag);
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = admit(&store, &format!("k-{tag}"), argv_set.clone());
@@ -216,6 +230,18 @@ fn fixture(tag: &str, argv_set: Vec<Vec<String>>, egress: Vec<String>) -> Fixtur
     let branch = format!("work/{}", work_id.0);
     git(&ws_dir, &["checkout", "-qb", &branch]);
     std::fs::write(ws_dir.join("artifact.json"), "{\"ok\":true}").unwrap();
+    if fill_bytes > 0 {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let big: Vec<u8> = (0..fill_bytes)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        std::fs::write(ws_dir.join("fill.bin"), &big).unwrap();
+    }
     git(&ws_dir, &["add", "."]);
     git(&ws_dir, &["commit", "-qm", "produced"]);
     let produced = git(&ws_dir, &["rev-parse", "HEAD"]);
@@ -390,21 +416,29 @@ struct Shared {
 #[derive(Clone)]
 struct ScriptedFactory {
     incarnation: Arc<Mutex<String>>,
+    capabilities: Vec<String>,
     shared: Arc<Mutex<Shared>>,
 }
 
 impl ScriptedFactory {
     fn up(script: Vec<Value>) -> (Arc<ProtocolDriver>, Self) {
-        Self::new(script, false)
+        Self::new(script, false, vec!["artifact_verification"])
+    }
+
+    /// The same session endpoint under a caller-named capability set —
+    /// the chunked-transfer gates' descriptor (#658).
+    fn capable(script: Vec<Value>, capabilities: Vec<&str>) -> (Arc<ProtocolDriver>, Self) {
+        Self::new(script, false, capabilities)
     }
 
     fn down() -> (Arc<ProtocolDriver>, Self) {
-        Self::new(Vec::new(), true)
+        Self::new(Vec::new(), true, vec!["artifact_verification"])
     }
 
-    fn new(script: Vec<Value>, down: bool) -> (Arc<ProtocolDriver>, Self) {
+    fn new(script: Vec<Value>, down: bool, capabilities: Vec<&str>) -> (Arc<ProtocolDriver>, Self) {
         let factory = Self {
             incarnation: Arc::new(Mutex::new(INCARNATION.to_string())),
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
             shared: Arc::new(Mutex::new(Shared {
                 script: script.into(),
                 sent: Vec::new(),
@@ -450,7 +484,7 @@ impl RemoteSessionFactory for ScriptedFactory {
         shared.opens += 1;
         Ok(Box::new(ScriptedTransport {
             incarnation: self.incarnation.lock().unwrap().clone(),
-            capabilities: vec!["artifact_verification".to_string()],
+            capabilities: self.capabilities.clone(),
             shared: self.shared.clone(),
         }))
     }
@@ -603,6 +637,88 @@ fn collected(collection_id: &str, evidence: &[u8]) -> Value {
             "bytes": evidence.len(),
             "content_digest": item_content_digest(evidence),
             "data_b64": b64(evidence),
+            "source": "out/verification.json",
+        })],
+    })
+}
+
+/// A `pending` answer reporting the journaled position a transfer
+/// leg's `next_offset` member carries.
+fn transfer_pending(transfer_id: &str, next_offset: u64) -> Value {
+    json!({"status": "pending", "transfer_id": transfer_id, "next_offset": next_offset})
+}
+
+/// The declared output transfer a chunked collect pull serves — the
+/// endpoint's `tr-out-` counterpart over the same derived collection.
+fn verify_output_manifest(verification_id: &str, evidence: &[u8]) -> ExecutorTransferV1 {
+    ExecutorTransferV1::declared(
+        output_transfer_id(verification_id),
+        request_collection_id(verification_id),
+        384 * 1024,
+        vec![TransferItemV1 {
+            item_id: "verification.json".into(),
+            path: "verification.json".into(),
+            bytes: evidence.len() as u64,
+            digest: item_content_digest(evidence),
+        }],
+    )
+    .unwrap()
+}
+
+/// The endpoint's `declare` answer — a `pending` receipt carrying the
+/// declared manifest the pull coordinates under.
+fn collect_declared(manifest: &ExecutorTransferV1) -> Value {
+    json!({
+        "status": "pending",
+        "transfer_id": manifest.transfer_id,
+        "next_offset": 0,
+        "manifest": manifest,
+    })
+}
+
+/// A `chunk` answer — the served header plus its slice body.
+fn collect_chunk(manifest: &ExecutorTransferV1, item_id: &str, offset: u64, body: &[u8]) -> Value {
+    let chunk = ExecutorChunkV1::new(
+        manifest.transfer_id.clone(),
+        manifest.collection_id.clone(),
+        item_id,
+        offset,
+        body,
+    );
+    json!({
+        "status": "pending",
+        "transfer_id": manifest.transfer_id,
+        "next_offset": offset + body.len() as u64,
+        "chunk": chunk,
+        "data_b64": b64(body),
+    })
+}
+
+/// The bare `collect` refusal that engages the pull — the inline
+/// receipt cannot carry the collection.
+fn collect_limit_exceeded() -> Value {
+    json!({"status": "incomplete", "reason": "limit_exceeded", "diagnostic": "inline budget"})
+}
+
+/// A `collected` receipt carrying item descriptors only — the
+/// chunked-pull finalize seal whose bodies live in the coordinator's
+/// transfer store rather than `data_b64`.
+fn collected_descriptors(collection_id: &str, evidence: &[u8]) -> Value {
+    let entries = vec![CollectionEntry {
+        item_id: "verification.json".into(),
+        bytes: evidence.len() as u64,
+        content_digest: item_content_digest(evidence),
+        source: "out/verification.json".into(),
+    }];
+    json!({
+        "status": "collected",
+        "collection_id": collection_id,
+        "collection_digest": collection_digest(&entries).unwrap(),
+        "items": [json!({
+            "item_id": "verification.json",
+            "path": "verification.json",
+            "bytes": evidence.len(),
+            "content_digest": item_content_digest(evidence),
             "source": "out/verification.json",
         })],
     })
@@ -1209,10 +1325,12 @@ fn the_attempt_bound_leaves_pending_markers() {
 }
 
 // ---------------------------------------------------------------------
-// The staged bundle bound: an artifact closure larger than the
-// inline-item bound refuses before a byte is staged — no prepare is
-// minted, no memory-bound read happens, and the deterministic refusal
-// never spends a second attempt identity.
+// The declared input bound: an artifact closure larger than the
+// launch limits' `max_input_bytes` refuses before a byte is staged —
+// no prepare is minted, no memory-bound read happens, and the
+// deterministic refusal never spends a second attempt identity. The
+// transfer legs only lift the *wire* bound (#658); the declared
+// input bound still decides what may be staged at all.
 // ---------------------------------------------------------------------
 
 #[test]
@@ -1222,7 +1340,7 @@ fn an_oversized_source_bundle_is_refused_before_staging() {
     let aid = fixture.handoff.artifact_id.clone();
 
     // Re-anchor the artifact ref at a produced commit whose object
-    // closure exceeds the 448 KiB staged-item bound.
+    // closure exceeds the input bound the drive declares.
     let ws_dir = fixture
         .root
         .join("ws")
@@ -1274,7 +1392,9 @@ fn an_oversized_source_bundle_is_refused_before_staging() {
     let fixture = Fixture { handoff, ..fixture };
 
     let (driver, factory) = ScriptedFactory::up(Vec::new());
-    drive(&fixture, &drive_with(&fixture, driver));
+    let mut remote = drive_with(&fixture, driver);
+    remote.limits.max_input_bytes = 256 * 1024;
+    drive(&fixture, &remote);
 
     // The run refused before any prepare minted — nothing reached the
     // wire.
@@ -1284,7 +1404,7 @@ fn an_oversized_source_bundle_is_refused_before_staging() {
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     let note = detail["note"].as_str().unwrap();
     assert!(
-        note.contains("exceeds the staged-item bound"),
+        note.contains("exceeds the declared input bound"),
         "the refusal names the bound: {note}"
     );
     let marker = handoff::placement_bound_marker(EXECUTOR);
@@ -1293,11 +1413,10 @@ fn an_oversized_source_bundle_is_refused_before_staging() {
     assert_eq!(result.environment_digest, marker);
 
     // The deterministic refusal never mints a second attempt — the
-    // identical task would refuse identically.
-    drive(
-        &fixture,
-        &drive_with(&fixture, ScriptedFactory::up(Vec::new()).0),
-    );
+    // re-derived material under the same limits still refuses.
+    let mut remote = drive_with(&fixture, ScriptedFactory::up(Vec::new()).0);
+    remote.limits.max_input_bytes = 256 * 1024;
+    drive(&fixture, &remote);
     assert_eq!(runs(&fixture).len(), 1, "no second attempt is minted");
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
@@ -1643,4 +1762,524 @@ fn a_spent_deadline_records_a_bounded_refusal() {
         .unwrap();
     assert_eq!(rows.len(), 1, "no duplicate marker rows");
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// =====================================================================
+// #658 — staged inputs past the inline `MAX_COMMAND_BYTES` frame ride
+// the §6 `ExecutorTransferV1` legs; a `verify/...` request id carries
+// `/`, so its collection identity is the derived `col-<digest>` token
+// both peers compute. The collection side pulls over the same legs
+// when the inline receipt cannot carry the evidence.
+// =====================================================================
+
+/// A produced tree the exported bundle cannot deflate below the
+/// inline prepare bound — ~1.4 MiB of incompressible content.
+const BIG_FILL: usize = 1400 * 1024;
+
+/// The `transfer` phases one command kind sent, in wire order.
+fn transfer_phases(sent: &[ExecutorCommandV1], kind: OperationKind) -> Vec<String> {
+    sent.iter()
+        .filter(|c| c.operation_kind == kind)
+        .map(|c| {
+            c.payload["transfer"]["phase"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn an_inline_prepare_stays_the_inline_wire_shape() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("inline-shape", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    let sent = factory.sent();
+    let prepare = sent.first().expect("the prepare command");
+    assert!(
+        prepare.payload.get("transfer").is_none(),
+        "an in-bound prepare carries no transfer member"
+    );
+    assert!(
+        prepare.payload["items"]
+            .as_array()
+            .is_some_and(|i| !i.is_empty()),
+        "the inline prepare carries its staged items"
+    );
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "acknowledged");
+}
+
+#[test]
+fn an_overbound_prepare_rides_the_chunked_transfer() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture_filled("chunked-prepare", argv_set.clone(), vec![], BIG_FILL);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let transfer_id = input_transfer_id(&verification_id);
+    let (driver, factory) = ScriptedFactory::capable(
+        vec![
+            // declare, one answered chunk per declared item, finalize.
+            transfer_pending(&transfer_id, 0),
+            transfer_pending(&transfer_id, u64::MAX / 2),
+            transfer_pending(&transfer_id, u64::MAX / 2),
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collected("col-x", &evidence),
+            acknowledged(),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "acknowledged", "{run:?}");
+
+    let sent = factory.sent();
+    let phases = transfer_phases(&sent, OperationKind::Prepare);
+    assert_eq!(phases, vec!["declare", "chunk", "chunk", "finalize"]);
+    // The declare leg names the derived collection identity — the raw
+    // `verify/...` request id can never seal inside the transfer-id
+    // grammar.
+    let declare = sent
+        .iter()
+        .find(|c| c.payload["transfer"]["phase"] == "declare")
+        .unwrap();
+    let manifest = &declare.payload["transfer"]["manifest"];
+    assert_eq!(
+        manifest["transfer_id"].as_str().unwrap(),
+        input_transfer_id(&verification_id)
+    );
+    assert_eq!(
+        manifest["collection_id"].as_str().unwrap(),
+        request_collection_id(&verification_id)
+    );
+    assert!(
+        manifest["collection_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("col-"),
+        "the verify identity derives a col- token: {manifest}"
+    );
+    for command in sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare)
+    {
+        assert!(
+            command.payload.get("items").is_none(),
+            "a transfer leg carries no inline items member"
+        );
+    }
+    // The staged task still seals the verify request: every command's
+    // digest binding names the task body the finalize committed.
+    assert_eq!(sent[0].request_id, verification_id);
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
+}
+
+#[test]
+fn a_faulted_chunked_prepare_resumes_the_journaled_position() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture_filled("chunked-resume", argv_set.clone(), vec![], BIG_FILL);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let transfer_id = input_transfer_id(&verification_id);
+    let (driver, factory) = ScriptedFactory::capable(
+        // declare + the request item's chunk land; the bundle's first
+        // chunk answers then the wire goes silent mid-sequence.
+        vec![
+            transfer_pending(&transfer_id, 0),
+            transfer_pending(&transfer_id, u64::MAX / 2),
+            transfer_pending(&transfer_id, 384 * 1024),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    let first = factory.sent();
+    assert_eq!(
+        transfer_phases(&first, OperationKind::Prepare),
+        vec!["declare", "chunk", "chunk", "chunk"],
+        "declare, the request chunk, one bundle chunk, then the minted leg the fault ate"
+    );
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "bound");
+
+    // The next pass re-declares and resumes the bundle item at the
+    // position the endpoint journaled — 384 KiB, never a resend of
+    // the landed request item or the first bundle slice.
+    factory.feed(vec![
+        transfer_pending(&transfer_id, 384 * 1024),
+        transfer_pending(&transfer_id, u64::MAX / 2),
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    let second: Vec<ExecutorCommandV1> = factory.sent().into_iter().skip(first.len()).collect();
+    let phases = transfer_phases(&second, OperationKind::Prepare);
+    assert_eq!(phases, vec!["declare", "chunk", "finalize"], "{phases:?}");
+    let resumed = second
+        .iter()
+        .find(|c| c.payload["transfer"]["phase"] == "chunk")
+        .unwrap();
+    let chunk = &resumed.payload["transfer"]["chunk"];
+    assert_eq!(chunk["item_id"].as_str().unwrap(), "source-bundle");
+    assert_eq!(chunk["offset"].as_u64().unwrap(), 384 * 1024);
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "acknowledged");
+}
+
+#[test]
+fn an_overbound_prepare_without_the_capability_refuses() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture_filled("chunked-nocap", argv_set.clone(), vec![], BIG_FILL);
+    // The endpoint never declared `chunked_prepare` — the over-bound
+    // staged input refuses before a single leg mints: the same
+    // terminal verdict the inline bound itself was, never a wire
+    // shape the endpoint cannot answer.
+    let (driver, factory) = ScriptedFactory::capable(vec![], vec!["artifact_verification"]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    assert!(
+        factory.sent().is_empty(),
+        "no operation mints against an endpoint that cannot answer it"
+    );
+    let marker = handoff::placement_bound_marker(EXECUTOR);
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    assert_eq!(result.environment_digest, marker);
+}
+
+#[test]
+fn a_limit_exceeded_collect_pulls_the_evidence_chunked() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("chunked-collect", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let manifest = verify_output_manifest(&verification_id, &evidence);
+    let (driver, factory) = ScriptedFactory::capable(
+        vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collect_limit_exceeded(),
+            collect_declared(&manifest),
+            collect_chunk(&manifest, "verification.json", 0, &evidence),
+            collected_descriptors(&manifest.collection_id, &evidence),
+            acknowledged(),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "acknowledged", "{run:?}");
+    let sent = factory.sent();
+    let phases = transfer_phases(&sent, OperationKind::Collect);
+    assert_eq!(
+        phases,
+        vec!["", "declare", "chunk", "finalize"],
+        "the bare probe, then the pull legs: {phases:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(
+        matches!(result.result, VerificationOutcome::Pass),
+        "the pulled evidence records: {result:?}"
+    );
+}
+
+#[test]
+fn a_limit_exceeded_collect_without_the_capability_refuses() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("collect-nocap", argv_set.clone(), vec![]);
+    // `chunked_prepare` declared but `chunked_collect` absent — the
+    // over-budget collection is the same terminal verdict it was
+    // before the pull existed.
+    let (driver, factory) = ScriptedFactory::capable(
+        vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collect_limit_exceeded(),
+        ],
+        vec!["artifact_verification", "chunked_prepare"],
+    );
+    drive(&fixture, &drive_with(&fixture, driver));
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let collects = factory
+        .sent()
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Collect)
+        .count();
+    assert_eq!(collects, 1, "only the bare probe ran");
+}
+
+#[test]
+fn a_resumed_collect_pull_never_mints_on_a_non_capable_session() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("collect-pull-nocap", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // A pull recorded in flight under a session that declared
+    // `chunked_collect`: the row resumes straight into the pull on
+    // the next pass, skipping the bare probe — the live session's
+    // capability set is what licenses `transfer` members, never the
+    // recording session's (#650 honesty rule, #658 verify pull).
+    let run = VerificationRunRecord {
+        verification_id: verification_id.clone(),
+        artifact_id: aid.clone(),
+        endpoint_id: EXECUTOR.into(),
+        bound_incarnation_id: INCARNATION.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW + 3600,
+        phase: "stopping".into(),
+        stop_intent: true,
+        collection_body: None,
+        collection_digest: None,
+        detail: Some(json!({"stop_receipt": "d".repeat(64), "collect_pull": true}).to_string()),
+        updated_seq: 0,
+    };
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = run.clone();
+            row.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // `chunked_prepare` declared but `chunked_collect` absent — the
+    // resume mints no leg at all; the pull waits for a session that
+    // can serve it, bounded by the run's deadline.
+    let (driver, factory) =
+        ScriptedFactory::capable(vec![], vec!["artifact_verification", "chunked_prepare"]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert!(
+        factory.sent().is_empty(),
+        "a non-capable session sees no transfer legs: {:?}",
+        factory.sent()
+    );
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+}
+
+#[test]
+fn a_collect_pull_outstanding_past_the_run_deadline_refuses() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("collect-pull-overdue", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // Same in-flight pull as the resume regression, but the run's
+    // deadline — which prices staging and collection into its margin
+    // — is already spent: a session that can never serve the pull
+    // leaves the run waiting forever, so the collect tail refuses at
+    // the deadline instead.
+    let run = VerificationRunRecord {
+        verification_id: verification_id.clone(),
+        artifact_id: aid.clone(),
+        endpoint_id: EXECUTOR.into(),
+        bound_incarnation_id: INCARNATION.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW - 1,
+        phase: "stopping".into(),
+        stop_intent: true,
+        collection_body: None,
+        collection_digest: None,
+        detail: Some(json!({"stop_receipt": "d".repeat(64), "collect_pull": true}).to_string()),
+        updated_seq: 0,
+    };
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = run.clone();
+            row.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) =
+        ScriptedFactory::capable(vec![], vec!["artifact_verification", "chunked_prepare"]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert!(
+        factory.sent().is_empty(),
+        "a spent deadline mints nothing: {:?}",
+        factory.sent()
+    );
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+}
+
+#[test]
+fn a_served_body_failing_the_manifest_refuses_the_collection() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("collect-corrupt", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let manifest = verify_output_manifest(&verification_id, &evidence);
+    // The served slice fails the descriptor the declare leg named —
+    // bytes that are not the endpoint's own evidence are
+    // `collection_invalid`, never recorded.
+    let mut forged = evidence.clone();
+    forged[0] ^= 0xFF;
+    let (driver, _factory) = ScriptedFactory::capable(
+        vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collect_limit_exceeded(),
+            collect_declared(&manifest),
+            collect_chunk(&manifest, "verification.json", 0, &forged),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    drive(&fixture, &drive_with(&fixture, driver));
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+}
+
+// =====================================================================
+// #658 recovery: a `deterministic_refusal` row written under the old
+// inline bound is durable knowledge only while the material still
+// refuses — the next pass re-derives the attempt's material before it
+// stands down, and a now-buildable attempt mints under its own
+// verification identity.
+// =====================================================================
+
+/// A terminal `refused` row carrying the deterministic marker — the
+/// shape a pre-fix pass persisted for an over-bound staged input.
+fn refused_tombstone(fixture: &Fixture, verification_id: &str) {
+    let run = VerificationRunRecord {
+        verification_id: verification_id.into(),
+        artifact_id: fixture.handoff.artifact_id.clone(),
+        endpoint_id: EXECUTOR.into(),
+        bound_incarnation_id: INCARNATION.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW + 3600,
+        phase: "refused".into(),
+        stop_intent: false,
+        collection_body: None,
+        collection_digest: None,
+        detail: Some(r#"{"deterministic_refusal":true}"#.into()),
+        updated_seq: 0,
+    };
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = run.clone();
+            row.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_deterministic_refusal_re_derives_and_stands_down_when_still_refused() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("detref-still", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    refused_tombstone(&fixture, &format!("verify/{aid}"));
+    // The re-derived attempt still refuses — a declared input bound
+    // below every staged byte — so the pass stands down before a
+    // session ever opens and no second attempt mints.
+    let mut drive = drive_with(&fixture, ScriptedFactory::up(vec![]).0);
+    drive.limits.max_input_bytes = 1;
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &drive,
+        &fixture.handoff,
+        &fixture.seed,
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(runs(&fixture).len(), 1, "no fresh attempt mints");
+}
+
+#[test]
+fn a_deterministic_refusal_recovers_when_the_material_now_builds() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("detref-recover", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    // The pre-fix row: the >448KiB inline bound refused this bundle
+    // deterministically. Under the transfer machinery the identical
+    // material builds — the recovery is minting a fresh attempt, not
+    // mutating the recorded refusal.
+    refused_tombstone(&fixture, &format!("verify/{aid}"));
+    let recovered_id = format!("verify/{aid}/1");
+    let evidence = verify_result(&recovered_id, aid, &fixture.produced, &argv_set, "pass");
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-r", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    let rows = runs(&fixture);
+    assert_eq!(rows.len(), 2, "the recovered attempt mints a new row");
+    let run = rows.last().unwrap();
+    assert_eq!(run.verification_id, recovered_id);
+    assert_eq!(run.phase, "acknowledged");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
 }

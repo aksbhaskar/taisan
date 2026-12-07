@@ -3619,6 +3619,313 @@ fn a_verify_request_lifecycle_collects_bounded_evidence() {
     assert_eq!(receipt.result["status"], "acknowledged");
 }
 
+/// The §6 chunked prepare under a `verify/...` request id (#658):
+/// request ids carry `/`, outside the transfer-id grammar, so the
+/// declared collection binds the deterministic `col-<digest>` token
+/// both peers derive — never the raw request id. The finalize commits
+/// the same verify task kind and staged tree the inline shape does.
+#[test]
+fn a_verify_prepare_over_the_inline_bound_stages_by_chunked_transfer() {
+    let dir = test_dir("verify-chunked-prepare");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set, vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let collection_id = workloop_core::executor::request_collection_id(VERIFY_ID);
+    assert!(
+        collection_id.starts_with("col-"),
+        "a /-bearing request id derives the col- token: {collection_id}"
+    );
+    let manifest = test_manifest(
+        &workloop_core::executor::input_transfer_id(VERIFY_ID),
+        &collection_id,
+        &[
+            ("request", "request.json", &task_bytes),
+            ("source-bundle", "source.bundle", &bundle),
+        ],
+    );
+
+    // A manifest claiming a foreign collection is the same refusal a
+    // mismatched request binding is — a valid token naming anything
+    // but the derived identity never binds.
+    let foreign = test_manifest(
+        "tr-in-foreign",
+        "col-foreign",
+        &[("request", "request.json", &task_bytes)],
+    );
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-declare-foreign",
+        OperationKind::Prepare,
+        transfer_payload(
+            &config,
+            json!({
+                "phase": "declare",
+                "manifest": serde_json::to_value(&foreign).unwrap(),
+            }),
+        ),
+    )
+    .expect("foreign declare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-declare",
+        OperationKind::Prepare,
+        transfer_payload(
+            &config,
+            json!({
+                "phase": "declare",
+                "manifest": serde_json::to_value(&manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["next_offset"], 0);
+
+    for (item_id, _, body) in [
+        ("request", "", task_bytes.as_slice()),
+        ("source-bundle", "", bundle.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = issue_verify(
+                &service,
+                &task_bytes,
+                &format!("op-chunk-{item_id}-{n}"),
+                OperationKind::Prepare,
+                transfer_payload(
+                    &config,
+                    json!({
+                        "phase": "chunk",
+                        "chunk": serde_json::to_value(&chunk).unwrap(),
+                        "data_b64": workloop_executor::auth::base64_nopad_encode(bytes),
+                    }),
+                ),
+            )
+            .expect("chunk");
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+    // No request record exists until the finalize commits one.
+    assert!(state.request(VERIFY_ID).unwrap().is_none());
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-finalize",
+        OperationKind::Prepare,
+        transfer_payload(
+            &config,
+            json!({
+                "phase": "finalize",
+                "manifest": serde_json::to_value(&manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("finalize");
+    assert_eq!(receipt.result["status"], "prepared");
+    assert_eq!(
+        state.request(VERIFY_ID).unwrap().unwrap().task_kind,
+        "verify",
+        "the chunked finalize commits the verify task kind"
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/request.json")).unwrap(),
+        task_bytes
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/workspace-items/source.bundle")).unwrap(),
+        bundle
+    );
+}
+
+/// The §6 chunked collect under the verify collection (#658): the
+/// durable verify collection's identities are the same derived
+/// `col-`/`tr-out-` tokens the prepare direction binds, and every
+/// served slice concatenates back to the retained evidence bodies.
+#[test]
+fn a_verify_collection_over_the_inline_bound_serves_by_chunked_pull() {
+    let dir = test_dir("verify-chunked-collect");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set, vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // A retained verifier log past the inline collect budget but
+    // inside the 1 MiB output bound — producible evidence no single
+    // receipt can carry.
+    let parsed_task =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    let evidence = verify_result_body(&parsed_task, "pass");
+    let log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/verification.json"), &evidence).unwrap();
+    std::fs::write(request_dir.join("out/verification.log"), &log).unwrap();
+    port.exit_all(0);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    // The inline collect still refuses — the budget never moved.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // `declare` commits the durable collection and names the
+    // derived-token manifest its retained bodies serve under.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "pending");
+    let manifest = receipt.result["manifest"].clone();
+    assert_eq!(
+        manifest["transfer_id"].as_str().unwrap(),
+        workloop_core::executor::output_transfer_id(VERIFY_ID)
+    );
+    assert_eq!(
+        manifest["collection_id"].as_str().unwrap(),
+        workloop_core::executor::request_collection_id(VERIFY_ID)
+    );
+    let chunk_size = manifest["chunk_size"].as_u64().unwrap();
+
+    // Every declared item serves in bounded slices that concatenate
+    // back to the retained bodies byte-for-byte.
+    for item in manifest["items"].as_array().unwrap() {
+        let item_id = item["item_id"].as_str().unwrap();
+        let declared = item["bytes"].as_u64().unwrap();
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        while offset < declared {
+            let want = (declared - offset).min(chunk_size);
+            let receipt = issue_verify(
+                &service,
+                &task_bytes,
+                &format!("op-chunk-{item_id}-{offset}"),
+                OperationKind::Collect,
+                json!({
+                    "stop_proof_receipt": proof,
+                    "transfer": {
+                        "phase": "chunk",
+                        "transfer_id": manifest["transfer_id"].as_str().unwrap(),
+                        "collection_id": manifest["collection_id"].as_str().unwrap(),
+                        "item_id": item_id,
+                        "offset": offset,
+                        "bytes": want,
+                    },
+                }),
+            )
+            .expect("chunk");
+            assert_eq!(receipt.result["status"], "pending");
+            let body = workloop_executor::auth::base64_nopad_decode(
+                receipt.result["data_b64"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body.len() as u64, want);
+            assembled.extend_from_slice(&body);
+            offset += want;
+        }
+        let expected = match item_id {
+            "verification.json" => &evidence,
+            "verification.log" => &log,
+            other => panic!("undeclared verify member {other}"),
+        };
+        assert_eq!(assembled, *expected, "{item_id} serves byte-identically");
+    }
+
+    // `finalize` under the byte-identical manifest seals the same
+    // collection the inline path would have delivered — descriptors
+    // only, the bodies already staged coordinator-side.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-finalize",
+        OperationKind::Collect,
+        json!({
+            "stop_proof_receipt": proof,
+            "transfer": {"phase": "finalize", "manifest": manifest},
+        }),
+    )
+    .expect("finalize");
+    assert_eq!(receipt.result["status"], "collected");
+    assert!(
+        receipt.result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i.get("data_b64").is_none()),
+        "the pulled seal names descriptors, not bodies"
+    );
+    let collection_id = receipt.result["collection_id"].clone();
+    let collection_digest = receipt.result["collection_digest"].clone();
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("acknowledge");
+    assert_eq!(receipt.result["status"], "acknowledged");
+}
+
 /// An endpoint without `[verification]` refuses the task at prepare —
 /// and never declares the capability the coordinator would gate on.
 #[test]

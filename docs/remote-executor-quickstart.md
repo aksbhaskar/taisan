@@ -89,7 +89,7 @@ mid-bootstrap abort.
 
 | Check | Command / condition |
 | --- | --- |
-| Coordinator: `taisan` built or installed | `"$TAISAN" --help` (set in §4.2) exits 0 and prints usage — there is no `--version` flag on this revision |
+| Coordinator: `taisan` built or installed | `"$TAISAN" --help` (`TAISAN` set in §4.2) exits 0 and prints usage; record the version with `"$TAISAN" --version` |
 | Coordinator: ssh client | `ssh -V` (OpenSSH; `BatchMode` required) |
 | Coordinator: python3 (digest derivation) | `python3 --version` |
 | macOS coordinator: Lima installed | `limactl --version` (`brew install lima`) |

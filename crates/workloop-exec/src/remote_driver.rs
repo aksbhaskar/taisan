@@ -71,17 +71,19 @@ use crate::supervisor::ExecError;
 /// The chunk size the transfer manifests declare — also the body
 /// bound one `chunk` op carries inline: 384 KiB keeps every chunked
 /// op inside `MAX_COMMAND_BYTES` after base64 expansion.
-const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
+pub(crate) const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
 /// The most collect legs one pass issues for one request — the pull
 /// drains and mints inside a single shared session, so a large
 /// collection spans passes instead of starving the endpoint's other
 /// bound requests; journaled progress carries what is still owed.
 const MAX_COLLECT_OPS_PER_PASS: usize = 8;
 /// The deterministic transfer id the endpoint declares for a
-/// request's output collection — the same `tr-out-` name
-/// `runner::collection_manifest` mints.
+/// request's output collection — the same name
+/// `runner::collection_manifest` mints; the shared derivation keeps
+/// the token inside the transfer-id grammar for `/`-bearing request
+/// identities.
 fn output_transfer_id(request_id: &str) -> String {
-    format!("tr-out-{request_id}")
+    workloop_core::executor::output_transfer_id(request_id)
 }
 /// The stop grace the minted launch config grants — the bounded
 /// escalation window a `request_stop` runs before SIGKILL.
@@ -92,7 +94,7 @@ const STOP_GRACE_MS: u64 = 5_000;
 const MAX_RUNTIME_SECRET_BYTES: u64 = 4096;
 /// The deterministic transfer id for a request's input closure.
 fn input_transfer_id(request_id: &str) -> String {
-    format!("tr-in-{request_id}")
+    workloop_core::executor::input_transfer_id(request_id)
 }
 
 /// A session factory: the transport half of the remote port. The
@@ -1288,7 +1290,7 @@ fn sweep_collect_scratch(
             .flatten()
             .is_some_and(|cursor| cursor.fenced_class.is_some())
     });
-    let keep: HashSet<PathBuf> = live
+    let mut keep: HashSet<PathBuf> = live
         .into_iter()
         .flat_map(|request_id| {
             let key = crate::isolation::sanitize_key(request_id);
@@ -1298,8 +1300,36 @@ fn sweep_collect_scratch(
             ]
         })
         .collect();
+    // A remote-verification pull journals into the same
+    // `remote-collect-transfer` container keyed by verification id
+    // (#658): every non-terminal run keeps its staged prefix —
+    // verification only ever drives runs on *acknowledged* handoffs,
+    // which `incomplete_handoffs` never names — or a reconcile pass
+    // would reclaim an in-flight pull's journal and force it to
+    // re-serve from zero.
+    // The runs enumeration failing closed is the conservative
+    // direction: an `Err` means the live set is unknown, so the
+    // transfer container is left untouched this pass — reclaiming an
+    // in-flight pull's journal on a transient store error would
+    // reintroduce the restart-from-zero the keep-set exists to
+    // prevent.
+    let transfer_sweepable = match store.transact(|tx| tx.live_verification_runs()) {
+        Ok(runs) => {
+            for run in &runs {
+                keep.insert(
+                    env.scratch_root
+                        .join("remote-collect-transfer")
+                        .join(crate::isolation::sanitize_key(&run.verification_id)),
+                );
+            }
+            true
+        }
+        Err(_) => false,
+    };
     crate::isolation::sweep_children(&env.scratch_root.join("remote-collect"), &keep);
-    crate::isolation::sweep_children(&env.scratch_root.join("remote-collect-transfer"), &keep);
+    if transfer_sweepable {
+        crate::isolation::sweep_children(&env.scratch_root.join("remote-collect-transfer"), &keep);
+    }
 }
 
 /// The `collect` → `acknowledge` drive for one proven-terminal
