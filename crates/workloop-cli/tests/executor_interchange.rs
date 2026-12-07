@@ -2854,3 +2854,173 @@ fn a_remote_dispatch_past_the_inline_bound_prepares_chunked() {
         );
     }
 }
+
+/// The verify side of the same class (#658): a produced commit whose
+/// object closure is past the inline `prepare` bound verifies over the
+/// §6 transfer legs — the `verify/...` request identity binds the
+/// derived `col-` collection token — and the pass evidence lands
+/// exactly as the inline path's.
+#[test]
+fn declared_verification_past_the_inline_bound_verifies_chunked() {
+    let mut rig = rig("verify-chunked");
+    commit_oversized_source(&mut rig);
+    let root = tmp_root("verify-chunked-ep");
+    let verifier = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/taisan-verifier")
+        .to_string_lossy()
+        .into_owned();
+    let ep = endpoint_full(
+        &root,
+        "ep-verify-chunked",
+        endpoint_worker_argv(&WORKER_IMPLS[0]),
+        workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID,
+        Some(VerificationConfig {
+            verifier_argv: vec![verifier],
+            egress_allowlist: vec![],
+            toolchain: None,
+            caches: vec![],
+        }),
+    );
+    let (work_id, execution_id, coding_request_id) = admit_with_verification(
+        &rig.store,
+        "verify-chunked",
+        vec![vec!["/usr/bin/true".into()]],
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: coding_request_id,
+            })
+        })
+        .unwrap();
+    let mut seeded = Seeded {
+        request_id: String::new(),
+        work_id,
+        execution_id,
+    };
+    seeded.request_id = insert_request(
+        &rig,
+        &seeded,
+        InvocationRole::Coding,
+        json!({}),
+        Some(ep.bound()),
+    );
+    let request_id = seeded.request_id.clone();
+    let (driver, factory) = UnixFactory::up(&[&ep]);
+    let mut layout = handoff_layout(&rig);
+    layout.verification_placement = PlacementTarget::Remote;
+    layout.remote_verification_executor = Some("ep-verify-chunked".into());
+    layout.remote_verify = Some(RemoteVerifyDrive {
+        port: driver.clone() as Arc<dyn workloop_exec::remote_dispatch::RemoteDispatch>,
+        endpoint: ep.bound(),
+        limits: verify_limits(),
+        scratch_root: rig.root.join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    });
+    let sup = remote_supervisor(&rig, driver.clone(), layout);
+    drive_remote_until(
+        &rig,
+        &sup,
+        driver.as_ref(),
+        &sweep_env_remote_verify(&rig, "ep-verify-chunked"),
+        &seeded,
+    );
+    assert_eq!(
+        collection_state(&rig.store, &request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "the producing run did not collect"
+    );
+    let handoff = rig
+        .store
+        .transact(|tx| {
+            let inv = tx
+                .invocation_for_request(&request_id)?
+                .expect("remote invocation");
+            tx.handoff_for_invocation(&inv.id)
+        })
+        .unwrap()
+        .expect("the producing run left a handoff");
+    for _ in 0..900 {
+        sup.drive_handoffs(&rig.store).unwrap();
+        let done = rig
+            .store
+            .transact(|tx| tx.verification_results(&handoff.artifact_id))
+            .unwrap()
+            .iter()
+            .any(|r| {
+                matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+            });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The verify request's prepare legs crossed the wire as the §6
+    // sequence — declare, the journaled chunks, finalize — never one
+    // inline command, since the produced closure is past the bound.
+    let verify_id = format!("verify/{}", handoff.artifact_id);
+    let sent = factory.sent();
+    let prepares: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare && c.request_id == verify_id)
+        .collect();
+    let phases: Vec<&str> = prepares
+        .iter()
+        .filter_map(|c| c.payload["transfer"]["phase"].as_str())
+        .collect();
+    assert_eq!(phases.first(), Some(&"declare"), "{phases:?}");
+    assert_eq!(phases.last(), Some(&"finalize"), "{phases:?}");
+    assert!(
+        phases[1..phases.len() - 1].iter().all(|p| *p == "chunk"),
+        "chunked verify legs: {phases:?}"
+    );
+    assert!(
+        phases.len() >= 4,
+        "a >1 MiB bundle takes multiple chunk legs: {phases:?}"
+    );
+    // The declared collection is the derived token — `verify/...`
+    // request ids can never seal inside the transfer-id grammar.
+    let declare = prepares
+        .iter()
+        .find(|c| c.payload["transfer"]["phase"] == "declare")
+        .unwrap();
+    assert_eq!(
+        declare.payload["transfer"]["manifest"]["collection_id"]
+            .as_str()
+            .unwrap(),
+        workloop_core::executor::request_collection_id(&verify_id)
+    );
+
+    // The declared items carry past the inline bound — the staged
+    // bodies themselves are already acknowledged-reclaimed by the
+    // time the run settles, so the manifest's declared bytes are the
+    // durable evidence the wire shape proves.
+    let declared: u64 = declare.payload["transfer"]["manifest"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["bytes"].as_u64().unwrap())
+        .sum();
+    assert!(
+        declared > workloop_core::executor::MAX_COMMAND_BYTES,
+        "the verify material must itself exceed the inline bound: {declared}"
+    );
+    let produced = handoff
+        .produced
+        .as_deref()
+        .expect("an acknowledged handoff names its produced commit");
+    let results = rig
+        .store
+        .transact(|tx| tx.verification_results(&handoff.artifact_id))
+        .unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r.result == VerificationOutcome::Pass && r.produced == produced),
+        "no pass evidence on the produced commit {produced}: {results:?}"
+    );
+}

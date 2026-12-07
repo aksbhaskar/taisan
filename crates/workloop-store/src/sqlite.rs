@@ -3134,6 +3134,30 @@ impl ReadView for Tx<'_> {
         Ok(runs)
     }
 
+    fn live_verification_runs(
+        &self,
+    ) -> Result<Vec<workloop_core::executor::VerificationRunRecord>, StoreError> {
+        let runs = self.query_all(
+            &format!(
+                "SELECT {VERIFICATION_RUN_COLS} FROM verification_runs \
+                 WHERE phase NOT IN ('acknowledged','refused','lost') ORDER BY updated_seq"
+            ),
+            params![],
+            verification_run_from_row,
+        )?;
+        for run in &runs {
+            if !workloop_core::executor::VERIFICATION_RUN_PHASES.contains(&run.phase.as_str()) {
+                return Err(StoreError::Internal {
+                    detail: format!(
+                        "verification run {} carries unknown phase {:?}",
+                        run.verification_id, run.phase
+                    ),
+                });
+            }
+        }
+        Ok(runs)
+    }
+
     fn executor_collection(
         &self,
         request_id: &str,

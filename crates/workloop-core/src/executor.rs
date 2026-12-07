@@ -2209,6 +2209,46 @@ pub fn transfer_id_is_valid(id: &str) -> bool {
         && id != ".."
 }
 
+/// The deterministic collection identity one request's durable
+/// collection record carries — `col-<digest>`, derivable by either
+/// peer from the request id alone so the same token names the same
+/// collection on both sides of the wire.
+pub fn derived_collection_id(request_id: &str) -> String {
+    format!(
+        "col-{}",
+        &crate::domain::sha256_hex("taisan.executor.collection-id.v1", request_id.as_bytes())[..16]
+    )
+}
+
+/// The collection identity a request's input transfer binds: the
+/// request id itself when it is already a safe token — every worker
+/// request id is, so the worker wire is byte-identical — else the
+/// deterministic derived token. A `verify/...` request id carries
+/// `/`, outside the transfer-id grammar, so both peers derive the
+/// identical bound token rather than refuse the request identity.
+pub fn request_collection_id(request_id: &str) -> String {
+    if transfer_id_is_valid(request_id) {
+        request_id.to_string()
+    } else {
+        derived_collection_id(request_id)
+    }
+}
+
+/// The deterministic transfer session id for a request's input
+/// closure: `tr-in-` over the request-bound collection token — the
+/// request id itself for worker requests, the derived token for
+/// request identities outside the transfer-id grammar.
+pub fn input_transfer_id(request_id: &str) -> String {
+    format!("tr-in-{}", request_collection_id(request_id))
+}
+
+/// The deterministic transfer session id the endpoint declares for a
+/// request's output collection — the same derivation the
+/// coordinator's transfer-store lookup applies.
+pub fn output_transfer_id(request_id: &str) -> String {
+    format!("tr-out-{}", request_collection_id(request_id))
+}
+
 /// One declared transfer item (contract §6): the stable identity,
 /// the safe relative path the receiver materializes it under, its
 /// byte count, and its content digest — all declared before the
