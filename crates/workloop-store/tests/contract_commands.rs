@@ -8534,6 +8534,58 @@ fn nonpositive_check_reports_recheck_the_lane() {
     }
 }
 
+/// #653 — `invalid` sealed solely for `limit_exceeded` is #650's
+/// undeliverable-collection wedge on the check's own report: the
+/// report exists but could not be delivered under the bound, so a
+/// recheck only re-runs the same pass to re-seal the same refusal.
+/// The lane takes the producing writer's disposition instead — an
+/// operator repair pause, never a doomed recheck mint.
+#[test]
+fn an_over_bound_check_report_pauses_for_repair() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) = check_wedge(&store, "rc-limit");
+    emit_check_report(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "rc-limit-check",
+        ReportClassification::Invalid {
+            reasons: vec!["limit_exceeded".into()],
+        },
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the undeliverable check report settles to a named operator hold"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the hold requires an operator decision"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "collection_limit_exceeded"),
+        "the decision ledger names the classification: {decisions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no recheck re-runs a pass that can only re-seal the refusal"
+    );
+    assert!(
+        lane_assessments(&store, &w).is_empty(),
+        "no Assessment evidence is manufactured"
+    );
+}
+
 /// #653 D5/D6 exhaustion — the recheck bound is per produced
 /// revision: non-positive reports that keep resolving burn the lane
 /// bound and then pause with the classification naming the cause,

@@ -6333,11 +6333,16 @@ fn lane_assessment<'o>(
 /// no-automatic-retry class and pauses the lane naming the closed
 /// code; `invalid`/`absent`/`unavailable` are settled non-positive
 /// evidence earning the same bounded recheck a missing check gets
-/// (`unavailable` names its own exhaustion cause); `success`/`negative`
-/// wait for the deferred bind unless the bound subject is stale or
-/// pre-publication. A check with no report yet waits on the
-/// collection. A v1 dispatch has no report surface and keeps the
-/// legacy unbound-Assessment semantics.
+/// (`unavailable` names its own exhaustion cause) — except the
+/// `invalid` row sealed solely for `limit_exceeded` (#650's
+/// undeliverable-collection wedge): the check's report exists but
+/// could not be delivered under the bound, and a recheck re-runs the
+/// same pass only to re-seal the same refusal, so the lane pauses
+/// for operator repair like the producing writer's identical row.
+/// `success`/`negative` wait for the deferred bind unless the bound
+/// subject is stale or pre-publication. A check with no report yet
+/// waits on the collection. A v1 dispatch has no report surface and
+/// keeps the legacy unbound-Assessment semantics.
 fn invariant_lane_gate(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -6371,6 +6376,25 @@ fn invariant_lane_gate(
                     execution,
                     "invariant_check_failed",
                     &format!("invariant check report classified failure ({code})"),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+                if let Some(current) = tx.execution(&execution.id)?
+                    && current.state == ExecutionState::Stopping
+                {
+                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                }
+                return Ok(false);
+            }
+            Some(ReportClassification::Invalid { reasons })
+                if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") =>
+            {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "collection_limit_exceeded",
+                    "invariant check report exceeded the deliverable bound; \
+                     operator repair required",
                     vec![RepairPrerequisite::OperatorDecision],
                     now_unix_seconds,
                 )?;
