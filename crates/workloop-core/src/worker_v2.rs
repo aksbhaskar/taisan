@@ -1748,6 +1748,14 @@ pub struct ClassifiedReport {
     pub report: Option<WorkerReportV2>,
 }
 
+/// The `report.unverifiable` reason [`classify_report`] emits when an
+/// `invariant_check` judgment status cannot certify because the
+/// approved set did not resolve. Collection surfaces resolve the set
+/// only for judgment statuses — this reason is the signal that the
+/// report claims one (#660 M06).
+pub const REPORT_UNVERIFIABLE_SET_UNRESOLVED: &str =
+    "report.unverifiable: the approved invariant set did not resolve";
+
 /// Read a report body against the binding of the exact request it
 /// answers. `max_bytes` applies before parsing — an oversize body is
 /// `invalid` (`report.oversize`) and never parsed. The report's
@@ -1862,9 +1870,7 @@ pub fn classify_report(
             // the judgment itself — unverifiable, never a certified
             // claim.
             let Some(set) = binding.invariant_set else {
-                return invalid(vec![
-                    "report.unverifiable: the approved invariant set did not resolve".into(),
-                ]);
+                return invalid(vec![REPORT_UNVERIFIABLE_SET_UNRESOLVED.into()]);
             };
             let (violates, unproven) = match verify_invariant_claims(&report.invariant_items, set) {
                 InvariantClaimVerification::Verified { violates, unproven } => (violates, unproven),

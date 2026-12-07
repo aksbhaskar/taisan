@@ -352,7 +352,10 @@ impl BodyStore {
     /// Resolve the catalogue entry to verified bytes. Every failure is
     /// typed so the caller can refuse dispatch with the retained
     /// reason; `Ok(None)` means no row exists at all.
-    fn resolve_entry(&self, entry: BodyCatalogEntry) -> Result<Option<ResolvedBody>, BodyError> {
+    pub(crate) fn resolve_entry(
+        &self,
+        entry: BodyCatalogEntry,
+    ) -> Result<Option<ResolvedBody>, BodyError> {
         if entry.state != "present" {
             return Err(BodyError::Unavailable {
                 body_id: entry.body_id.clone(),
