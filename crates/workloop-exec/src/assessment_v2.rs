@@ -83,7 +83,9 @@ pub fn bind(
         return Ok(None);
     };
     let fact = match gathered.wire.role {
-        InvocationRole::InvariantCheck => bind_invariant_check(store, bodies, &gathered)?,
+        InvocationRole::InvariantCheck => {
+            bind_invariant_check(store, bodies, invocation, &gathered)?
+        }
         InvocationRole::Review => bind_review(store, &gathered)?,
         _ => return Ok(None),
     };
@@ -301,6 +303,7 @@ fn acknowledged_base_tx(
 fn bind_invariant_check(
     store: &impl Store,
     bodies: &BodyStore,
+    invocation: &Invocation,
     gathered: &Gathered,
 ) -> Result<Option<ObservationFact>, ExecError> {
     let TaskBody::InvariantCheck {
@@ -356,6 +359,10 @@ fn bind_invariant_check(
             set_digest: invariant_set.digest.clone(),
             complete: false,
             items: vec![],
+            // The verdict binds to the Invocation whose report it
+            // judged: the lane counts only what its latest check
+            // earned (#653).
+            invocation_id: Some(invocation.id.clone()),
         }));
     }
     // Resolve the approved set the request bound: the retained body
@@ -371,6 +378,7 @@ fn bind_invariant_check(
         set_digest: invariant_set.digest.clone(),
         complete,
         items,
+        invocation_id: Some(invocation.id.clone()),
     }))
 }
 

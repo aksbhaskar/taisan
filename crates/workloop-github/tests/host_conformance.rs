@@ -1000,6 +1000,7 @@ fn stale_head_evidence_cannot_complete(
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("sha-1"),
         set_digest: "invariants".into(),
         complete: true,

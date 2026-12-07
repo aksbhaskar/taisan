@@ -327,6 +327,7 @@ fn completion_is_independent_of_delivery_order() {
                                 occurrences: vec![],
                             },
                             ObservationFact::Assessment {
+                                invocation_id: None,
                                 target: target("head"),
                                 set_digest: "invariants".into(),
                                 complete: true,

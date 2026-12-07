@@ -2709,6 +2709,7 @@ fn a_sealed_round_discharges_the_review_arm_successor() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -2855,6 +2856,7 @@ fn a_stale_head_round_does_not_discharge_the_review_arm_successor() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -2951,6 +2953,7 @@ fn a_review_arm_successors_unarmed_requeue_mints_review() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -3048,6 +3051,7 @@ fn a_judged_findings_round_discharges_the_review_arm_successor() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -3656,6 +3660,7 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -3990,6 +3995,7 @@ fn a_failed_discharge_without_a_resolvable_bound_ship_derives_no_confirmed_failu
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -4090,6 +4096,7 @@ fn a_discharged_chain_resolves_retry_and_attention_to_the_producing_ship() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -4251,6 +4258,7 @@ fn a_pending_arm_closes_covered_once_the_sibling_review_seals_its_head() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -4371,6 +4379,7 @@ fn a_deferred_arm_closes_covered_once_the_sibling_review_discharges() {
         &store,
         &work,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: lane_target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -5001,6 +5010,7 @@ fn a_restart_during_review_waiting_resumes_without_duplicate_review_mints() {
             &store,
             &work,
             ObservationFact::Assessment {
+                invocation_id: None,
                 target: lane_target("sha-1"),
                 set_digest: "invariants".into(),
                 complete: true,
@@ -5203,6 +5213,7 @@ fn a_restart_while_waiting_for_an_unstarted_review_mints_no_duplicate_request() 
             &store,
             &work,
             ObservationFact::Assessment {
+                invocation_id: None,
                 target: lane_target("sha-1"),
                 set_digest: "invariants".into(),
                 complete: true,

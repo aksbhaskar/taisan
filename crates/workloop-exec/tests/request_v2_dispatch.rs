@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
 use workloop_core::command::{
-    CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice, FindingDecision,
+    AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice,
+    FindingDecision,
 };
 use workloop_core::domain::*;
 use workloop_core::executor::{
@@ -563,6 +564,24 @@ fn done_writer_with_handoff(
                     recorded_seq: seq,
                 },
                 expected_seq: 0,
+            })?;
+            // The `Present` fact a finished writer's collection always
+            // leaves behind for each required artifact — `maybe_publish`
+            // reads it to complete the produce evidence set.
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId(invocation_id.clone()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "ab".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
             })?;
             Ok(())
         })
@@ -5392,6 +5411,257 @@ fn invalid_and_absent_reports_emit_no_assessment_facts() {
     }
 }
 
+/// #653 regression, T-1b producing path: the lane's check refused the
+/// request `failed/invalid_request` — the wire shape the external
+/// worker emitted when it rejected the malformed request
+/// (coding-worker#514). A `Done`+exit0 check with no usable
+/// Assessment parked the Execution `waiting|reconciliation` while a
+/// minted publish intent sat undelivered: the failed report is the
+/// contract's no-automatic-retry class (v0.3 §6.1), so the lane
+/// settles to a named repair pause before any publication intent is
+/// recorded.
+#[test]
+fn a_refused_invariant_check_pauses_the_lane() {
+    let rig = assess_rig(
+        "ic-refused",
+        v2_argv("clean-exit", &["--report-mode", "failed:invalid_request"]),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    // The report's collection pass lands a sweep later than `Done` —
+    // then the lane's disposition settles.
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the refused check settles the lane to a named hold, not the waiting park: {e:?}"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("invalid_request")),
+        "the pause names the closed reason code: {:?}",
+        e.pause_reason
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_check_failed"),
+        "the decision ledger names the disposition: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.action_intents())
+            .unwrap()
+            .iter()
+            .all(|i| i.work_id != rig.work_id),
+        "no publication intent mints ahead of the settled verdict"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "§6.1 authorizes no automatic retry mint"
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "no Assessment evidence is manufactured for a refused check"
+    );
+}
+
+/// #653 regression, T-1b post-publish shape: the check ran against
+/// the accepted head and reported `failed/internal_error`. Same gate,
+/// same named pause — the disposition does not depend on which side
+/// of publication the report lands.
+#[test]
+fn a_failed_invariant_check_pauses_the_lane() {
+    let rig = assess_rig(
+        "ic-failed",
+        v2_argv("clean-exit", &["--report-mode", "failed"]),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the failed check settles the lane, not the park: {e:?}"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("internal_error")),
+        "{:?}",
+        e.pause_reason
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "no Assessment evidence is manufactured for a failed check"
+    );
+}
+
+/// #653 regression, T-1b adopted path: an `adopt`-bound Work's check
+/// ran against the adopted head and reported `failed/internal_error`
+/// — the exact wedge Track B observed. The adopted scope reads every
+/// recorded check the same way: the named pause, never the
+/// `waiting|reconciliation` park.
+#[test]
+fn a_failed_invariant_check_pauses_the_adopted_lane() {
+    let root = tmp_root("ic-adopted-fail");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-adopt-fail"),
+        display_number: Some(5),
+    };
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-adopted-fail".into(),
+            body: CommandBody::Adopt {
+                intent: "converge the adopted change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                binding: Box::new(AdoptBinding {
+                    change: change.clone(),
+                    source_branch: "feat/adopted".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(repo(), head.clone()).unwrap(),
+                    base: CommitRevision::new(repo(), base).unwrap(),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let (w, e1) = match d {
+        CommandDecision::Accepted {
+            work_id: Some(work_id),
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => (work_id, execution_id),
+        other => panic!("adopt rejected: {other:?}"),
+    };
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv("clean-exit", &["--report-mode", "failed"]),
+    );
+    // The check snapshot pins its evidence to the produced (adopted)
+    // commit and clones it from the durable handoff repository — the
+    // same object store `publish_predecessor` seeds for a produced
+    // lane.
+    publish_predecessor(&layout(&root), &src, "adopted/artifact.json", &head);
+    let rid = format!("{}:inv:1", e1.0);
+    insert_request(
+        &store,
+        &w,
+        &e1,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    // InvariantCheck snapshots the producing workspace — the dir must
+    // exist even though this adopted Execution never launched a writer.
+    std::fs::create_dir_all(sup.workspace_of(&w)).unwrap();
+    // Adopt leaves the Execution `Queued`; the dispatch gate only
+    // launches for `Ready`. The terminal `Exited` fact then re-drives
+    // `Ready → waiting|reconciliation` exactly as on the real lane.
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e1)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+    for _ in 0..3 {
+        sup.run_once(&store, NOW).unwrap();
+    }
+
+    let e = execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the adopted lane settles the failed check, not the park: {e:?}"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("internal_error")),
+        "{:?}",
+        e.pause_reason
+    );
+}
+
+/// #653 D6 — an `unavailable` check report is settled non-positive
+/// evidence: the lane answers with the bounded recheck (#456's class
+/// shares this one mechanism) instead of counting `Done`+exit0 as
+/// `checked` and parking on the missing Assessment.
+#[test]
+fn an_unavailable_invariant_check_rechecks_the_lane() {
+    let rig = assess_rig(
+        "ic-unavail",
+        v2_argv("clean-exit", &["--report-mode", "unavailable"]),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    // Drain until the report's recheck mint leaves `waiting` — but no
+    // further: the next pass would consume the minted request and the
+    // unavailable fixture would spend the recheck bound.
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unavailable check re-drives the lane: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id)
+            .iter()
+            .all(|(complete, _)| !complete),
+        "no completed Assessment is manufactured for an unavailable check"
+    );
+}
+
 #[test]
 fn a_code_review_with_findings_seals_occurrences_for_judgment() {
     let argv = v2_argv(
@@ -5857,13 +6127,29 @@ fn same_head_finding_growth_seals_a_new_round() {
     assert_eq!(first.len(), 1);
     // Undecided findings on the current target stop the Execution
     // for human judgment — the gate the second review must pass
-    // through, not around.
-    let state = rig
+    // through, not around. The pause is level-triggered: the lane's
+    // minted check may spend one bounded attempt ahead of it, so
+    // drain passes until the Execution comes back to `waiting` and
+    // the sealed round holds it there.
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let mut state = rig
         .store
         .transact(|tx| tx.execution(&rig.execution_id))
         .unwrap()
         .unwrap()
         .state;
+    for _ in 0..10 {
+        if matches!(state, ExecutionState::Stopping | ExecutionState::Paused) {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        state = rig
+            .store
+            .transact(|tx| tx.execution(&rig.execution_id))
+            .unwrap()
+            .unwrap()
+            .state;
+    }
     assert!(
         matches!(state, ExecutionState::Stopping | ExecutionState::Paused),
         "findings stop the Execution for judgment, got {state:?}"

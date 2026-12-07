@@ -4637,6 +4637,29 @@ fn assess(
         {
             maybe_publish(tx, config, &execution, now_unix_seconds)
         }
+        // The check's accepted report — and the binder's deferred
+        // `Assessment` it produces — is the lane's deciding evidence
+        // (#653): a waiting Execution re-evaluates the publish/
+        // recheck gate on each accepted fact, never parks on
+        // `Done`+exit0. Only lane-owned facts drive it: a writer's or
+        // review's report keeps its own discharge path (`assess_completion`
+        // below), so a mint can never outrun findings that seal one
+        // pass later.
+        ObservationFact::WorkerReport { invocation_id, .. }
+        | ObservationFact::WorkerReportConflict { invocation_id, .. }
+            if execution.state == ExecutionState::Waiting
+                && tx
+                    .invocations_for_execution(&execution.id)?
+                    .iter()
+                    .any(|i| {
+                        &i.id == invocation_id && i.role == InvocationRole::InvariantCheck
+                    }) =>
+        {
+            maybe_publish(tx, config, &execution, now_unix_seconds)
+        }
+        ObservationFact::Assessment { .. } if execution.state == ExecutionState::Waiting => {
+            maybe_publish(tx, config, &execution, now_unix_seconds)
+        }
         _ => Ok(()),
     }?;
     let Some(current) = tx.execution(&execution.id)? else {
@@ -6147,23 +6170,320 @@ fn redrive_capability_waiters(
 /// operator decision rather than minting checks forever (#515).
 const INVARIANT_RECHECK_LIMIT: usize = 2;
 
+/// The accepted `WorkerReport` classification the lane's latest check
+/// Invocation carries — execution-scoped, first-write-wins, exactly
+/// like the producing writer's `terminal_report_outcome` read. `None`
+/// while the collection still owes its fact: the supervisor's
+/// deferred-report sweep bounds that window and eventually records
+/// `absent`, so a missing fact is a wait, never a wedge (#653).
+fn check_report_classification(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    check: &Invocation,
+) -> Result<Option<ReportClassification>, StoreError> {
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            classification,
+            ..
+        } = &observation.fact
+            && invocation_id == &check.id
+        {
+            return Ok(Some(classification.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// The subject the check's bound request judged, classified against
+/// the lane's live revisions: `CurrentHead` — the checked artifact is
+/// the current accepted target head (the deferred bind can land);
+/// `PendingProduced` — the pending produced revision not yet accepted
+/// (pre-publication); `Stale` — a revision the lane no longer judges.
+/// An unparseable bound body can never prove its subject: `Stale`,
+/// and the bounded recheck owns the wedge.
+enum CheckSubject {
+    CurrentHead,
+    PendingProduced,
+    Stale,
+}
+
+fn check_subject(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution_id: &ExecutionId,
+    producing: Option<&Invocation>,
+    check: &Invocation,
+) -> Result<CheckSubject, StoreError> {
+    let Some(body) = tx.worker_request_body(&check.request_id)? else {
+        return Ok(CheckSubject::Stale);
+    };
+    let produced = match WorkerRequestV2::parse(&body.canonical_body) {
+        Ok(wire) => match wire.task {
+            TaskBody::InvariantCheck { artifact, .. } => artifact.produced,
+            _ => return Ok(CheckSubject::Stale),
+        },
+        Err(_) => return Ok(CheckSubject::Stale),
+    };
+    if current_target(tx, &work.id)?.is_some_and(|t| t.head.object == produced) {
+        return Ok(CheckSubject::CurrentHead);
+    }
+    let pending = match producing {
+        Some(writer) => {
+            produced_revision(tx, writer, &artifact_digests(tx, execution_id, writer)?)?
+        }
+        // An adopted Work's pending produced revision is the bound
+        // head the `adopt` recorded (#382).
+        None => work.change_binding.as_ref().map(|b| b.head.object.clone()),
+    };
+    if pending.as_deref() == Some(produced.as_str()) {
+        return Ok(CheckSubject::PendingProduced);
+    }
+    Ok(CheckSubject::Stale)
+}
+
+/// The lane's bounded re-drive: mint a fresh check through the same
+/// `waiting → ready` admission the missing-check path uses, or — the
+/// per-produced-revision bound spent — pause for an operator decision
+/// under `classification`/`detail` (#515's exhaustion rule, shared by
+/// every report class that resolves non-positively, #653).
+fn recheck_invariant_lane(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    trailing: &[Invocation],
+    classification: &str,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let rechecks_used = trailing
+        .iter()
+        .filter(|i| i.role == InvocationRole::InvariantCheck)
+        .count()
+        .saturating_sub(1);
+    if rechecks_used >= INVARIANT_RECHECK_LIMIT {
+        pause_for_repair(
+            tx,
+            execution,
+            classification,
+            &format!("{detail} after {rechecks_used} rechecks"),
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        // Every writer is already resolved (the gate at the top of
+        // maybe_publish), so the recorded pause settles immediately —
+        // the same writer-stop proof the receipt path applies before
+        // it leaves `stopping`.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(false);
+    }
+    admit_queued_role(
+        tx,
+        config,
+        &execution.id,
+        InvocationRole::InvariantCheck,
+        now_unix_seconds,
+    )?;
+    Ok(false)
+}
+
+/// The newest `Assessment` fact on `target` the lane may count for its
+/// latest check: under a v2 dispatch only the fact bound to that
+/// check's own Invocation decides — the binder stamps `invocation_id`
+/// (#653), so a stale or externally emitted fact can never satisfy a
+/// gate the current check did not earn. Under a v1 dispatch — no
+/// report surface — the newest fact on the target keeps its legacy
+/// unbound authority. `bound_to` is `Some(check.id)` exactly when the
+/// latest check carries a durable v2 request body.
+fn lane_assessment<'o>(
+    observations: &'o [Observation],
+    target: &DiffTarget,
+    bound_to: Option<&InvocationId>,
+) -> Option<&'o ObservationFact> {
+    observations.iter().rev().find_map(|o| match &o.fact {
+        fact @ ObservationFact::Assessment {
+            target: t,
+            invocation_id,
+            ..
+        } if t == target && bound_to.is_none_or(|id| invocation_id.as_ref() == Some(id)) => {
+            Some(fact)
+        }
+        _ => None,
+    })
+}
+
 /// The invariant lane's advance-or-hold decision over `trailing`, the
 /// invocations recorded after the producing one — or, for an adopted
 /// Work with no producing writer yet, every recorded invocation, so the
-/// adopted head itself is the check's subject (#382). Returns `true`
-/// when the lane's evidence is satisfied and the caller may proceed to
-/// stage effects; `false` after the gate itself advanced the Execution —
-/// minted a check request (`waiting → ready`) or paused for an operator
-/// decision — and the caller must stop for this pass.
+/// adopted head itself is the check's subject (#382). `producing` is
+/// the latest resolved producing Invocation when one exists — the
+/// report's bound subject is classified against its produced revision.
+/// Returns `true` when the lane's evidence is satisfied and the caller
+/// may proceed to stage effects; `false` after the gate itself advanced
+/// the Execution — minted a check request (`waiting → ready`) or paused
+/// for an operator decision — and the caller must stop for this pass.
+///
+/// The report-class contract (#653): a `Done`+exit0 check is never
+/// usable evidence on its own. Under a v2 dispatch its accepted
+/// `WorkerReport` routes the disposition — `failure` is §6.1's
+/// no-automatic-retry class and pauses the lane naming the closed
+/// code; `invalid`/`absent`/`unavailable` are settled non-positive
+/// evidence earning the same bounded recheck a missing check gets
+/// (`unavailable` names its own exhaustion cause) — except the
+/// `invalid` row sealed solely for `limit_exceeded` (#650's
+/// undeliverable-collection wedge): the check's report exists but
+/// could not be delivered under the bound, and a recheck re-runs the
+/// same pass only to re-seal the same refusal, so the lane pauses
+/// for operator repair like the producing writer's identical row.
+/// `success`/`negative` wait for the deferred bind unless the bound
+/// subject is stale or pre-publication. A check with no report yet
+/// waits on the collection. A v1 dispatch has no report surface and
+/// keeps the legacy unbound-Assessment semantics.
 fn invariant_lane_gate(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     work: &Work,
     execution: &Execution,
+    producing: Option<&Invocation>,
     trailing: &[Invocation],
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
-    let checked = satisfied_invariant_check(tx, &execution.id, trailing)?;
+    let check = trailing
+        .iter()
+        .rev()
+        .find(|i| i.role == InvocationRole::InvariantCheck);
+    let checked = match check {
+        Some(c) => c.state == InvocationState::Done && check_exited_zero(tx, &execution.id, c)?,
+        None => false,
+    };
+    let v2 = match check {
+        Some(c) => tx.worker_request_body(&c.request_id)?.is_some(),
+        None => false,
+    };
+    // The accepted report routes the v2 lane's disposition before any
+    // assessment is read: `Done`+exit0 alone never counts as `checked`.
+    if checked && v2 {
+        let check = check.expect("checked implies a recorded check");
+        match check_report_classification(tx, &execution.id, check)? {
+            None => return Ok(false),
+            Some(ReportClassification::Failure { code }) => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_check_failed",
+                    &format!("invariant check report classified failure ({code})"),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+                if let Some(current) = tx.execution(&execution.id)?
+                    && current.state == ExecutionState::Stopping
+                {
+                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                }
+                return Ok(false);
+            }
+            Some(ReportClassification::Invalid { reasons })
+                if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") =>
+            {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "collection_limit_exceeded",
+                    "invariant check report exceeded the deliverable bound; \
+                     operator repair required",
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+                if let Some(current) = tx.execution(&execution.id)?
+                    && current.state == ExecutionState::Stopping
+                {
+                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                }
+                return Ok(false);
+            }
+            Some(ReportClassification::Invalid { .. } | ReportClassification::Absent) => {
+                return recheck_invariant_lane(
+                    tx,
+                    config,
+                    execution,
+                    trailing,
+                    "invariant_check_unsatisfied",
+                    "invariant check report rejected or absent",
+                    now_unix_seconds,
+                );
+            }
+            Some(ReportClassification::Unavailable) => {
+                return recheck_invariant_lane(
+                    tx,
+                    config,
+                    execution,
+                    trailing,
+                    "invariant_check_unavailable",
+                    "invariant check report unavailable",
+                    now_unix_seconds,
+                );
+            }
+            Some(classification) => {
+                // `success`/`negative`: the bound subject decides
+                // whether the deferred bind can land at all.
+                let unjudged = unjudged_conclusive_evidence(tx, &work.id, check, v2)?;
+                match check_subject(tx, work, &execution.id, producing, check)? {
+                    CheckSubject::Stale => {
+                        return recheck_invariant_lane(
+                            tx,
+                            config,
+                            execution,
+                            trailing,
+                            "invariant_check_unsatisfied",
+                            "invariant check judged a superseded revision",
+                            now_unix_seconds,
+                        );
+                    }
+                    CheckSubject::PendingProduced => {
+                        if unjudged {
+                            return recheck_invariant_lane(
+                                tx,
+                                config,
+                                execution,
+                                trailing,
+                                "invariant_check_unsatisfied",
+                                "invariant check did not settle",
+                                now_unix_seconds,
+                            );
+                        }
+                        if classification == ReportClassification::Success {
+                            // Publication lands the checked revision as
+                            // the head; the post-publish bound
+                            // assessment decides completion.
+                            return Ok(true);
+                        }
+                        // A settled negative claim on the pending
+                        // revision never authorizes the publish it
+                        // already judged.
+                        pause_for_repair(
+                            tx,
+                            execution,
+                            "invariant_violation",
+                            "invariant check report classified negative",
+                            vec![RepairPrerequisite::OperatorDecision],
+                            now_unix_seconds,
+                        )?;
+                        if let Some(current) = tx.execution(&execution.id)?
+                            && current.state == ExecutionState::Stopping
+                        {
+                            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                        }
+                        return Ok(false);
+                    }
+                    CheckSubject::CurrentHead => {}
+                }
+            }
+        }
+    }
     // A satisfied-but-inconclusive check is not terminal evidence
     // either: when a conclusive verification result exists that
     // the newest check's request never bound, the lane owes that
@@ -6176,7 +6496,11 @@ fn invariant_lane_gate(
     // is the same `waiting → ready` re-request `!checked` already
     // uses, budget-bounded through `accepts_invocation` like every
     // other Invocation.
-    let unjudged = unjudged_conclusive_evidence(tx, &work.id, trailing)?;
+    let bound_to = check.filter(|_| v2).map(|c| &c.id);
+    let unjudged = match check {
+        Some(c) => unjudged_conclusive_evidence(tx, &work.id, c, v2)?,
+        None => false,
+    };
     // A recorded violation is conclusive evidence, never the
     // `incomplete` shape: the binder records a `Negative` report
     // as `complete:false` too, so the verdict item — not the flag
@@ -6189,7 +6513,7 @@ fn invariant_lane_gate(
     // lane owes that evidence a re-judged assessment first.
     // Routing the violation into a bounded Fix is a separate
     // follow-up.
-    if !unjudged && assessment_records_violation(tx, &work.id)? {
+    if !unjudged && assessment_records_violation(tx, &work.id, bound_to)? {
         pause_for_repair(
             tx,
             execution,
@@ -6219,7 +6543,7 @@ fn invariant_lane_gate(
     // then parking at `waiting` forever. Fresher unbound conclusive
     // evidence still outranks it: `unjudged` owes that evidence a
     // re-judged assessment first.
-    if !unjudged && let Some(unproven) = assessment_unproven_items(tx, &work.id)? {
+    if !unjudged && let Some(unproven) = assessment_unproven_items(tx, &work.id, bound_to)? {
         fail_terminal(
             tx,
             execution,
@@ -6231,59 +6555,65 @@ fn invariant_lane_gate(
         )?;
         return Ok(false);
     }
-    let incomplete = assessment_incomplete(tx, &work.id)?;
+    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?;
     if checked && !unjudged && !incomplete {
-        return Ok(true);
+        if !v2 {
+            // A v1 dispatch keeps its legacy semantics: `Done`+exit0
+            // alone is `checked`, and publication/completion read the
+            // unbound lane assessment separately.
+            return Ok(true);
+        }
+        // A v2 check the gate passed reached here on `success` bound
+        // to the current head: the pass is the bound positive
+        // Assessment — `None` means the deferred bind still owes the
+        // verdict, and the lane waits on the collection rather than
+        // minting a recheck the bind may stale.
+        let Some(target) = current_target(tx, &work.id)? else {
+            return Ok(false);
+        };
+        let positive = lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to)
+            .is_some_and(|fact| match fact {
+                ObservationFact::Assessment {
+                    complete, items, ..
+                } => {
+                    *complete
+                        && !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive)
+                }
+                _ => false,
+            });
+        if positive {
+            return Ok(true);
+        }
+        return Ok(false);
     }
     // The lane-bound stops an open-ended wedge: trailing
     // checks beyond the first are rechecks, and past the
     // limit the evidence path pauses for an operator decision
     // — the same hold an unsupported intent takes — instead
     // of minting checks forever.
-    let rechecks_used = trailing
-        .iter()
-        .filter(|i| i.role == InvocationRole::InvariantCheck)
-        .count()
-        .saturating_sub(1);
-    if rechecks_used >= INVARIANT_RECHECK_LIMIT {
-        let (classification, detail) = if incomplete {
-            (
-                "invariant_assessment_incomplete",
-                format!("invariant assessment still incomplete after {rechecks_used} rechecks"),
-            )
-        } else {
-            (
-                "invariant_check_unsatisfied",
-                format!("invariant check did not settle after {rechecks_used} rechecks"),
-            )
-        };
-        pause_for_repair(
-            tx,
-            execution,
-            classification,
-            &detail,
-            vec![RepairPrerequisite::OperatorDecision],
-            now_unix_seconds,
-        )?;
-        // Every writer is already resolved (the gate at the
-        // top of maybe_publish), so the recorded pause settles
-        // immediately — the same writer-stop proof the receipt
-        // path applies before it leaves `stopping`.
-        if let Some(current) = tx.execution(&execution.id)?
-            && current.state == ExecutionState::Stopping
-        {
-            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-        }
-        return Ok(false);
-    }
-    admit_queued_role(
+    let (classification, detail) = if incomplete {
+        (
+            "invariant_assessment_incomplete",
+            "invariant assessment still incomplete",
+        )
+    } else {
+        (
+            "invariant_check_unsatisfied",
+            "invariant check did not settle",
+        )
+    };
+    recheck_invariant_lane(
         tx,
         config,
-        &execution.id,
-        InvocationRole::InvariantCheck,
+        execution,
+        trailing,
+        classification,
+        detail,
         now_unix_seconds,
-    )?;
-    Ok(false)
+    )
 }
 
 /// Once the producing Invocation's evidence is complete — and, when
@@ -6366,7 +6696,15 @@ fn maybe_publish(
                 return Ok(());
             }
             if spec.payload.lanes.invariant_check {
-                invariant_lane_gate(tx, config, &work, execution, &invocations, now_unix_seconds)?;
+                invariant_lane_gate(
+                    tx,
+                    config,
+                    &work,
+                    execution,
+                    None,
+                    &invocations,
+                    now_unix_seconds,
+                )?;
             }
         }
         return Ok(());
@@ -6414,6 +6752,14 @@ fn maybe_publish(
     let Some(produced_object) = produced_revision(tx, latest, &artifact_digests)? else {
         return Ok(());
     };
+    // Undispositioned findings reach the human gate ahead of the
+    // check mint on the producing lane too: a report or artifact fact
+    // re-drives this pass, and a mint that outran the recorded
+    // judgment would spend a bounded Invocation on a target the
+    // judgment may stale (the adopted arm's #574 rule, same owner).
+    if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
+        return Ok(());
+    }
     // Invariant lane: publication waits for the check's own durable
     // Invocation evidence — a `Done` invariant-check recorded after
     // the producing Invocation — never for an assessment fact alone.
@@ -6426,7 +6772,15 @@ fn maybe_publish(
     // other Invocation.
     if spec.payload.lanes.invariant_check {
         let trailing = &invocations[producing + 1..];
-        if !invariant_lane_gate(tx, config, &work, execution, trailing, now_unix_seconds)? {
+        if !invariant_lane_gate(
+            tx,
+            config,
+            &work,
+            execution,
+            Some(latest),
+            trailing,
+            now_unix_seconds,
+        )? {
             return Ok(());
         }
     }
@@ -6822,28 +7176,6 @@ fn check_exited_zero(
         }))
 }
 
-/// Whether the *latest* invariant-check Invocation's own evidence is
-/// positive — `Done` on a proven exit status of 0. A superseded pass
-/// never satisfies the gate: once a newer check is recorded its
-/// result supersedes every earlier one, so a failed or unresolved
-/// newest check holds the lane closed. This is the only check result
-/// publication and completion may count; both gates share it so they
-/// can never drift apart.
-fn satisfied_invariant_check(
-    tx: &dyn ReadView,
-    execution_id: &ExecutionId,
-    candidates: &[Invocation],
-) -> Result<bool, StoreError> {
-    let Some(latest) = candidates
-        .iter()
-        .rev()
-        .find(|i| i.role == InvocationRole::InvariantCheck)
-    else {
-        return Ok(false);
-    };
-    Ok(latest.state == InvocationState::Done && check_exited_zero(tx, execution_id, latest)?)
-}
-
 /// The producing Invocation's artifact collision, if any: a required
 /// artifact kind whose latest recorded fact under that Invocation is
 /// `Unfulfillable`. The refusal binds to the Invocation that recorded
@@ -7021,47 +7353,39 @@ fn settle_terminal_report(
 /// bound evidence set is the authoritative account of what it judged.
 /// A satisfied check with no bound body row (a legacy v1 dispatch) or
 /// an unparseable one cannot prove evidence is unjudged and never
-/// re-mints here.
+/// re-mints here. `v2` marks the latest check's wire surface: under a
+/// v2 dispatch the lane's deciding assessment is the one bound to the
+/// check's own Invocation (#653); under v1 the newest fact on the
+/// target keeps its unbound authority.
 fn unjudged_conclusive_evidence(
     tx: &dyn ReadView,
     work_id: &WorkId,
-    trailing: &[Invocation],
+    check: &Invocation,
+    v2: bool,
 ) -> Result<bool, StoreError> {
     let Some(target) = current_target(tx, work_id)? else {
         return Ok(false);
     };
-    let lane_all_positive = tx
-        .observations_for_work(work_id)?
-        .iter()
-        .rev()
-        .find_map(|o| match &o.fact {
-            ObservationFact::Assessment {
-                target: t,
-                complete,
-                items,
-                ..
-            } if t == &target => Some(
-                *complete
-                    && !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive),
-            ),
-            _ => None,
-        })
-        .unwrap_or(false);
+    let lane_all_positive = lane_assessment(
+        &tx.observations_for_work(work_id)?,
+        &target,
+        if v2 { Some(&check.id) } else { None },
+    )
+    .is_some_and(|fact| match fact {
+        ObservationFact::Assessment {
+            complete, items, ..
+        } => {
+            *complete
+                && !items.is_empty()
+                && items
+                    .iter()
+                    .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive)
+        }
+        _ => false,
+    });
     if lane_all_positive {
         return Ok(false);
     }
-    // The newest check — the one the gate just proved — is the request
-    // whose bound evidence set is "what the lane last judged".
-    let Some(check) = trailing
-        .iter()
-        .rev()
-        .find(|i| i.role == InvocationRole::InvariantCheck)
-    else {
-        return Ok(false);
-    };
     let Some(body) = tx.worker_request_body(&check.request_id)? else {
         return Ok(false);
     };
@@ -7110,29 +7434,29 @@ fn unjudged_conclusive_evidence(
 /// "could not evaluate" — and deliberately out of scope here:
 /// `assessment_records_violation` owns it, and routing violations
 /// into the fix lane is a separate follow-up.
-fn assessment_incomplete(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreError> {
+fn assessment_incomplete(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    bound_to: Option<&InvocationId>,
+) -> Result<bool, StoreError> {
     let Some(target) = current_target(tx, work_id)? else {
         return Ok(false);
     };
-    Ok(tx
-        .observations_for_work(work_id)?
-        .iter()
-        .rev()
-        .find_map(|o| match &o.fact {
-            ObservationFact::Assessment {
-                target: t,
-                complete,
-                items,
-                ..
-            } if t == &target => Some(
-                (!*complete || items.is_empty())
-                    && !items
-                        .iter()
-                        .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative),
-            ),
-            _ => None,
-        })
-        .unwrap_or(false))
+    Ok(
+        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).is_some_and(
+            |fact| match fact {
+                ObservationFact::Assessment {
+                    complete, items, ..
+                } => {
+                    (!*complete || items.is_empty())
+                        && !items
+                            .iter()
+                            .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                }
+                _ => false,
+            },
+        ),
+    )
 }
 
 /// Evidence the lane's newest assessment records a conclusive
@@ -7143,25 +7467,24 @@ fn assessment_incomplete(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, St
 /// the same produced revision cannot overturn the settled verdict —
 /// conclusive evidence settles the lane rather than spending the
 /// recheck bound under the `incomplete` shape.
-fn assessment_records_violation(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreError> {
+fn assessment_records_violation(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    bound_to: Option<&InvocationId>,
+) -> Result<bool, StoreError> {
     let Some(target) = current_target(tx, work_id)? else {
         return Ok(false);
     };
-    Ok(tx
-        .observations_for_work(work_id)?
-        .iter()
-        .rev()
-        .find_map(|o| match &o.fact {
-            ObservationFact::Assessment {
-                target: t, items, ..
-            } if t == &target => Some(
-                items
+    Ok(
+        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).is_some_and(
+            |fact| match fact {
+                ObservationFact::Assessment { items, .. } => items
                     .iter()
                     .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative),
-            ),
-            _ => None,
-        })
-        .unwrap_or(false))
+                _ => false,
+            },
+        ),
+    )
 }
 
 /// Evidence the lane's newest assessment finished its pass but could
@@ -7178,37 +7501,36 @@ fn assessment_records_violation(tx: &dyn ReadView, work_id: &WorkId) -> Result<b
 fn assessment_unproven_items(
     tx: &dyn ReadView,
     work_id: &WorkId,
+    bound_to: Option<&InvocationId>,
 ) -> Result<Option<Vec<String>>, StoreError> {
     let Some(target) = current_target(tx, work_id)? else {
         return Ok(None);
     };
-    Ok(tx
-        .observations_for_work(work_id)?
-        .iter()
-        .rev()
-        .find_map(|o| match &o.fact {
-            ObservationFact::Assessment {
-                target: t,
-                complete,
-                items,
-                ..
-            } if t == &target => Some(if *complete {
-                let unproven: Vec<String> = items
-                    .iter()
-                    .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Inconclusive)
-                    .map(|i| i.id.clone())
-                    .collect();
-                if unproven.is_empty() {
-                    None
-                } else {
-                    Some(unproven)
+    Ok(
+        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).and_then(|fact| {
+            match fact {
+                ObservationFact::Assessment {
+                    complete: true,
+                    items,
+                    ..
+                } => {
+                    let unproven: Vec<String> = items
+                        .iter()
+                        .filter(|i| {
+                            i.verdict == crate::observation::AssessmentVerdict::Inconclusive
+                        })
+                        .map(|i| i.id.clone())
+                        .collect();
+                    if unproven.is_empty() {
+                        None
+                    } else {
+                        Some(unproven)
+                    }
                 }
-            } else {
-                None
-            }),
-            _ => None,
-        })
-        .flatten())
+                _ => None,
+            }
+        }),
+    )
 }
 
 /// The human-judgment gate is level-triggered: a sealed complete
@@ -7567,40 +7889,81 @@ fn assess_completion(
     // displaces it as the lane's deciding evidence. The assessment
     // fact alone never substitutes for the check's own durable record.
     // Disabled lanes count nothing either way.
+    //
+    // Under a v2 dispatch the deciding evidence tightens (#653): the
+    // check must carry an accepted `success`/`negative` report — a
+    // report still owed, or one the repair/recheck pass owns
+    // (`failure`/`invalid`/`absent`/`unavailable`), holds the gate
+    // closed — bound to the current head (a check on the pending
+    // produced revision waits for publication to land it; a stale
+    // subject waits for the recheck), and the counted assessment is
+    // the one bound to the check's own Invocation. A v1 dispatch has
+    // no report surface and keeps the legacy unbound read.
     if spec.payload.lanes.invariant_check {
-        let ok = observations
+        let producing_pos = invocations.iter().rposition(|i| {
+            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                && i.state == InvocationState::Done
+        });
+        let (producing, trailing): (Option<&Invocation>, &[Invocation]) = match producing_pos {
+            Some(p) => (Some(&invocations[p]), &invocations[p + 1..]),
+            // An adopted Work with no producing writer verifies the
+            // adopted artifact itself: every recorded check is
+            // post-admission evidence (#382).
+            None if adopted => (None, &invocations),
+            None => (None, &[]),
+        };
+        let check = trailing
             .iter()
             .rev()
-            .find_map(|o| match &o.fact {
+            .find(|i| i.role == InvocationRole::InvariantCheck);
+        let checked = match check {
+            Some(c) => c.state == InvocationState::Done && check_exited_zero(tx, &execution.id, c)?,
+            None => false,
+        };
+        if !checked {
+            return Ok(());
+        }
+        let check = check.expect("checked implies a recorded check");
+        let ok = if tx.worker_request_body(&check.request_id)?.is_some() {
+            let report_ready = match check_report_classification(tx, &execution.id, check)? {
+                Some(ReportClassification::Success | ReportClassification::Negative) => {
+                    matches!(
+                        check_subject(tx, &work, &execution.id, producing, check)?,
+                        CheckSubject::CurrentHead
+                    )
+                }
+                _ => false,
+            };
+            report_ready
+                && lane_assessment(&observations, &target, Some(&check.id)).is_some_and(|fact| {
+                    match fact {
+                        ObservationFact::Assessment {
+                            complete, items, ..
+                        } => {
+                            *complete
+                                && !items.is_empty()
+                                && items.iter().all(|i| {
+                                    i.verdict == crate::observation::AssessmentVerdict::Positive
+                                })
+                        }
+                        _ => false,
+                    }
+                })
+        } else {
+            lane_assessment(&observations, &target, None).is_some_and(|fact| match fact {
                 ObservationFact::Assessment {
-                    target: t,
-                    complete,
-                    items,
-                    ..
-                } if t == &target => Some(
+                    complete, items, ..
+                } => {
                     *complete
                         && !items.is_empty()
                         && items
                             .iter()
-                            .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive),
-                ),
-                _ => None,
+                            .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive)
+                }
+                _ => false,
             })
-            .unwrap_or(false);
-        let checked = match invocations.iter().rposition(|i| {
-            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
-                && i.state == InvocationState::Done
-        }) {
-            Some(producing) => {
-                satisfied_invariant_check(tx, &execution.id, &invocations[producing + 1..])?
-            }
-            // An adopted Work with no producing writer verifies the
-            // adopted artifact itself: every recorded check is
-            // post-admission evidence (#382).
-            None if adopted => satisfied_invariant_check(tx, &execution.id, &invocations)?,
-            None => false,
         };
-        if !(ok && checked) {
+        if !ok {
             return Ok(());
         }
     }
