@@ -5772,6 +5772,97 @@ fn work_intents(rig: &AssessRig) -> Vec<HostActionIntent> {
         .collect()
 }
 
+/// The produced revision a pending check request binds once dispatched.
+fn check_bound_produced(rig: &AssessRig, request_id: &str) -> String {
+    let body = request_body(&rig.store, request_id);
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::InvariantCheck { artifact, .. } = wire.task else {
+        panic!("expected invariant_check task: {:?}", wire.task)
+    };
+    artifact.produced
+}
+
+/// Move the producing Invocation's acknowledged result to a different
+/// produced revision — the shape an amended produced commit leaves:
+/// the acknowledged row's `produced` advances while requests minted
+/// earlier keep the revision they bound. The `HandoffAcknowledged`
+/// observation rides with it — the same durable moment that re-drives
+/// `maybe_publish` for a waiting Execution in production.
+fn rehandoff_produced(rig: &AssessRig, artifact_id: &str, produced: &str) {
+    rig.store
+        .transact(|tx| {
+            let row = tx.artifact_handoff(artifact_id)?.expect("handoff recorded");
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    produced: Some(produced.into()),
+                    recorded_seq: seq,
+                    ..row.clone()
+                },
+                expected_seq: row.recorded_seq,
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::HandoffAcknowledged {
+                artifact_id: artifact_id.into(),
+                produced: produced.into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Resolve the newest PushRef intent as `Applied` — the receipt a
+/// successful push lands, with the `RefPublished` effect the stage
+/// re-derives satisfaction from. The intent names the produced
+/// revision it was minted for.
+fn apply_push_intent(rig: &AssessRig) {
+    let intent = work_intents(rig)
+        .into_iter()
+        .rev()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("a push intent exists");
+    let HostAction::PushRef {
+        produced, branch, ..
+    } = &intent.action
+    else {
+        unreachable!("filtered to PushRef")
+    };
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: intent.action_id.clone(),
+                authenticated_actor: None,
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::RefPublished {
+                    repository: repo(),
+                    branch: branch.clone(),
+                    produced: produced.clone(),
+                    observed: produced.clone(),
+                    relation: RefRelation::Equal,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
 /// #660 batch A/C pre-publication: `status: success` alone never
 /// certifies the positive claim — the verified members say the
 /// pending revision is unproven, so the lane settles
@@ -5971,6 +6062,122 @@ fn a_pending_violation_with_incomplete_coverage_is_only_diagnostic() {
         "the incomplete report never publishes either"
     );
 }
+
+/// #660 M03: a check that judged the accepted head can never settle
+/// the *newer* produced revision the publish would land. When the
+/// producing Invocation's acknowledged result moves past it, the
+/// check's evidence is superseded-for-publication — the lane owes the
+/// pending revision its own bounded judgment; no PushRef authorizes
+/// the unjudged revision.
+#[test]
+fn a_check_on_a_superseded_head_never_authorizes_the_new_pending() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg("ic-superseded-head", ic_argv(IC_CONFORMS), true, &cfg);
+    authorize_push(&rig.store);
+    // The check judged `produced` — the accepted head at dispatch —
+    // and its positive assessment bound.
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_eq!(
+        assessment_facts(&rig.store, &rig.work_id).len(),
+        1,
+        "the check's verdict bound the head it judged"
+    );
+    // The judged revision's publish legitimately lands — the intent
+    // names `produced`, the exact revision the check judged.
+    apply_push_intent(&rig);
+    // The producing Invocation's acknowledged result then moves to a
+    // newer produced revision — the pending the republish would land.
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &rig.base);
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    // No intent may name `rig.base` — the pending revision no check
+    // ever judged. The stale head's evidence is superseded-for-
+    // publication, never carried forward.
+    assert!(
+        !work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.base
+        )),
+        "a check on the accepted head never publishes the unjudged pending revision: {:?}",
+        work_intents(&rig)
+    );
+    let pending = rig.store.transact(|tx| tx.pending_requests()).unwrap();
+    let recheck = pending
+        .iter()
+        .find(|r| r.role == InvocationRole::InvariantCheck)
+        .expect("the lane owes the pending revision a fresh check");
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    assert_eq!(
+        check_bound_produced(&rig, &recheck.request_id),
+        rig.base,
+        "the recheck judges the pending revision, not the head"
+    );
+}
+
+/// #660 M03: the bounded recheck is per judged subject — rechecks a
+/// superseded produced revision spent do not consume the fresh
+/// subject's bound. A pending subject that moves mid-lane earns the
+/// full bound again against its own revisions; the lane still
+/// converges into the named hold.
+#[test]
+fn a_new_pending_subject_gets_its_own_recheck_bound() {
+    let rig = assess_rig(
+        "ic-subject-budget",
+        v2_argv("clean-exit", &["--report-mode", "malformed"]),
+        true,
+    );
+    // Subject `produced` spends its first recheck: the malformed
+    // report classifies `invalid` and the lane re-mints.
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    drive_minted_check(&rig);
+    // The pending produced revision moves while the second recheck is
+    // minted-but-undispatched: it binds the new subject at dispatch,
+    // and the rechecks the old subject spent stay with it.
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &rig.base);
+    let mut rechecks = 0;
+    for _ in 0..8 {
+        match execution(&rig.store, &rig.execution_id).state {
+            ExecutionState::Paused => break,
+            ExecutionState::Ready => {
+                drive_minted_check(&rig);
+                rechecks += 1;
+            }
+            _ => rig.sup.run_once(&rig.store, NOW).unwrap(),
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    // The new subject earned its own full bound — more than the count
+    // the superseded subject had already spent — and the lane still
+    // converged into the named hold.
+    assert!(
+        rechecks >= 3,
+        "the fresh subject's own bound, not the inherited count: {rechecks}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_check_unsatisfied"),
+        "the exhausted bound still pauses the lane: {decisions:?}"
+    );
+}
+
 
 #[test]
 fn an_invariant_check_on_a_moved_head_never_binds() {
