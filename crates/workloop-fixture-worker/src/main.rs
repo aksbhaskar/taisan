@@ -530,6 +530,10 @@ fn run_request(args: &Args, ws: &Path) {
                     "negative" => ("negative", "checks_failed"),
                     "findings" => ("negative", "findings_reported"),
                     "violated" => ("negative", "invariant_violated"),
+                    // #660: the completed-but-unproven verdict — a
+                    // full-coverage assessment whose unproven items
+                    // settle the lane, never a positive claim.
+                    "inconclusive" => ("inconclusive", "completed"),
                     "unavailable" => ("unavailable", "missing_required_input"),
                     "refused" => ("refused", "provider_refused"),
                     "limit_reached" => ("limit_reached", "deadline_reached"),

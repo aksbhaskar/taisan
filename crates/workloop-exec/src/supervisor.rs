@@ -4252,7 +4252,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             let Some(request) = store.transact(|tx| tx.request(&invocation.request_id))? else {
                 continue;
             };
-            if let Some(fact) = crate::report_v2::collect(
+            let fact = match crate::report_v2::collect(
                 store,
                 self.body_store
                     .as_ref()
@@ -4261,7 +4261,30 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 &invocation,
                 &request,
                 now_unix_seconds,
-            )? {
+            ) {
+                Ok(fact) => fact,
+                // A store error is whole-store integrity — never a
+                // per-invocation fault the sweep could localise.
+                Err(ExecError::Store(e)) => return Err(ExecError::Store(e)),
+                // A fault the invocation itself localises — a CAS read
+                // or write fault on its own evidence — is recorded as
+                // terminal `report.unverifiable` evidence instead of
+                // aborting the sweep: the report slot resolves
+                // observably, the identical fault never retries, and
+                // sibling invocations still collect (#660 M06).
+                Err(e) => Some(ObservationFact::WorkerReport {
+                    invocation_id: invocation.id.clone(),
+                    request_id: request.request_id.clone(),
+                    classification: ReportClassification::Invalid {
+                        reasons: vec![format!(
+                            "report.unverifiable: report collection faulted: {e}"
+                        )],
+                    },
+                    report: None,
+                    log: None,
+                }),
+            };
+            if let Some(fact) = fact {
                 self.report(store, &request, fact, now_unix_seconds)?;
             }
         }

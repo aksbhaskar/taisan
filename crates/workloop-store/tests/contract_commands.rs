@@ -7694,6 +7694,10 @@ fn sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence() {
         "verification_argv[0]",
         VerificationOutcome::Inconclusive,
     );
+    // The check binds the pending produced revision — the acknowledged
+    // handoff's `produced`, the subject the lane is settling (#660) —
+    // so the remint proves the unjudged conclusive evidence, not a
+    // superseded subject.
     bind_check_request_body_on(
         &store,
         &w,
@@ -7701,7 +7705,7 @@ fn sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence() {
         &format!("{}:inv:1", e1.0),
         "uc1-check",
         artifact,
-        "sha-1",
+        "produced-commit",
         &[judged],
     );
     // The check's accepted `success` report and its bound incomplete
@@ -7716,7 +7720,7 @@ fn sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence() {
     record_unassessed_observation(
         &store,
         &w,
-        bound_to_check(inconclusive_assessment("sha-1"), "uc1-check"),
+        bound_to_check(inconclusive_assessment("produced-commit"), "uc1-check"),
     );
     // A later verification run converged on a different requirement —
     // conclusive evidence the bound request never carried.
@@ -7769,7 +7773,7 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         &format!("{}:inv:1", e1.0),
         "uc2-check",
         artifact1,
-        "sha-1",
+        "produced-commit",
         &[judged],
     );
     record_check_report(
@@ -7777,12 +7781,12 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         &e1,
         &format!("{}:inv:1", e1.0),
         "uc2-check",
-        ReportClassification::Success,
+        ReportClassification::Unproven,
     );
     record_unassessed_observation(
         &store,
         &w1,
-        bound_to_check(inconclusive_assessment("sha-1"), "uc2-check"),
+        bound_to_check(inconclusive_assessment("produced-commit"), "uc2-check"),
     );
 
     // A newer run that is itself still inconclusive is not conclusive
@@ -7805,7 +7809,7 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         &format!("{}:inv:1", e2.0),
         "uc3-check",
         artifact2,
-        "sha-1",
+        "produced-commit",
         &[judged],
     );
     record_check_report(
@@ -7813,12 +7817,12 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         &e2,
         &format!("{}:inv:1", e2.0),
         "uc3-check",
-        ReportClassification::Success,
+        ReportClassification::Unproven,
     );
     record_unassessed_observation(
         &store,
         &w2,
-        bound_to_check(inconclusive_assessment("sha-1"), "uc3-check"),
+        bound_to_check(inconclusive_assessment("produced-commit"), "uc3-check"),
     );
     record_verification_result(
         &store,
@@ -7887,7 +7891,7 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
         &format!("{}:inv:1", e1.0),
         "uc4-check",
         artifact,
-        "sha-1",
+        "produced-commit",
         &[judged],
     );
     record_check_report(
@@ -7895,12 +7899,12 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
         &e1,
         &format!("{}:inv:1", e1.0),
         "uc4-check",
-        ReportClassification::Success,
+        ReportClassification::Unproven,
     );
     record_unassessed_observation(
         &store,
         &w,
-        bound_to_check(inconclusive_assessment("sha-1"), "uc4-check"),
+        bound_to_check(inconclusive_assessment("produced-commit"), "uc4-check"),
     );
 
     let report = sweep(&store, &config(), NOW).unwrap();
@@ -8659,7 +8663,9 @@ fn nonpositive_check_reports_exhaust_the_lane_bound() {
                 ],
             );
             // The lane's mint already recorded the request row; the
-            // dispatch's exported body is what binds the subject.
+            // dispatch's exported body is what binds the subject — the
+            // pending produced revision the lane is settling (#660:
+            // the bound is per judged subject).
             bind_check_body_on(
                 &store,
                 &w,
@@ -8667,7 +8673,7 @@ fn nonpositive_check_reports_exhaust_the_lane_bound() {
                 &request_id,
                 &check_id,
                 &format!("{tag}-coding/artifact.json"),
-                &hex40('9'),
+                "artifact-digest",
                 &[],
             );
             record_check_report(&store, &e1, &request_id, &check_id, classification.clone());
@@ -8735,6 +8741,8 @@ fn a_check_awaiting_its_report_waits() {
 /// the current target head nor the pending produced revision judges a
 /// stale artifact: evidence for a revision the lane no longer
 /// publishes, so it earns a bounded recheck — not the stale verdict.
+/// A subject matching the accepted head while a newer produced
+/// revision is still pending is the same superseded shape (#660).
 #[test]
 fn a_check_report_for_a_stale_subject_rechecks() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -8766,14 +8774,25 @@ fn a_check_report_for_a_stale_subject_rechecks() {
 }
 
 /// #653 D10 — a `success` report whose bound subject IS the current
-/// target head waits for the deferred bind: the binder owes the
-/// member verdicts and the lane parks on the report's pending
-/// assessment, never `checked` and never re-minted.
+/// target head — the produced revision whose publish already landed,
+/// nothing newer pending — waits for the deferred bind: the binder
+/// owes the member verdicts and the lane parks on the report's
+/// pending assessment, never `checked` and never re-minted.
 #[test]
 fn a_success_report_awaiting_its_assessment_waits() {
     let store = SqliteStore::in_memory(1).unwrap();
-    // The check's bound subject is the accepted head.
-    let (w, e1) = check_wedge_on(&store, "wait-bind", "sha-1");
+    // The produced revision landed: the accepted head reads it, so a
+    // check bound to it judges the current head itself — the only
+    // `CurrentHead` shape under the pending-aware subject rule (#660).
+    let (w, e1) = check_wedge_on(&store, "wait-bind", "artifact-digest");
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("artifact-digest"),
+        },
+    );
     emit_check_report(
         &store,
         &w,

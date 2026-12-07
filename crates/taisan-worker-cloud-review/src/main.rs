@@ -466,6 +466,7 @@ fn delegate_report_present(out_dir: &Path, request: &WorkerRequestV2) -> bool {
         invocation_id: &request.invocation_id,
         request_digest: &request.request_digest,
         role: request.role.clone(),
+        invariant_set: None,
     };
     workloop_core::worker_v2::classify_report(&bytes, &binding, request.budget.max_report_bytes)
         .report

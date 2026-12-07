@@ -6197,15 +6197,57 @@ fn check_report_classification(
 
 /// The subject the check's bound request judged, classified against
 /// the lane's live revisions: `CurrentHead` — the checked artifact is
-/// the current accepted target head (the deferred bind can land);
-/// `PendingProduced` — the pending produced revision not yet accepted
-/// (pre-publication); `Stale` — a revision the lane no longer judges.
-/// An unparseable bound body can never prove its subject: `Stale`,
-/// and the bounded recheck owns the wedge.
+/// the current accepted target head and nothing newer supersedes it
+/// (the deferred bind can land); `PendingProduced` — the pending
+/// produced revision not yet accepted (pre-publication);
+/// `SupersededHead` — the checked artifact is still the accepted head
+/// but a newer pending produced revision has already superseded it,
+/// so the check's evidence can never authorize publishing the
+/// unjudged pending (#660); `Stale` — a revision the lane no longer
+/// judges. An unparseable bound body can never prove its subject:
+/// `Stale`, and the bounded recheck owns the wedge.
 enum CheckSubject {
     CurrentHead,
     PendingProduced,
+    SupersededHead,
     Stale,
+}
+
+/// The produced revision a check Invocation's durable request body
+/// bound at dispatch. `None` when the body never recorded (a v1
+/// dispatch or an undispatched request) or cannot parse — the subject
+/// is then unverifiable, never assumed.
+fn check_bound_produced(
+    tx: &dyn ReadView,
+    check: &Invocation,
+) -> Result<Option<String>, StoreError> {
+    let Some(body) = tx.worker_request_body(&check.request_id)? else {
+        return Ok(None);
+    };
+    Ok(match WorkerRequestV2::parse(&body.canonical_body) {
+        Ok(wire) => match wire.task {
+            TaskBody::InvariantCheck { artifact, .. } => Some(artifact.produced),
+            _ => None,
+        },
+        Err(_) => None,
+    })
+}
+
+/// The produced revision the lane is currently settling — the pending
+/// produced revision the publish would land (`None` when no producing
+/// writer or adopted head names one).
+fn lane_pending_produced(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution_id: &ExecutionId,
+    producing: Option<&Invocation>,
+) -> Result<Option<String>, StoreError> {
+    match producing {
+        Some(writer) => produced_revision(tx, writer, &artifact_digests(tx, execution_id, writer)?),
+        // An adopted Work's pending produced revision is the bound
+        // head the `adopt` recorded (#382).
+        None => Ok(work.change_binding.as_ref().map(|b| b.head.object.clone())),
+    }
 }
 
 fn check_subject(
@@ -6215,29 +6257,24 @@ fn check_subject(
     producing: Option<&Invocation>,
     check: &Invocation,
 ) -> Result<CheckSubject, StoreError> {
-    let Some(body) = tx.worker_request_body(&check.request_id)? else {
+    let Some(produced) = check_bound_produced(tx, check)? else {
         return Ok(CheckSubject::Stale);
     };
-    let produced = match WorkerRequestV2::parse(&body.canonical_body) {
-        Ok(wire) => match wire.task {
-            TaskBody::InvariantCheck { artifact, .. } => artifact.produced,
-            _ => return Ok(CheckSubject::Stale),
-        },
-        Err(_) => return Ok(CheckSubject::Stale),
-    };
-    if current_target(tx, &work.id)?.is_some_and(|t| t.head.object == produced) {
-        return Ok(CheckSubject::CurrentHead);
-    }
-    let pending = match producing {
-        Some(writer) => {
-            produced_revision(tx, writer, &artifact_digests(tx, execution_id, writer)?)?
-        }
-        // An adopted Work's pending produced revision is the bound
-        // head the `adopt` recorded (#382).
-        None => work.change_binding.as_ref().map(|b| b.head.object.clone()),
-    };
-    if pending.as_deref() == Some(produced.as_str()) {
+    let head = current_target(tx, &work.id)?.map(|t| t.head.object);
+    let pending = lane_pending_produced(tx, work, execution_id, producing)?;
+    // The pending produced revision is the live pre-publication
+    // subject only while it is not already the accepted head.
+    if pending.as_deref() == Some(produced.as_str()) && head.as_deref() != Some(produced.as_str()) {
         return Ok(CheckSubject::PendingProduced);
+    }
+    if head.as_deref() == Some(produced.as_str()) {
+        // A newer pending produced revision supersedes the judged
+        // head: the publish would land a revision this check never
+        // judged — its evidence is superseded-for-publication.
+        if pending.is_some() && pending.as_deref() != head.as_deref() {
+            return Ok(CheckSubject::SupersededHead);
+        }
+        return Ok(CheckSubject::CurrentHead);
     }
     Ok(CheckSubject::Stale)
 }
@@ -6247,20 +6284,40 @@ fn check_subject(
 /// per-produced-revision bound spent — pause for an operator decision
 /// under `classification`/`detail` (#515's exhaustion rule, shared by
 /// every report class that resolves non-positively, #653).
+///
+/// The bound is per judged subject (#660): only trailing checks whose
+/// dispatch bound the produced revision the lane is still settling
+/// count — rechecks a superseded pending spent stay with it, and a
+/// fresh subject earns its own full bound. A check whose bound
+/// subject is unverifiable — a v1 dispatch or an unparseable body —
+/// counts toward the current subject conservatively.
+#[allow(clippy::too_many_arguments)]
 fn recheck_invariant_lane(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
+    work: &Work,
     execution: &Execution,
+    producing: Option<&Invocation>,
     trailing: &[Invocation],
     classification: &str,
     detail: &str,
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
-    let rechecks_used = trailing
+    let subject = lane_pending_produced(tx, work, &execution.id, producing)?;
+    let mut subject_checks = 0usize;
+    for check in trailing
         .iter()
         .filter(|i| i.role == InvocationRole::InvariantCheck)
-        .count()
-        .saturating_sub(1);
+    {
+        let bound = check_bound_produced(tx, check)?;
+        match (&subject, &bound) {
+            (Some(s), Some(b)) => subject_checks += usize::from(b == s),
+            // The subject is unverifiable — count every attempt
+            // conservatively rather than extending the bound.
+            (None, _) | (_, None) => subject_checks += 1,
+        }
+    }
+    let rechecks_used = subject_checks.saturating_sub(1);
     if rechecks_used >= INVARIANT_RECHECK_LIMIT {
         pause_for_repair(
             tx,
@@ -6409,7 +6466,9 @@ fn invariant_lane_gate(
                 return recheck_invariant_lane(
                     tx,
                     config,
+                    work,
                     execution,
+                    producing,
                     trailing,
                     "invariant_check_unsatisfied",
                     "invariant check report rejected or absent",
@@ -6420,7 +6479,9 @@ fn invariant_lane_gate(
                 return recheck_invariant_lane(
                     tx,
                     config,
+                    work,
                     execution,
+                    producing,
                     trailing,
                     "invariant_check_unavailable",
                     "invariant check report unavailable",
@@ -6428,18 +6489,37 @@ fn invariant_lane_gate(
                 );
             }
             Some(classification) => {
-                // `success`/`negative`: the bound subject decides
-                // whether the deferred bind can land at all.
+                // `success`/`negative`/`unproven`: the bound subject
+                // decides whether the deferred bind can land at all.
                 let unjudged = unjudged_conclusive_evidence(tx, &work.id, check, v2)?;
                 match check_subject(tx, work, &execution.id, producing, check)? {
                     CheckSubject::Stale => {
                         return recheck_invariant_lane(
                             tx,
                             config,
+                            work,
                             execution,
+                            producing,
                             trailing,
                             "invariant_check_unsatisfied",
                             "invariant check judged a superseded revision",
+                            now_unix_seconds,
+                        );
+                    }
+                    CheckSubject::SupersededHead => {
+                        // The check judged the accepted head, but the
+                        // publish would land a newer pending revision
+                        // it never judged — the lane owes the pending
+                        // subject its own bounded check (#660).
+                        return recheck_invariant_lane(
+                            tx,
+                            config,
+                            work,
+                            execution,
+                            producing,
+                            trailing,
+                            "invariant_check_unsatisfied",
+                            "invariant check judged the head a pending revision superseded",
                             now_unix_seconds,
                         );
                     }
@@ -6448,7 +6528,9 @@ fn invariant_lane_gate(
                             return recheck_invariant_lane(
                                 tx,
                                 config,
+                                work,
                                 execution,
+                                producing,
                                 trailing,
                                 "invariant_check_unsatisfied",
                                 "invariant check did not settle",
@@ -6460,6 +6542,21 @@ fn invariant_lane_gate(
                             // the head; the post-publish bound
                             // assessment decides completion.
                             return Ok(true);
+                        }
+                        if classification == ReportClassification::Unproven {
+                            // A completed-but-unproven verdict on the
+                            // pending revision is settled evidence
+                            // (#575): the publish it judged can never
+                            // land, and a recheck re-judges the same
+                            // bound revision — the same named terminal
+                            // the post-publish path settles under.
+                            fail_terminal(
+                                tx,
+                                execution,
+                                "invariant_unproven",
+                                "invariant check completed but unproven on the pending revision",
+                            )?;
+                            return Ok(false);
                         }
                         // A settled negative claim on the pending
                         // revision never authorizes the publish it
@@ -6608,7 +6705,9 @@ fn invariant_lane_gate(
     recheck_invariant_lane(
         tx,
         config,
+        work,
         execution,
+        producing,
         trailing,
         classification,
         detail,

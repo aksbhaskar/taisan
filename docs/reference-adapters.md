@@ -183,8 +183,9 @@ selected runtime adapter — `claude` below — per the
   "runtime": {"product": "claude-code", "version": "<observed --version>"},
   "protocol_versions": ["taisan.worker.request/2", "taisan.worker.report/2"],
   "roles": ["coding", "fix", "invariant_check", "review"],
-  "capabilities": ["invocation_transport.argv-v2", "process_control",
-                   "report_json", "workspace_read_only", "workspace_write"],
+  "capabilities": ["artifact_json", "invocation_transport.argv-v2",
+                   "process_control", "report_json",
+                   "workspace_read_only", "workspace_write"],
   "resume": "unsupported",
   "checkpoints": "workspace_commits",
   "runtime_artifact_store": null,
@@ -257,6 +258,28 @@ session handle.
   validated against the closed member shapes before entering the
   report — a malformed member or missing block is a typed `failed`
   report, never a silently dropped member and never an empty success.
+  For `invariant_check` the shim additionally cross-checks the claimed
+  `invariant_items` against the staged approved set — the same
+  exact-coverage predicate the coordinator's classifier applies —
+  before assigning any judgment status. A claim set that does not
+  exactly cover the approved items (a missing, duplicated, or unknown
+  id) is a member-contract violation: the report is a typed
+  `failed`/`internal_error` carrying the claims as recorded evidence,
+  never a completed judgment — including when a member verdicts
+  `violates`, because a violation inside unverifiable coverage is
+  diagnostic only, never the confirmed `negative` claim. When
+  coverage verifies, a completed `invariant_check` pass reports
+  `negative` when any member verdicts `violates` — the violation
+  claim wins over any `inconclusive` member — `inconclusive` when
+  any verdicts `inconclusive` (a completed-but-unproven assessment —
+  never `success`, never `failed`), and `success` only when every
+  member conforms. The supervisor applies the same precedence when a
+  report contradicts it: a judgment status whose members cannot
+  verify against the approved set is `invalid`
+  (`report.unverifiable`, v0.3 §6.1), a `violates` member classifies
+  `negative` whatever the status claims, and a status claiming more
+  than the verified members show is `invalid` (`report.contradictory`)
+  — never `unproven`.
 - **Claims are mechanical.** `claimed_head` is `git rev-parse HEAD`
   read by the shim, `claimed_checks` are the declared
   `verification_argv` commands **run by the shim itself** (argv, exit

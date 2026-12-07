@@ -37,9 +37,10 @@ use workloop_core::observation::{
 use workloop_core::store::{ReadView, Store, StoreError};
 use workloop_core::work::current_target;
 use workloop_core::worker_v2::{
-    InvariantSetBody, MAX_REPORT_MEMBERS, ReportClassification, ReportFinding, ReportInvariantItem,
-    ReportItemVerdict, TaskBody, WORKER_REQUEST_V2_FORMAT, WorkerReportV2, WorkerRequestV2,
-    member_claim_digest,
+    ClassifiedReport, InvariantSetBody, InvariantSetRef, MAX_REPORT_MEMBERS,
+    REPORT_UNVERIFIABLE_SET_UNRESOLVED, ReportBinding, ReportClassification, ReportFinding,
+    ReportInvariantItem, ReportItemVerdict, TaskBody, WORKER_REQUEST_V2_FORMAT, WorkerReportV2,
+    WorkerRequestV2, classify_report, invariant_coverage_exact, member_claim_digest,
 };
 
 use crate::bodies::{BodyError, BodyStore, CAS_CATEGORY};
@@ -367,12 +368,35 @@ fn bind_invariant_check(
     }
     // Resolve the approved set the request bound: the retained body
     // must still verify against the wire ref, or coverage is
-    // unverifiable.
-    let set = resolve_invariant_set(store, bodies, invariant_set)?;
+    // unverifiable. A hard per-body fault — corrupt bytes, an unsafe
+    // catalogue path, a body read fault — binds like the soft-absent
+    // case (`complete: false`), never a fault that wedges every
+    // assessment pass behind one invocation's CAS state (#660 M06).
+    let set = match resolve_invariant_set_typed(store, bodies, invariant_set)? {
+        SetResolution::Resolved(set) => Some(set),
+        SetResolution::Unresolved | SetResolution::Fault(_) => None,
+    };
     let (covered, items) = assess_items(&gathered.report.invariant_items, set.as_ref());
     // A Negative report is the check's own failure claim — never a
-    // completed assessment, whatever its member coverage says.
-    let complete = covered && !matches!(gathered.classification, ReportClassification::Negative);
+    // completed assessment, whatever its member coverage says. An
+    // Unproven report whose members contradict the status — a
+    // `violates` member, or no `inconclusive` member at all — is a
+    // contradictory claim (`inconclusive` means the pass completed
+    // with at least one honestly unproven item and no violation):
+    // `classify_report` already reclassifies that shape `negative` /
+    // `invalid` at ingestion; this guard is the binding-depth check
+    // that a contradictory claim can never seal either — recorded
+    // incomplete evidence (#660).
+    let unproven_contradiction = matches!(gathered.classification, ReportClassification::Unproven)
+        && (items
+            .iter()
+            .any(|i| i.verdict == AssessmentVerdict::Negative)
+            || !items
+                .iter()
+                .any(|i| i.verdict == AssessmentVerdict::Inconclusive));
+    let complete = covered
+        && !matches!(gathered.classification, ReportClassification::Negative)
+        && !unproven_contradiction;
     Ok(Some(ObservationFact::Assessment {
         target,
         set_digest: invariant_set.digest.clone(),
@@ -382,38 +406,154 @@ fn bind_invariant_check(
     }))
 }
 
-/// Resolve and verify the approved `InvariantSetBody` a request's
-/// `invariant_set` ref names. `Ok(None)` means the body is absent or
-/// no longer verifies — coverage is then unverifiable, never assumed.
-fn resolve_invariant_set(
+/// The distinguished outcome of resolving the approved
+/// `InvariantSetBody` a request's `invariant_set` ref names (#660
+/// M06). The catalogue lookup is store integrity — its failure
+/// propagates as `ExecError::Store`; the per-body faults the store
+/// can localise to one catalogue entry never propagate.
+pub(crate) enum SetResolution {
+    /// The body resolved and verifies against the wire ref —
+    /// id, revision, and content digest all match.
+    Resolved(InvariantSetBody),
+    /// Soft absence: no catalogue row, retention-unavailable, an
+    /// unreadable-as-set body, or a ref that no longer verifies —
+    /// unverifiable coverage, never assumed.
+    Unresolved,
+    /// A hard per-body fault with its kind named for the recorded
+    /// diagnosis: corrupt bytes, an unsafe catalogue path, or a body
+    /// read fault. The collector records `report.unverifiable`
+    /// carrying this detail; the binder treats it like `Unresolved`.
+    Fault(String),
+}
+
+/// Resolve the set for a report's classification or binding,
+/// distinguishing the fault kinds the recorded evidence must name.
+/// A catalogue fault is store integrity and propagates; absent,
+/// corrupt, unsafe-path, and unreadable bodies are reported per kind.
+pub(crate) fn resolve_invariant_set_typed(
     store: &impl Store,
     bodies: &BodyStore,
-    invariant_set: &workloop_core::worker_v2::InvariantSetRef,
-) -> Result<Option<InvariantSetBody>, ExecError> {
+    invariant_set: &InvariantSetRef,
+) -> Result<SetResolution, ExecError> {
     let path = format!("bodies/invariant-set/{}", invariant_set.digest);
-    let resolved = bodies
-        .resolve_at(store.body_catalog(), CAS_CATEGORY, &path)
-        .or_else(|e| match e {
+    // The catalogue lookup is store-wide integrity: a catalogue fault
+    // propagates as `ExecError::Store`, never a per-invocation
+    // unverifiable diagnosis.
+    let catalog = store.body_catalog();
+    let Some(entry) = catalog.body_entry_at(CAS_CATEGORY, &path)? else {
+        return Ok(SetResolution::Unresolved);
+    };
+    let resolved = match bodies.resolve_entry(entry) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) | Err(BodyError::Missing { .. } | BodyError::Unavailable { .. }) => {
             // Retention may have reclaimed the body — unverifiable
             // coverage is incomplete evidence, never a pass fault.
-            BodyError::Unavailable { .. } => Ok(None),
-            _ => Err(e),
-        })
-        .map_err(|e| ExecError::Fault(format!("resolve invariant set body: {e}")))?;
-    let Some(resolved) = resolved else {
-        return Ok(None);
+            return Ok(SetResolution::Unresolved);
+        }
+        Err(BodyError::Corrupt { .. }) => {
+            return Ok(SetResolution::Fault(
+                "the approved invariant set body is corrupt".into(),
+            ));
+        }
+        Err(BodyError::UnsafePath { .. }) => {
+            return Ok(SetResolution::Fault(
+                "the approved invariant set catalogue path is unsafe".into(),
+            ));
+        }
+        Err(BodyError::Fault(detail)) => {
+            return Ok(SetResolution::Fault(format!(
+                "the approved invariant set body could not be read: {detail}"
+            )));
+        }
     };
     let set = match InvariantSetBody::parse(&resolved.bytes) {
         Ok(set) => set,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(SetResolution::Unresolved),
     };
     if set.wire_digest() != invariant_set.digest
         || set.id != invariant_set.id
         || set.revision != invariant_set.revision
     {
-        return Ok(None);
+        return Ok(SetResolution::Unresolved);
     }
-    Ok(Some(set))
+    Ok(SetResolution::Resolved(set))
+}
+
+/// Classify one collected report body against the recorded request
+/// binding — the shared classify step every collection surface
+/// applies identically (the local out-dir read, the remote inline
+/// receipt, the chunked pull, the terminal-collection repair, and
+/// the replay re-derivation).
+///
+/// Order, per the #660 M06 contract:
+///
+/// 1. envelope validation — `invalid`, `failure`, `unavailable`, and
+///    every non-judgment class is decided without the approved set,
+///    so a legitimate `failed`/`unavailable` report records whatever
+///    the set's state;
+/// 2. only an `invariant_check` judgment status resolves the set —
+///    a set that cannot resolve classifies `report.unverifiable`
+///    with the fault kind named, recorded evidence rather than a
+///    pass-aborting error that wedges one invocation's collection
+///    behind a CAS fault and retries it every sweep.
+pub(crate) fn classify_collected_report(
+    store: &impl Store,
+    bodies: &BodyStore,
+    wire: &WorkerRequestV2,
+    invocation_id: &str,
+    bytes: &[u8],
+) -> Result<ClassifiedReport, ExecError> {
+    let bound = wire.budget.max_report_bytes;
+    let classified = classify_report(
+        bytes,
+        &ReportBinding {
+            request_id: &wire.request_id,
+            invocation_id,
+            request_digest: &wire.request_digest,
+            role: wire.role.clone(),
+            invariant_set: None,
+        },
+        bound,
+    );
+    let TaskBody::InvariantCheck { invariant_set, .. } = &wire.task else {
+        return Ok(classified);
+    };
+    // The sole signal the status claimed a judgment on the check
+    // role: the unresolved-set invalid the classifier emits for
+    // judgment statuses alone.
+    let needs_set = matches!(
+        &classified.classification,
+        ReportClassification::Invalid { reasons }
+            if reasons.iter().any(|r| r == REPORT_UNVERIFIABLE_SET_UNRESOLVED)
+    );
+    if !needs_set {
+        return Ok(classified);
+    }
+    match resolve_invariant_set_typed(store, bodies, invariant_set)? {
+        SetResolution::Resolved(set) => Ok(classify_report(
+            bytes,
+            &ReportBinding {
+                request_id: &wire.request_id,
+                invocation_id,
+                request_digest: &wire.request_digest,
+                role: wire.role.clone(),
+                invariant_set: Some(set.items.as_slice()),
+            },
+            bound,
+        )),
+        // Soft absence — the classifier's own "did not resolve"
+        // verdict stands as the recorded class.
+        SetResolution::Unresolved => Ok(classified),
+        // A hard per-body fault is the same unverifiable coverage
+        // with the fault kind named — recorded evidence, never a
+        // pass-aborting error.
+        SetResolution::Fault(detail) => Ok(ClassifiedReport {
+            classification: ReportClassification::Invalid {
+                reasons: vec![format!("report.unverifiable: {detail}")],
+            },
+            report: None,
+        }),
+    }
 }
 
 /// Map the report's `invariant_items` claims to assessment items.
@@ -436,15 +576,9 @@ fn assess_items(
             }
         }
     }
-    let mut coverage_exact = false;
-    if let Some(set) = set {
-        coverage_exact = set
-            .items
-            .iter()
-            .all(|id| parsed.iter().filter(|item| &item.id == id).count() == 1)
-            && parsed.iter().all(|item| set.items.contains(&item.id))
-            && !malformed;
-    }
+    // The classifier's exact-coverage predicate, verbatim — a report
+    // can never be `success` at ingestion and incomplete at bind.
+    let coverage_exact = set.is_some_and(|set| invariant_coverage_exact(&parsed, &set.items));
     let complete = !malformed && coverage_exact;
     let ordered: Vec<&ReportInvariantItem> = if complete {
         // Canonical order is the approved set's declared order.

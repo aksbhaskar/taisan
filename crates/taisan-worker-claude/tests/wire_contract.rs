@@ -280,12 +280,25 @@ fn report(out: &Path) -> Value {
 /// The supervisor-side classification: the report must validate as a
 /// real `taisan.worker.report/2` for this exact request.
 fn classified(out: &Path, request: &Value) -> ReportClassification {
+    classified_with_set(out, request, None)
+}
+
+/// The same classification with the approved invariant set resolved —
+/// the supervisor's collect path always resolves the staged set for
+/// an `invariant_check` before classifying, so judgment statuses
+/// verify against it rather than the worker's word.
+fn classified_with_set(
+    out: &Path,
+    request: &Value,
+    invariant_set: Option<&[String]>,
+) -> ReportClassification {
     let bytes = fs::read(out.join("report.json")).expect("report.json must exist");
     let binding = ReportBinding {
         request_id: request["request_id"].as_str().unwrap(),
         invocation_id: request["invocation_id"].as_str().unwrap(),
         request_digest: request["request_digest"].as_str().unwrap(),
         role: serde_json::from_value::<InvocationRole>(request["role"].clone()).unwrap(),
+        invariant_set,
     };
     classify_report(
         &bytes,
@@ -1264,7 +1277,7 @@ fn invariant_check_violation_reports_negative() {
     assert_eq!(r["reason"]["code"], "invariant_violated");
     assert_eq!(r["invariant_items"][1]["verdict"], "violates");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
         ReportClassification::Negative
     ));
 }
@@ -1308,9 +1321,181 @@ fn invariant_check_conforms_is_success() {
     let r = report(&out_dir);
     assert_eq!(r["status"], "success");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into()])),
         ReportClassification::Success
     ));
+}
+
+/// #660: a completed assessment pass whose items the runtime could
+/// not prove reports the `inconclusive`/`completed` class — never
+/// `success` (unproven is not a positive claim) and never `failed`
+/// (the evaluation itself ran under contract).
+#[test]
+fn invariant_check_inconclusive_reports_unproven() {
+    let dir = tmp("inv-inc");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let block = "```taisan-result\n{\"invariant_items\":[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"inv-b\",\"verdict\":\"inconclusive\"}]}\n```";
+    let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": ["inv-a", "inv-b"],
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "inv-inc",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[("FAKE_EVENTS", events.to_str().unwrap())],
+    );
+    assert!(out.status.success());
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "inconclusive");
+    assert_eq!(r["reason"]["code"], "completed");
+    assert!(matches!(
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+        ReportClassification::Unproven
+    ));
+}
+
+/// #660 batch D (M04): the shim cross-checks the runtime's claimed
+/// coverage against the staged approved set. A member set that does
+/// not exactly cover the staged items is a member-contract violation
+/// — the report is the typed `failed`/`internal_error` claim, never
+/// a completed judgment (`success`/`inconclusive`/`negative`) a gate
+/// could read as verified coverage. The claims still ride the body
+/// as recorded evidence.
+#[test]
+fn invariant_check_partial_coverage_is_a_typed_failure() {
+    let dir = tmp("inv-partial");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // The runtime judged only `inv-a`; `inv-b` is never claimed.
+    let block = "```taisan-result\n{\"invariant_items\":[{\"id\":\"inv-a\",\"verdict\":\"conforms\"}]}\n```";
+    let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": ["inv-a", "inv-b"],
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "inv-partial",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[("FAKE_EVENTS", events.to_str().unwrap())],
+    );
+    assert!(out.status.success());
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "failed");
+    assert_eq!(r["reason"]["code"], "internal_error");
+    assert_eq!(
+        r["invariant_items"][0]["id"], "inv-a",
+        "the partial claim stays recorded evidence"
+    );
+    assert!(matches!(
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+        ReportClassification::Failure { .. }
+    ));
+}
+
+/// The same cross-check refuses an off-set or duplicated claim set —
+/// including one carrying a `violates` member, which must never
+/// reach the wire as a `negative` judgment the coordinator could
+/// pause on as confirmed evidence.
+#[test]
+fn invariant_check_off_set_claims_are_a_typed_failure() {
+    for (tag, items) in [
+        (
+            "inv-unknown",
+            "[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"bogus\",\"verdict\":\"conforms\"}]",
+        ),
+        (
+            "inv-dup",
+            "[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"inv-a\",\"verdict\":\"violates\"}]",
+        ),
+        // A violation inside partial coverage is diagnostic only —
+        // never the `negative` claim.
+        (
+            "inv-partial-viol",
+            "[{\"id\":\"inv-a\",\"verdict\":\"violates\"}]",
+        ),
+    ] {
+        let dir = tmp(tag);
+        let fake = fake_runtime(&dir);
+        let ws = workspace(&dir);
+        let block = format!("```taisan-result\n{{\"invariant_items\":{items}}}\n```");
+        let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+        let req = request_json(
+            "invariant_check",
+            json!({
+                "kind": "invariant_check",
+                "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+                "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+            }),
+            &ws,
+            true,
+        );
+        let set = canonical_json(&json!({
+            "format": "taisan.invariant-set/1",
+            "id": "set-1",
+            "revision": 2,
+            "items": ["inv-a", "inv-b"],
+        }));
+        let (request_path, _, out_dir) = dispatch(
+            tag,
+            &req,
+            &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+        );
+        let out = run_shim(
+            &fake,
+            &request_path,
+            &out_dir,
+            &ws,
+            &[("FAKE_EVENTS", events.to_str().unwrap())],
+        );
+        assert!(out.status.success(), "{tag}");
+        let r = report(&out_dir);
+        assert_eq!(r["status"], "failed", "{tag}");
+        assert_eq!(r["reason"]["code"], "internal_error", "{tag}");
+        assert!(matches!(
+            classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+            ReportClassification::Failure { .. }
+        ));
+    }
 }
 
 #[test]

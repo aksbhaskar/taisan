@@ -65,10 +65,11 @@ use workloop_core::{
     domain::{canonical_json, sha256_hex},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
     worker_v2::{
-        FailedEvidenceBody, InvariantSetBody, IssueSnapshotBody, MAX_MEMBER_KEY, MAX_MEMBER_REFS,
-        MAX_MEMBER_SUMMARY, MAX_MEMBER_TAG, MAX_REPORT_MEMBERS, ReviewSourceBody, TaskBody,
-        VerificationEvidenceBody, WORKER_DECLARATION_V1_FORMAT, WORKER_REPORT_V2_FORMAT,
-        WORKER_REQUEST_V2_FORMAT, WorkerRequestV2, report_canonical_body, report_v2_digest,
+        FailedEvidenceBody, InvariantClaimVerification, InvariantSetBody, IssueSnapshotBody,
+        MAX_MEMBER_KEY, MAX_MEMBER_REFS, MAX_MEMBER_SUMMARY, MAX_MEMBER_TAG, MAX_REPORT_MEMBERS,
+        ReviewSourceBody, TaskBody, VerificationEvidenceBody, WORKER_DECLARATION_V1_FORMAT,
+        WORKER_REPORT_V2_FORMAT, WORKER_REQUEST_V2_FORMAT, WorkerRequestV2, report_canonical_body,
+        report_v2_digest, verify_invariant_claims,
     },
 };
 
@@ -252,6 +253,7 @@ fn cmd_describe(cfg: &Config) -> i32 {
         "protocol_versions": [WORKER_REQUEST_V2_FORMAT, WORKER_REPORT_V2_FORMAT],
         "roles": ["coding", "fix", "invariant_check", "review"],
         "capabilities": [
+            "artifact_json",
             "invocation_transport.argv-v2",
             "process_control",
             "report_json",
@@ -505,7 +507,7 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         &mut *adapter,
     )?;
     write_report(
-        &request, out_dir, &workspace, &outcome, &provider, &*adapter,
+        &request, &input_dir, out_dir, &workspace, &outcome, &provider, &*adapter,
     )?;
     Ok(0)
 }
@@ -1478,6 +1480,7 @@ fn extract_result_block(text: &str) -> Option<Value> {
 
 fn write_report(
     request: &WorkerRequestV2,
+    input_dir: &Path,
     out_dir: &Path,
     workspace: &Path,
     outcome: &RuntimeOutcome,
@@ -1516,7 +1519,32 @@ fn write_report(
         TaskBody::InvariantCheck { .. } => {
             if let Some(b) = &block {
                 match collect_members(b, "invariant_items", false) {
-                    Ok(m) => invariant_items = m,
+                    Ok(m) => {
+                        invariant_items = m;
+                        // #660: cross-check the claimed coverage
+                        // against the staged approved set — the same
+                        // pure predicate the coordinator's classifier
+                        // applies. A partial or off-set claim set is a
+                        // member-contract violation: the report is a
+                        // typed failure, never a completed judgment a
+                        // gate could mistake for verified coverage.
+                        match read_input(input_dir, "invariant-set.json").and_then(|bytes| {
+                            InvariantSetBody::parse(bytes.as_bytes())
+                                .map_err(|e| format!("invariant set: {e:?}"))
+                        }) {
+                            Ok(set)
+                                if matches!(
+                                    verify_invariant_claims(&invariant_items, &set.items),
+                                    InvariantClaimVerification::Verified { .. }
+                                ) => {}
+                            Ok(_) => {
+                                member_error = Some(
+                                    "invariant_items do not exactly cover the approved set".into(),
+                                )
+                            }
+                            Err(e) => member_error = Some(e),
+                        }
+                    }
                     Err(e) => member_error = Some(e),
                 }
             } else if outcome.limit.is_none() && !outcome.is_error && outcome.exit_success {
@@ -1564,6 +1592,15 @@ fn write_report(
                     .any(|m| m.get("verdict").and_then(|v| v.as_str()) == Some("violates"))
                 {
                     ("negative", "invariant_violated")
+                } else if invariant_items
+                    .iter()
+                    .any(|m| m.get("verdict").and_then(|v| v.as_str()) == Some("inconclusive"))
+                {
+                    // #660: a completed pass with unproven items is
+                    // its own class — never `success` (unproven must
+                    // not read as a positive claim) and never
+                    // `failed` (nothing about the evaluation failed).
+                    ("inconclusive", "completed")
                 } else {
                     ("success", "completed")
                 }

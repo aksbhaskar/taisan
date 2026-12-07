@@ -41,7 +41,9 @@ use workloop_core::store::{Effect, HostAction, HostActionIntent, Store, StoreErr
 use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
 };
-use workloop_core::worker_v2::{WorkerRequestV2, report_canonical_body, report_v2_digest};
+use workloop_core::worker_v2::{
+    TaskBody, WorkerRequestV2, report_canonical_body, report_v2_digest,
+};
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{self, HandoffLayout};
 use workloop_exec::remote_dispatch::RemoteDispatchError;
@@ -882,6 +884,46 @@ fn worker_report(
     reason: &str,
     claimed_head: Option<&str>,
 ) -> Vec<u8> {
+    membered_report(
+        request_id,
+        invocation_id,
+        request_digest,
+        role,
+        status,
+        reason,
+        claimed_head,
+        json!([]),
+    )
+}
+
+/// An `invariant_check` report whose member claims exactly cover the
+/// staged approved set (`["no-todo"]`) — the coverage the
+/// coordinator's member-aware classifier requires of any judgment
+/// status before it can classify `success` (#660).
+fn invariant_worker_report(request_id: &str, invocation_id: &str, request_digest: &str) -> Vec<u8> {
+    membered_report(
+        request_id,
+        invocation_id,
+        request_digest,
+        "invariant_check",
+        "success",
+        "completed",
+        None,
+        json!([{"id": "no-todo", "verdict": "conforms", "refs": []}]),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn membered_report(
+    request_id: &str,
+    invocation_id: &str,
+    request_digest: &str,
+    role: &str,
+    status: &str,
+    reason: &str,
+    claimed_head: Option<&str>,
+    invariant_items: Value,
+) -> Vec<u8> {
     let mut value = json!({
         "format_version": "taisan.worker.report/2",
         "request_id": request_id,
@@ -893,7 +935,7 @@ fn worker_report(
         "claimed_head": claimed_head,
         "claimed_checks": [],
         "findings": [],
-        "invariant_items": [],
+        "invariant_items": invariant_items,
         "continuation": {"report_refs": [], "workspace_commit": claimed_head},
     });
     let digest = report_v2_digest(&report_canonical_body(&value));
@@ -2005,15 +2047,8 @@ fn a_remote_invariant_check_collects_report_only() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     assert!(invocation.required_artifacts.is_empty());
     let wire = wire_request(&rig.store, &seeded.request_id);
-    let report = worker_report(
-        &seeded.request_id,
-        &invocation.id.0,
-        &wire.request_digest,
-        "invariant_check",
-        "success",
-        "completed",
-        None,
-    );
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
     factory.feed(vec![
         collected(
             "col-1",
@@ -2068,6 +2103,276 @@ fn a_remote_invariant_check_collects_report_only() {
     );
 }
 
+/// The invariant-set body the request bound, as staged in the
+/// coordinator's CAS — the path a fault test rewrites to exercise the
+/// per-body fault arms of `classify_collected_report`.
+fn remote_set_path(rig: &Rig, request_id: &str) -> PathBuf {
+    let wire = wire_request(&rig.store, request_id);
+    let TaskBody::InvariantCheck { invariant_set, .. } = &wire.task else {
+        panic!("{request_id} is not an InvariantCheck request");
+    };
+    let path = rig
+        .root
+        .join("state")
+        .join("bodies")
+        .join("invariant-set")
+        .join(&invariant_set.digest);
+    assert!(
+        path.is_file(),
+        "the approved set body is staged in the CAS: {}",
+        path.display()
+    );
+    path
+}
+
+/// Rewrite the retained set body so the CAS digest check reports
+/// `Corrupt` — the hard per-body fault arm (#660 M07).
+fn corrupt_remote_set(rig: &Rig, request_id: &str) {
+    std::fs::write(remote_set_path(rig, request_id), b"corrupt-invariant-set").unwrap();
+}
+
+/// `report.unverifiable` naming the corrupt-set fault — the recorded
+/// class every remote collection surface emits for a judgment report
+/// whose approved set cannot resolve.
+fn expect_unverifiable_corrupt_set(rig: &Rig, seeded: &Seeded) {
+    let classes = report_classifications(&rig.store, &seeded.execution_id);
+    assert_eq!(
+        classes.len(),
+        1,
+        "exactly one WorkerReport fact — never a retry storm: {classes:?}"
+    );
+    assert!(
+        classes[0].contains("Invalid")
+            && classes[0].contains("report.unverifiable")
+            && classes[0].contains("corrupt"),
+        "the corrupt set records `report.unverifiable` naming the fault kind: {classes:?}"
+    );
+    assert_eq!(
+        invocation_state(&rig.store, &seeded.request_id),
+        Some(InvocationState::Done),
+        "the recorded report resolves the invocation's report slot"
+    );
+}
+
+/// M07 inline arm: an inline `collected` receipt over a corrupt
+/// approved set classifies `report.unverifiable` as recorded evidence
+/// — the pass completes, the collection seals `Acknowledged`, and the
+/// next pass is quiet instead of re-faulting the same body.
+#[test]
+fn a_remote_inline_collect_records_unverifiable_on_a_corrupt_set() {
+    let rig = rig("ic-corrupt-set-inline");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-corrupt-set-inline");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("report.json", &report, "out/report.json"),
+                ("runtime.log", b"log tail\n", "out/runtime.log"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+    corrupt_remote_set(&rig, &seeded.request_id);
+
+    for _ in 0..2 {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .expect("a per-body CAS fault never aborts the remote sweep");
+    }
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "the collection still seals — the fault records as evidence, never a wedge"
+    );
+    expect_unverifiable_corrupt_set(&rig, &seeded);
+}
+
+/// M07 chunked-pull arm: the same corrupt set behind a descriptor-only
+/// receipt — the pulled member bytes still classify
+/// `report.unverifiable`, the finalize seals, the acknowledge lands.
+#[test]
+fn a_remote_chunked_collect_records_unverifiable_on_a_corrupt_set() {
+    let rig = rig("ic-corrupt-set-chunked");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-corrupt-set-chunked");
+    let (driver, factory) = ScriptedFactory::up_collect_chunked(vec![
+        prepared(),
+        started(),
+        stopped_exited(INCARNATION, 0),
+    ]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
+    // Past the 737,280-byte inline collect bound — the report rides
+    // the chunked pull, not the inline items.
+    let big_log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    factory.stage_collection(
+        "col-1",
+        vec![
+            ("report.json", report.clone(), "out/report.json"),
+            ("runtime.log", big_log, "out/runtime.log"),
+        ],
+    );
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+        acknowledged(),
+    ]);
+    corrupt_remote_set(&rig, &seeded.request_id);
+
+    for _ in 0..3 {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .expect("a per-body CAS fault never aborts the remote sweep");
+    }
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "the chunked pull still seals — the fault records as evidence, never a wedge"
+    );
+    let sent = factory.sent();
+    assert!(
+        sent.iter()
+            .any(|c| c.operation_kind == OperationKind::Collect
+                && c.payload["transfer"]["phase"] == "chunk"),
+        "the chunked legs actually ran — this is the transfer path, not the inline arm"
+    );
+    expect_unverifiable_corrupt_set(&rig, &seeded);
+}
+
+/// M07 terminal arm: a durable `invalid` collection whose report
+/// member re-derives its class on the repair pass — the corrupt set
+/// still yields `report.unverifiable`, and the emit is idempotent on
+/// the next pass.
+#[test]
+fn a_remote_terminal_collection_records_unverifiable_on_a_corrupt_set() {
+    let rig = rig("ic-corrupt-set-terminal");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-corrupt-set-terminal");
+    let (driver, _factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
+    seed_unrepaired_terminal_collection(
+        &rig,
+        &seeded,
+        "col-1",
+        &[
+            ("report.json", report.as_slice(), "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    );
+    corrupt_remote_set(&rig, &seeded.request_id);
+
+    for _ in 0..2 {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW + 120,
+        )
+        .expect("the terminal repair derives a class, never a pass-aborting error");
+    }
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("collection_incomplete"));
+    expect_unverifiable_corrupt_set(&rig, &seeded);
+}
+
+/// M07 replay arm: an `Acknowledged` collection whose `WorkerReport`
+/// emit was lost re-derives the class from the recorded collect
+/// receipt on the repair pass — the corrupt set yields
+/// `report.unverifiable`, and the acknowledge never resends.
+#[test]
+fn a_remote_acknowledged_replay_records_unverifiable_on_a_corrupt_set() {
+    let rig = rig("ic-corrupt-set-replay");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-corrupt-set-replay");
+    let (driver, _factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
+    seed_unrepaired_collection_row(
+        &rig,
+        &seeded,
+        "col-1",
+        &[
+            ("report.json", report.as_slice(), "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+        ExecutorCollectionState::Acknowledged,
+        None,
+    );
+    corrupt_remote_set(&rig, &seeded.request_id);
+
+    for _ in 0..2 {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW + 120,
+        )
+        .expect("the replay repair derives a class, never a pass-aborting error");
+    }
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    expect_unverifiable_corrupt_set(&rig, &seeded);
+}
+
 /// A stop proof that carries no leader exit status resolves the
 /// writer but can never satisfy a status-zero gate — the `Exited`
 /// fact records `None` honestly.
@@ -2081,15 +2386,8 @@ fn a_stop_proof_without_exit_code_records_no_pass() {
     sup.consume_requests(&rig.store, NOW).unwrap();
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
-    let report = worker_report(
-        &seeded.request_id,
-        &invocation.id.0,
-        &wire.request_digest,
-        "invariant_check",
-        "success",
-        "completed",
-        None,
-    );
+    let report =
+        invariant_worker_report(&seeded.request_id, &invocation.id.0, &wire.request_digest);
     factory.feed(vec![
         collected("col-1", &[("report.json", &report, "out/report.json")]),
         acknowledged(),
@@ -2301,6 +2599,27 @@ fn seed_unrepaired_terminal_collection(
     collection_id: &str,
     items: &[(&str, &[u8], &str)],
 ) {
+    seed_unrepaired_collection_row(
+        rig,
+        seeded,
+        collection_id,
+        items,
+        ExecutorCollectionState::Invalid,
+        Some("collection_incomplete"),
+    );
+}
+
+/// The `seed_unrepaired_terminal_collection` crash shape generalized
+/// to the row's terminal state: `Invalid` for the terminal-collection
+/// arm, `Acknowledged` for the emit-lost replay arm (#660 M07).
+fn seed_unrepaired_collection_row(
+    rig: &Rig,
+    seeded: &Seeded,
+    collection_id: &str,
+    items: &[(&str, &[u8], &str)],
+    state: ExecutorCollectionState,
+    invalid_reason: Option<&str>,
+) {
     for (_, body, _) in items {
         rig.bodies
             .retain(rig.store.body_catalog(), CAS_CATEGORY, body, NOW, None)
@@ -2401,13 +2720,9 @@ fn seed_unrepaired_terminal_collection(
                 report_truncated: false,
                 log_truncated: false,
             };
-            let mut row = ExecutorCollection::new(
-                record,
-                ExecutorCollectionState::Invalid,
-                Some("collection_incomplete".into()),
-                0,
-            )
-            .map_err(fault)?;
+            let mut row =
+                ExecutorCollection::new(record, state, invalid_reason.map(str::to_string), 0)
+                    .map_err(fault)?;
             row.recorded_seq = tx.alloc_seq()?;
             tx.apply(&Effect::UpsertExecutorCollection {
                 collection: row,

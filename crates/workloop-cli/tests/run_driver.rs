@@ -749,7 +749,9 @@ fn a_v2_worker_runs_the_complete_wire_through_the_driver() {
                 "v2",
                 "--git-commit",
                 "--claim-head",
-                "HEAD"
+                "HEAD",
+                "--invariant-items",
+                "[{\"id\":\"no-todo\",\"verdict\":\"conforms\"},{\"id\":\"tests-pass\",\"verdict\":\"conforms\"}]"
             ],
             "worker_isolation_profile": workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
             "worker_dispatch": {

@@ -1467,6 +1467,7 @@ fn drive_collection(
                 &invocation,
                 collection,
                 &wire,
+                env.bodies,
                 collect_receipt.as_ref(),
                 member_dir.as_deref(),
                 now_unix_seconds,
@@ -2892,6 +2893,7 @@ fn collect_items(
             invocation,
             &collected.collection,
             &wire,
+            Some(bodies),
             Some(receipt),
             member_dir.as_deref(),
             now_unix_seconds,
@@ -2926,16 +2928,17 @@ fn collect_items(
     // replayed durable row still carries the receipt bytes for the
     // dedup check.
     if let Some(report_body) = materialized.item_body("report") {
-        let classified = classify_report(
+        // The shared collection classify: envelope first, the
+        // approved set only for judgment statuses — a set fault
+        // records `report.unverifiable`, never an abort that wedges
+        // the remote binding's collection behind a CAS fault.
+        let classified = crate::assessment_v2::classify_collected_report(
+            store,
+            bodies,
+            &wire,
+            &invocation.id.0,
             report_body,
-            &ReportBinding {
-                request_id,
-                invocation_id: &invocation.id.0,
-                request_digest: &wire.request_digest,
-                role: wire.role,
-            },
-            wire.budget.max_report_bytes,
-        );
+        )?;
         let catalog = store.body_catalog();
         let truncated = report_body.len() as u64 > wire.budget.max_report_bytes;
         let kept = &report_body[..(wire.budget.max_report_bytes as usize).min(report_body.len())];
@@ -3312,6 +3315,7 @@ fn emit_terminal_collection_report(
     invocation: &Invocation,
     collection: &ExecutorCollection,
     wire: &WorkerRequestV2,
+    bodies: Option<&crate::bodies::BodyStore>,
     receipt: Option<&ExecutorReceiptV1>,
     member_dir: Option<&Path>,
     now_unix_seconds: i64,
@@ -3403,16 +3407,29 @@ fn emit_terminal_collection_report(
     let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
     let (classification, report_evidence) = match (report_entry, report_member) {
         (Some(_entry), Some((bytes, evidence))) => {
-            let classified = classify_report(
-                &bytes,
-                &ReportBinding {
-                    request_id: &request.request_id,
-                    invocation_id: &invocation.id.0,
-                    request_digest: &wire.request_digest,
-                    role: wire.role.clone(),
-                },
-                wire.budget.max_report_bytes,
-            );
+            // The shared collection classify — identical to the live
+            // receipt path's call, so a repaired emit derives the same
+            // class a fresh pass would.
+            let classified = match bodies {
+                Some(bodies) => crate::assessment_v2::classify_collected_report(
+                    store,
+                    bodies,
+                    wire,
+                    &invocation.id.0,
+                    &bytes,
+                )?,
+                None => classify_report(
+                    &bytes,
+                    &ReportBinding {
+                        request_id: &request.request_id,
+                        invocation_id: &invocation.id.0,
+                        request_digest: &wire.request_digest,
+                        role: wire.role.clone(),
+                        invariant_set: None,
+                    },
+                    wire.budget.max_report_bytes,
+                ),
+            };
             // Only the report's terminal classes may ride over the
             // collection's sealed verdict (#641): a `success`/
             // `negative` claim over an invalid collection is a rosy

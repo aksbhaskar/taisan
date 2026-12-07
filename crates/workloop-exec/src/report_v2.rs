@@ -31,9 +31,7 @@ use workloop_core::observation::{
     ObservationFact, ReportCollectionGate, WorkerReportEvidence, report_collection_gate,
 };
 use workloop_core::store::{BodyCatalog, Store, StoreError};
-use workloop_core::worker_v2::{
-    ReportBinding, ReportClassification, WorkerRequestV2, classify_report,
-};
+use workloop_core::worker_v2::{ReportClassification, WorkerRequestV2};
 use workloop_store::retention::CategoryLimits;
 
 use crate::bodies::{BodyStore, CAS_CATEGORY};
@@ -239,16 +237,17 @@ pub fn collect(
                 retained,
                 truncated,
             } => {
-                let classified = classify_report(
+                // The shared collection classify: envelope first, the
+                // approved set only for judgment statuses — a set fault
+                // records `report.unverifiable`, never an abort that
+                // wedges the pass behind one invocation's CAS state.
+                let classified = crate::assessment_v2::classify_collected_report(
+                    store,
+                    bodies,
+                    &wire,
+                    &invocation.id.0,
                     &bytes,
-                    &ReportBinding {
-                        request_id: &wire.request_id,
-                        invocation_id: &invocation.id.0,
-                        request_digest: &wire.request_digest,
-                        role: wire.role,
-                    },
-                    wire.budget.max_report_bytes,
-                );
+                )?;
                 let evidence =
                     retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
                 (classified.classification, Some(evidence))
