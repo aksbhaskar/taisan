@@ -157,7 +157,11 @@ fn exchange_deadline_terminates_the_process_group() {
         matches!(err, ExchangeError::Deadline { .. }),
         "expected Deadline, got {err:?}"
     );
-    assert!(start.elapsed() < Duration::from_secs(5));
+    // The fixture sleeps 60 s: returning well inside that proves the
+    // deadline, not the child's lifetime, ended the exchange. The
+    // margin over the 1200 ms deadline is a backstop for a loaded
+    // host, not a latency claim.
+    assert!(start.elapsed() < Duration::from_secs(30));
     // The deadline kill can land before the fixture's first line
     // runs — under load the child loses the race against its own
     // `echo $$ > pgid`, so the marker may never exist. Absence is not
@@ -166,14 +170,10 @@ fn exchange_deadline_terminates_the_process_group() {
     // the marker did materialize, the whole group must be gone — no
     // process may still carry the recorded pgid.
     if let Some(pgid) = read_pgid_marker(&pgid_file) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if group_member_count(pgid) == 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "process group {pgid} survived");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            wait_for_group_teardown(pgid),
+            "process group {pgid} survived"
+        );
     }
 }
 
@@ -378,17 +378,10 @@ fn exchange_nonzero_exit_still_sweeps_same_group_stragglers() {
     // Exit(3) is only reported after the leader ran `exit 3`, past
     // the marker write — the pgid cannot be absent here.
     let pgid = read_pgid_marker(&pgid_file).expect("leader exited past the marker write");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if group_member_count(pgid) == 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "process group {pgid} survived a failed exchange"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(
+        wait_for_group_teardown(pgid),
+        "process group {pgid} survived a failed exchange"
+    );
 }
 
 #[test]
@@ -444,6 +437,28 @@ fn read_pgid_marker(path: &Path) -> Option<i32> {
             .and_then(|contents| contents.trim().parse::<i32>().ok());
         if parsed.is_some() || Instant::now() >= deadline {
             return parsed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Backstop for [`wait_for_group_teardown`]: far longer than a group
+/// kill takes, shorter than the fixtures' `sleep`s, so a pass still
+/// proves the kill — not the children's own exit — emptied the group.
+const GROUP_TEARDOWN_BACKSTOP: Duration = Duration::from_secs(20);
+
+/// Wait until no process carries `pgid`, returning as soon as the
+/// group is observed empty. The wait is driven by that observation;
+/// the backstop only bounds a group that never goes away, so a
+/// loaded host delays the result instead of failing it.
+fn wait_for_group_teardown(pgid: i32) -> bool {
+    let backstop = Instant::now() + GROUP_TEARDOWN_BACKSTOP;
+    loop {
+        if group_member_count(pgid) == 0 {
+            return true;
+        }
+        if Instant::now() >= backstop {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
