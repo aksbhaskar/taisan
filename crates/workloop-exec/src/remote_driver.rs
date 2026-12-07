@@ -53,7 +53,7 @@ use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError, TxView};
 use workloop_core::work::WorkloopConfig;
 use workloop_core::worker_v2::{
-    ReportBinding, ReportClassification, WorkerRequestV2, classify_report,
+    ReportBinding, ReportClassification, TaskBody, WorkerRequestV2, classify_report,
 };
 
 use crate::remote_dispatch::{
@@ -1437,6 +1437,7 @@ fn drive_collection(
                 &invocation,
                 collection,
                 &wire,
+                env.bodies,
                 collect_receipt.as_ref(),
                 member_dir.as_deref(),
                 now_unix_seconds,
@@ -2862,6 +2863,7 @@ fn collect_items(
             invocation,
             &collected.collection,
             &wire,
+            Some(bodies),
             Some(receipt),
             member_dir.as_deref(),
             now_unix_seconds,
@@ -2896,6 +2898,15 @@ fn collect_items(
     // replayed durable row still carries the receipt bytes for the
     // dedup check.
     if let Some(report_body) = materialized.item_body("report") {
+        // `inconclusive` claims judgment of the whole approved set:
+        // resolve the set the request bound so coverage coherence
+        // classifies at ingestion, not just at bind.
+        let approved_set = match &wire.task {
+            TaskBody::InvariantCheck { invariant_set, .. } => {
+                crate::assessment_v2::resolve_invariant_set(store, bodies, invariant_set)?
+            }
+            _ => None,
+        };
         let classified = classify_report(
             report_body,
             &ReportBinding {
@@ -2903,6 +2914,7 @@ fn collect_items(
                 invocation_id: &invocation.id.0,
                 request_digest: &wire.request_digest,
                 role: wire.role,
+                invariant_set: approved_set.as_ref().map(|s| s.items.as_slice()),
             },
             wire.budget.max_report_bytes,
         );
@@ -3282,6 +3294,7 @@ fn emit_terminal_collection_report(
     invocation: &Invocation,
     collection: &ExecutorCollection,
     wire: &WorkerRequestV2,
+    bodies: Option<&crate::bodies::BodyStore>,
     receipt: Option<&ExecutorReceiptV1>,
     member_dir: Option<&Path>,
     now_unix_seconds: i64,
@@ -3373,6 +3386,15 @@ fn emit_terminal_collection_report(
     let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
     let (classification, report_evidence) = match (report_entry, report_member) {
         (Some(_entry), Some((bytes, evidence))) => {
+            // `inconclusive` claims judgment of the whole approved
+            // set: resolve the set the request bound so coverage
+            // coherence classifies at ingestion, not just at bind.
+            let approved_set = match (bodies, &wire.task) {
+                (Some(bodies), TaskBody::InvariantCheck { invariant_set, .. }) => {
+                    crate::assessment_v2::resolve_invariant_set(store, bodies, invariant_set)?
+                }
+                _ => None,
+            };
             let classified = classify_report(
                 &bytes,
                 &ReportBinding {
@@ -3380,6 +3402,7 @@ fn emit_terminal_collection_report(
                     invocation_id: &invocation.id.0,
                     request_digest: &wire.request_digest,
                     role: wire.role.clone(),
+                    invariant_set: approved_set.as_ref().map(|s| s.items.as_slice()),
                 },
                 wire.budget.max_report_bytes,
             );

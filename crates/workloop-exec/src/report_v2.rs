@@ -32,7 +32,7 @@ use workloop_core::observation::{
 };
 use workloop_core::store::{BodyCatalog, Store, StoreError};
 use workloop_core::worker_v2::{
-    ReportBinding, ReportClassification, WorkerRequestV2, classify_report,
+    ReportBinding, ReportClassification, TaskBody, WorkerRequestV2, classify_report,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -239,6 +239,15 @@ pub fn collect(
                 retained,
                 truncated,
             } => {
+                // `inconclusive` claims judgment of the whole approved
+                // set: resolve the set the request bound so coverage
+                // coherence classifies at ingestion, not just at bind.
+                let approved_set = match &wire.task {
+                    TaskBody::InvariantCheck { invariant_set, .. } => {
+                        crate::assessment_v2::resolve_invariant_set(store, bodies, invariant_set)?
+                    }
+                    _ => None,
+                };
                 let classified = classify_report(
                     &bytes,
                     &ReportBinding {
@@ -246,6 +255,7 @@ pub fn collect(
                         invocation_id: &invocation.id.0,
                         request_digest: &wire.request_digest,
                         role: wire.role,
+                        invariant_set: approved_set.as_ref().map(|s| s.items.as_slice()),
                     },
                     wire.budget.max_report_bytes,
                 );

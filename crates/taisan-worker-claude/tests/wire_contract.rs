@@ -286,6 +286,7 @@ fn classified(out: &Path, request: &Value) -> ReportClassification {
         invocation_id: request["invocation_id"].as_str().unwrap(),
         request_digest: request["request_digest"].as_str().unwrap(),
         role: serde_json::from_value::<InvocationRole>(request["role"].clone()).unwrap(),
+        invariant_set: None,
     };
     classify_report(
         &bytes,

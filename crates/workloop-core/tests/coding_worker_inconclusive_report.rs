@@ -21,6 +21,7 @@ fn binding(role: InvocationRole) -> ReportBinding<'static> {
         invocation_id: "inv-42",
         request_digest: REQUEST_DIGEST,
         role,
+        invariant_set: None,
     }
 }
 

@@ -402,7 +402,7 @@ fn bind_invariant_check(
 /// Resolve and verify the approved `InvariantSetBody` a request's
 /// `invariant_set` ref names. `Ok(None)` means the body is absent or
 /// no longer verifies — coverage is then unverifiable, never assumed.
-fn resolve_invariant_set(
+pub(crate) fn resolve_invariant_set(
     store: &impl Store,
     bodies: &BodyStore,
     invariant_set: &workloop_core::worker_v2::InvariantSetRef,

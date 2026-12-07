@@ -931,6 +931,7 @@ fn coding_dispatch_materializes_the_request_and_per_invocation_io() {
             invocation_id: &invocation.id.0,
             request_digest: &wire.request_digest,
             role: InvocationRole::Coding,
+            invariant_set: None,
         },
         1 << 20,
     );
@@ -5654,6 +5655,49 @@ fn a_pending_inconclusive_check_with_no_unproven_member_rechecks() {
         e.state,
         ExecutionState::Ready,
         "the rejected report re-drives the lane: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// #660 pre-publication shape: an `inconclusive` report that never
+/// claims `tests-pass` does not back the status's "judged every
+/// approved item" claim — `invalid` at ingestion, and the pending
+/// revision takes the same bounded re-check the identical report
+/// earns on the current head.
+#[test]
+fn a_pending_inconclusive_check_with_partial_coverage_rechecks() {
+    let rig = assess_rig(
+        "ic-pend-inc-partial",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the coverage-contradictory report re-drives the lane: {e:?}"
     );
     assert!(
         rig.store
