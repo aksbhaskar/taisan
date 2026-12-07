@@ -1065,6 +1065,16 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
+    /// Every verification run whose phase is not terminal
+    /// (`acknowledged`/`refused`/`lost`) across all artifacts — the
+    /// live set a sweep keeps coordinator-side transfer journals
+    /// for. Stores that cannot enumerate them return none.
+    fn live_verification_runs(
+        &self,
+    ) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Recorded dispatch deferrals, keyed by Execution — the `capacity`
     /// Query's explanation of queue stalls.
     fn deferrals(&self) -> Result<Vec<Deferral>, StoreError>;

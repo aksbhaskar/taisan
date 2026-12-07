@@ -1302,24 +1302,18 @@ fn sweep_collect_scratch(
         .collect();
     // A remote-verification pull journals into the same
     // `remote-collect-transfer` container keyed by verification id
-    // (#658): every non-terminal run on an open handoff keeps its
-    // staged prefix, or a reconcile pass would reclaim an in-flight
-    // pull's journal and force it to re-serve from zero.
-    if let Ok(handoffs) = store.transact(|tx| tx.incomplete_handoffs()) {
-        for handoff in &handoffs {
-            if let Ok(runs) =
-                store.transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))
-            {
-                for run in runs {
-                    if !crate::remote_verify::is_terminal(&run.phase) {
-                        keep.insert(
-                            env.scratch_root
-                                .join("remote-collect-transfer")
-                                .join(crate::isolation::sanitize_key(&run.verification_id)),
-                        );
-                    }
-                }
-            }
+    // (#658): every non-terminal run keeps its staged prefix —
+    // verification only ever drives runs on *acknowledged* handoffs,
+    // which `incomplete_handoffs` never names — or a reconcile pass
+    // would reclaim an in-flight pull's journal and force it to
+    // re-serve from zero.
+    if let Ok(runs) = store.transact(|tx| tx.live_verification_runs()) {
+        for run in &runs {
+            keep.insert(
+                env.scratch_root
+                    .join("remote-collect-transfer")
+                    .join(crate::isolation::sanitize_key(&run.verification_id)),
+            );
         }
     }
     crate::isolation::sweep_children(&env.scratch_root.join("remote-collect"), &keep);

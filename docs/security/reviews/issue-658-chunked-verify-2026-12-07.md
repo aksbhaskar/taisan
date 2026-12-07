@@ -79,18 +79,21 @@
 - **Staged journals live only while their question is open.** The
   verify pull's coordinator-side journal sits under
   `remote-collect-transfer/<sanitize_key(verification_id)>` — the
-  container `sweep_collect_scratch` owns; its keep set now names
-  every non-terminal run on an open handoff alongside live worker
-  requests, so an in-flight pull's staged prefix survives a
-  reconcile pass and a terminal run's tree is reclaimed on the
-  same lifecycle a finished request's gets.
+  container `sweep_collect_scratch` owns; its keep set names every
+  non-terminal verification run (`live_verification_runs`, not the
+  incomplete-handoff scan — verification only ever runs on
+  acknowledged handoffs) alongside live worker requests, so an
+  in-flight pull's staged prefix survives a reconcile pass and a
+  terminal run's tree is reclaimed on the same lifecycle a
+  finished request's gets.
 
 ## Findings and dispositions
 
 | Finding | Disposition | Settling code |
 | --- | --- | --- |
 | `drive_collect_pull` reachable without the live session's `chunked_collect` check on the persisted-resume path and the faulted-probe fallback — a session that does not declare it would receive `transfer`-bearing collect legs, re-introducing the #650 capability-honesty defect (verdict `2269ebe79be6`, remote_verify.rs:1651) | Resolved in-change — the pull re-gates the live session's declared capabilities at entry, before any leg mint; a non-capable session leaves the pull open (`CollectLeg::Pending`) for a capable session to resume under the run deadline. The `collected` leg answer staying `Pending` is the designed unproven-answer path — the same disposition `collect_transfer_refusal`'s `other` arm gives it worker-side — and post-gate it is reachable only from an endpoint that declares the capability yet violates its vocabulary. Regression `a_resumed_collect_pull_never_mints_on_a_non_capable_session` fails on the ungated code | `crates/workloop-exec/src/remote_verify.rs` `drive_collect_pull` |
-| `sweep_collect_scratch` kept only live worker request ids / pending report requests, so every reconcile pass reclaimed an in-flight (or completed) verify pull's `remote-collect-transfer/<verification_id>` journal — defeating the journaled resume and forcing full re-downloads or deadline failure (same verdict, remote_verify.rs:1660) | Resolved in-change — the keep set now covers `sanitize_key(verification_id)` for every non-terminal run on an open handoff (`incomplete_handoffs` × `verification_runs_for_artifact`); terminal runs' trees reclaim on the next pass. Regression `a_live_verify_pull_journal_survives_the_collect_sweep` fails on the narrower keep set | `crates/workloop-exec/src/remote_driver.rs` `sweep_collect_scratch`, `crates/workloop-exec/src/remote_verify.rs` `is_terminal` |
+| `sweep_collect_scratch` kept only live worker request ids / pending report requests, so every reconcile pass reclaimed an in-flight (or completed) verify pull's `remote-collect-transfer/<verification_id>` journal — defeating the journaled resume and forcing full re-downloads or deadline failure (same verdict, remote_verify.rs:1660) | Resolved in-change — the keep set covers `sanitize_key(verification_id)` for every non-terminal verification run via `live_verification_runs`; terminal runs' trees reclaim on the next pass | `crates/workloop-exec/src/remote_driver.rs` `sweep_collect_scratch`, `crates/workloop-core/src/store.rs` `live_verification_runs`, `crates/workloop-store/src/sqlite.rs` |
+| The first keep-set revision derived live runs from `incomplete_handoffs()`, which excludes the `Acknowledged` state verification only ever runs under — in production the verify journal was still never kept (verdict `c43df25e6e9f`, remote_driver.rs:1308) | Resolved in-change — the keep derives from the run set itself (`live_verification_runs`), never the handoff scan; the regression now seeds `HandoffState::Acknowledged`, the state verification actually runs under | `crates/workloop-exec/tests/remote_producing_driver.rs` `a_live_verify_pull_journal_survives_the_collect_sweep` |
 | Missing per-change security-review record for a required-tier diff (same verdict, docs tier) | Resolved by this document | `docs/security/reviews/` |
 
 ## Residual risk

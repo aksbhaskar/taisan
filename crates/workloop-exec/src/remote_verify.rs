@@ -422,7 +422,7 @@ pub fn drive(
     )
 }
 
-pub(crate) fn is_terminal(phase: &str) -> bool {
+fn is_terminal(phase: &str) -> bool {
     matches!(phase, "refused" | "lost" | "acknowledged")
 }
 

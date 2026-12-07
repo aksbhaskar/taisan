@@ -4383,9 +4383,11 @@ fn a_finished_collect_reclaims_its_scratch_trees() {
 
 /// A remote-verification chunked pull journals into the same
 /// `remote-collect-transfer` container the sweep owns, keyed by
-/// verification id — the keep set covers every non-terminal run on an
-/// open handoff, so a reconcile pass never reclaims an in-flight
-/// pull's staged prefix mid-resume (#658).
+/// verification id — the keep set covers every non-terminal run, so a
+/// reconcile pass never reclaims an in-flight pull's staged prefix
+/// mid-resume (#658). Verification only runs on *acknowledged*
+/// handoffs, so the keep is derived from the live run set itself,
+/// never from the incomplete-handoff scan.
 #[test]
 fn a_live_verify_pull_journal_survives_the_collect_sweep() {
     let rig = rig("verify-journal-sweep");
@@ -4441,7 +4443,7 @@ fn a_live_verify_pull_journal_survives_the_collect_sweep() {
                     base: "b".repeat(40),
                     produced: Some("p".repeat(40)),
                     manifest_digest: Some("ab".repeat(32)),
-                    state: HandoffState::Imported,
+                    state: HandoffState::Acknowledged,
                     invalid_reason: None,
                     attempt: 0,
                     verification_placement: None,
