@@ -7453,6 +7453,42 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
     }
 
+    /// #530: the probe's retry gate reads the probe's own bound. A
+    /// program held open for writing refuses every execve, so a call
+    /// site that passed no deadline would spend the whole retry count
+    /// (250 ms) before refusing; under a 60 ms bound the refusal has
+    /// to arrive well inside that.
+    #[test]
+    fn a_busy_probe_program_is_refused_inside_the_probe_bound() {
+        use crate::spawn_retry::{ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, hold_program_busy};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("workloop-probe-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("probe.sh");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(_hold) = hold_program_busy(&program) else {
+            return;
+        };
+        let started = Instant::now();
+        let outcome = PosixProcessControl.run_probe(
+            &[program.display().to_string()],
+            &dir,
+            &WorkerEnv::default(),
+            Duration::from_millis(60),
+        );
+        let refused = started.elapsed();
+        assert!(
+            matches!(outcome, Err(SpawnError::Refused { .. })),
+            "a busy program is a spawn refusal: {outcome:?}"
+        );
+        assert!(
+            refused < ETXTBSY_RETRIES * ETXTBSY_RETRY_DELAY,
+            "the retry stopped at the probe bound, not at the retry count: {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `spawn` forks on the process-lifetime launcher thread, never on
     /// the caller's: a launch dispatched from a thread that then exits
     /// — an executor session handler, a dispatch pass — stays alive

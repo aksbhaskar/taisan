@@ -511,6 +511,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #530: the provider's retry gate reads the lookup's own bound.
+    /// Without the deadline a permanently busy program would spend the
+    /// whole retry count (250 ms); under a 60 ms bound the refusal has
+    /// to arrive well inside that.
+    #[test]
+    fn a_busy_command_provider_is_refused_inside_the_lookup_bound() {
+        use crate::spawn_retry::{ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, hold_program_busy};
+        let dir = std::env::temp_dir().join(format!("cred-etxtbsy-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = dir.join("provider.sh");
+        std::fs::write(&provider, "#!/bin/sh\nprintf busy-secret\n").unwrap();
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(_hold) = hold_program_busy(&provider) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let err = match resolve_command_bounded(
+            &[provider.display().to_string()],
+            Duration::from_millis(60),
+        ) {
+            Ok(_) => panic!("a program held open for writing cannot start"),
+            Err(e) => e,
+        };
+        let refused = started.elapsed();
+        assert_eq!(err.class, "credential.unresolvable");
+        assert!(
+            refused < ETXTBSY_RETRIES * ETXTBSY_RETRY_DELAY,
+            "the retry stopped at the lookup bound, not at the retry count: {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parse_shape_errors_never_echo_the_reference() {
         let err = resolve("env:1BAD-NAME").unwrap_err();
