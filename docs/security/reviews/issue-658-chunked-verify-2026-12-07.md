@@ -85,7 +85,10 @@
   acknowledged handoffs) alongside live worker requests, so an
   in-flight pull's staged prefix survives a reconcile pass and a
   terminal run's tree is reclaimed on the same lifecycle a
-  finished request's gets.
+  finished request's gets. The enumeration fails closed: a store
+  error leaves the `remote-collect-transfer` container untouched
+  that pass rather than reclaiming journals it cannot account
+  for.
 
 ## Findings and dispositions
 

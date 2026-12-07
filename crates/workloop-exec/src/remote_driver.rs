@@ -1307,17 +1307,29 @@ fn sweep_collect_scratch(
     // which `incomplete_handoffs` never names — or a reconcile pass
     // would reclaim an in-flight pull's journal and force it to
     // re-serve from zero.
-    if let Ok(runs) = store.transact(|tx| tx.live_verification_runs()) {
-        for run in &runs {
-            keep.insert(
-                env.scratch_root
-                    .join("remote-collect-transfer")
-                    .join(crate::isolation::sanitize_key(&run.verification_id)),
-            );
+    // The runs enumeration failing closed is the conservative
+    // direction: an `Err` means the live set is unknown, so the
+    // transfer container is left untouched this pass — reclaiming an
+    // in-flight pull's journal on a transient store error would
+    // reintroduce the restart-from-zero the keep-set exists to
+    // prevent.
+    let transfer_sweepable = match store.transact(|tx| tx.live_verification_runs()) {
+        Ok(runs) => {
+            for run in &runs {
+                keep.insert(
+                    env.scratch_root
+                        .join("remote-collect-transfer")
+                        .join(crate::isolation::sanitize_key(&run.verification_id)),
+                );
+            }
+            true
         }
-    }
+        Err(_) => false,
+    };
     crate::isolation::sweep_children(&env.scratch_root.join("remote-collect"), &keep);
-    crate::isolation::sweep_children(&env.scratch_root.join("remote-collect-transfer"), &keep);
+    if transfer_sweepable {
+        crate::isolation::sweep_children(&env.scratch_root.join("remote-collect-transfer"), &keep);
+    }
 }
 
 /// The `collect` → `acknowledge` drive for one proven-terminal
