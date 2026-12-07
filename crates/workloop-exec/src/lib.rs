@@ -28,6 +28,7 @@ pub mod report_v2;
 pub mod request_v2;
 pub mod scripted;
 pub mod self_effect;
+pub(crate) mod spawn_retry;
 pub mod supervisor;
 pub mod verify_cmd;
 pub mod workspace;

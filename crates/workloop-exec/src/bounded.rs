@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use workloop_core::ports::WorkerEnv;
 
+use crate::spawn_retry::spawn_with_retry;
 use crate::supervisor::{self, ProbeSignalPlan};
 
 /// Byte bounds for one exchange, mirroring the selector protocol's
@@ -176,15 +177,6 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// waiting out the whole timeout.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 
-/// Spawn retries granted on `ETXTBSY`: a program file still held
-/// open for writing — a just-written script on a CI filesystem or a
-/// binary mid-deploy — clears in milliseconds, so a short bounded
-/// retry inside the exchange's own deadline clears it rather than
-/// classifying a phantom launch failure. A genuinely busy program
-/// still surfaces as `Launch` once the budget is spent.
-const ETXTBSY_RETRIES: u32 = 10;
-const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(25);
-
 /// Run one bounded exchange: write `stdin_bytes` (the caller validates
 /// the request against `bounds.max_stdin` before spawn; the cap is
 /// enforced again defensively here), spawn `argv` under `env` in
@@ -229,28 +221,14 @@ pub fn exchange(
     for (k, v) in &env.vars {
         cmd.env(k, v);
     }
-    // `execve` refuses `ETXTBSY` while any process holds the program
-    // file open for writing. `fs::write` closes synchronously, but a
-    // filesystem's deferred copy-up or a scanner can pin the inode a
-    // moment longer — the exchange's deadline already bounds the
-    // retry, so the transient case clears in place.
-    let mut retries = ETXTBSY_RETRIES;
-    let mut child = loop {
-        match cmd.spawn() {
-            Ok(child) => break child,
-            Err(error)
-                if error.raw_os_error() == Some(libc::ETXTBSY)
-                    && retries > 0
-                    && std::time::Instant::now() + ETXTBSY_RETRY_DELAY < deadline =>
-            {
-                retries -= 1;
-                std::thread::sleep(ETXTBSY_RETRY_DELAY);
-            }
-            Err(error) => {
-                return Err(ExchangeError::Launch {
-                    reason: format!("spawn {program}: {error}"),
-                });
-            }
+    // A transient `ETXTBSY` is retried inside the exchange's own
+    // deadline; a genuinely busy program still surfaces as `Launch`.
+    let mut child = match spawn_with_retry(&mut cmd, Some(deadline)) {
+        Ok(child) => child,
+        Err(error) => {
+            return Err(ExchangeError::Launch {
+                reason: format!("spawn {program}: {error}"),
+            });
         }
     };
     let pid = child.id() as i32;

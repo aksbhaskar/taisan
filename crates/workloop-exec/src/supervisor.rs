@@ -11,7 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
 use workloop_core::observation::{
@@ -37,6 +37,7 @@ use crate::boundary::{BoundaryGrant, RuntimeBoundary};
 use crate::containment::{self, Gate, MountPlan};
 use crate::isolation;
 use crate::request_v2::V2Dispatch;
+use crate::spawn_retry::spawn_with_retry;
 
 /// How long an unidentified launch must stay unexplained — no found
 /// writer and no unexplained child — before its absence is reported.
@@ -804,7 +805,9 @@ impl PosixProcessControl {
         let mut cmd = Command::new(program);
         cmd.args(&argv[1..]).current_dir(cwd).process_group(0);
         apply_worker_env(&mut cmd, env);
-        let child = cmd.spawn().map_err(|e| SpawnError::Refused {
+        // A launch carries no wall-clock bound of its own: the retry
+        // count alone bounds the wait on a transiently busy program.
+        let child = spawn_with_retry(&mut cmd, None).map_err(|e| SpawnError::Refused {
             reason: format!("spawn {program}: {e}"),
         })?;
         let pid = child.id() as i32;
@@ -1116,9 +1119,13 @@ impl ProcessControlPort for PosixProcessControl {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         apply_worker_env(&mut cmd, env);
-        let mut child = cmd.spawn().map_err(|e| SpawnError::Refused {
-            reason: format!("spawn {program}: {e}"),
-        })?;
+        // The bound is anchored before the spawn so a retried
+        // `ETXTBSY` spends the probe's own budget, never extends it.
+        let deadline = Instant::now() + timeout;
+        let mut child =
+            spawn_with_retry(&mut cmd, Some(deadline)).map_err(|e| SpawnError::Refused {
+                reason: format!("spawn {program}: {e}"),
+            })?;
         let pid = child.id() as i32;
         // Record the leader's `pid + lstart` while the pid is provably
         // still ours — the handle is held, so it cannot have been
@@ -1143,7 +1150,7 @@ impl ProcessControlPort for PosixProcessControl {
         std::thread::spawn(move || {
             let _ = sender.send(child.wait_with_output());
         });
-        match receiver.recv_timeout(timeout) {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(output)) => Ok(ProbeOutcome::Exited {
                 stdout: output.stdout,
                 success: output.status.success(),

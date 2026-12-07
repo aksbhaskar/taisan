@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use workloop_core::domain::{VerificationOutcome, canonical_json, sha256_hex};
 use workloop_core::ports::WorkerEnv;
 
+use crate::spawn_retry::spawn_with_retry;
+
 pub enum VerificationRun {
     Finished(std::process::ExitStatus),
     TimedOut,
@@ -55,7 +57,11 @@ pub fn run_verification_command(
         Ok(f) => f,
         Err(e) => return VerificationRun::SpawnFailed(e),
     };
-    let mut child = match Command::new(program)
+    // Anchored before the spawn: a retried `ETXTBSY` spends the
+    // runner's own wall clock.
+    let deadline = Instant::now() + timeout;
+    let mut command = Command::new(program);
+    command
         .args(&argv[1..])
         .current_dir(cwd)
         .env_clear()
@@ -65,13 +71,11 @@ pub fn run_verification_command(
         // Own process group so a timeout kill reaches grandchildren
         // the runner spawned — the same containment the supervisor's
         // own spawn applies.
-        .process_group(0)
-        .spawn()
-    {
+        .process_group(0);
+    let mut child = match spawn_with_retry(&mut command, Some(deadline)) {
         Ok(child) => child,
         Err(e) => return VerificationRun::SpawnFailed(e),
     };
-    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return VerificationRun::Finished(status),
