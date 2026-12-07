@@ -71,17 +71,19 @@ use crate::supervisor::ExecError;
 /// The chunk size the transfer manifests declare — also the body
 /// bound one `chunk` op carries inline: 384 KiB keeps every chunked
 /// op inside `MAX_COMMAND_BYTES` after base64 expansion.
-const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
+pub(crate) const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
 /// The most collect legs one pass issues for one request — the pull
 /// drains and mints inside a single shared session, so a large
 /// collection spans passes instead of starving the endpoint's other
 /// bound requests; journaled progress carries what is still owed.
 const MAX_COLLECT_OPS_PER_PASS: usize = 8;
 /// The deterministic transfer id the endpoint declares for a
-/// request's output collection — the same `tr-out-` name
-/// `runner::collection_manifest` mints.
+/// request's output collection — the same name
+/// `runner::collection_manifest` mints; the shared derivation keeps
+/// the token inside the transfer-id grammar for `/`-bearing request
+/// identities.
 fn output_transfer_id(request_id: &str) -> String {
-    format!("tr-out-{request_id}")
+    workloop_core::executor::output_transfer_id(request_id)
 }
 /// The stop grace the minted launch config grants — the bounded
 /// escalation window a `request_stop` runs before SIGKILL.
@@ -92,7 +94,7 @@ const STOP_GRACE_MS: u64 = 5_000;
 const MAX_RUNTIME_SECRET_BYTES: u64 = 4096;
 /// The deterministic transfer id for a request's input closure.
 fn input_transfer_id(request_id: &str) -> String {
-    format!("tr-in-{request_id}")
+    workloop_core::executor::input_transfer_id(request_id)
 }
 
 /// A session factory: the transport half of the remote port. The

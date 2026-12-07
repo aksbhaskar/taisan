@@ -2631,13 +2631,7 @@ impl Runner {
             }
         };
         let collection = CollectionRecord {
-            collection_id: format!(
-                "col-{}",
-                &sha256_hex(
-                    "taisan.executor.collection-id.v1",
-                    record.request_id.as_bytes(),
-                )[..16]
-            ),
+            collection_id: workloop_core::executor::derived_collection_id(&record.request_id),
             collection_digest: digest,
             items: items.iter().map(|(i, _)| i.clone()).collect(),
             collected_at_unix_seconds: Self::now_seconds(),
@@ -2891,13 +2885,7 @@ impl Runner {
             }
         };
         let collection = CollectionRecord {
-            collection_id: format!(
-                "col-{}",
-                &sha256_hex(
-                    "taisan.executor.collection-id.v1",
-                    record.request_id.as_bytes(),
-                )[..16]
-            ),
+            collection_id: workloop_core::executor::derived_collection_id(&record.request_id),
             collection_digest: digest,
             items: items.iter().map(|(i, _)| i.clone()).collect(),
             collected_at_unix_seconds: Self::now_seconds(),
@@ -2988,7 +2976,7 @@ impl Runner {
             })
             .collect();
         ExecutorTransferV1::declared(
-            format!("tr-out-{}", record.request_id),
+            workloop_core::executor::output_transfer_id(&record.request_id),
             &collection.collection_id,
             COLLECT_CHUNK_BYTES,
             items,
