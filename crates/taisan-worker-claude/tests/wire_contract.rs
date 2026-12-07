@@ -1375,6 +1375,129 @@ fn invariant_check_inconclusive_reports_unproven() {
     ));
 }
 
+/// #660 batch D (M04): the shim cross-checks the runtime's claimed
+/// coverage against the staged approved set. A member set that does
+/// not exactly cover the staged items is a member-contract violation
+/// — the report is the typed `failed`/`internal_error` claim, never
+/// a completed judgment (`success`/`inconclusive`/`negative`) a gate
+/// could read as verified coverage. The claims still ride the body
+/// as recorded evidence.
+#[test]
+fn invariant_check_partial_coverage_is_a_typed_failure() {
+    let dir = tmp("inv-partial");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // The runtime judged only `inv-a`; `inv-b` is never claimed.
+    let block = "```taisan-result\n{\"invariant_items\":[{\"id\":\"inv-a\",\"verdict\":\"conforms\"}]}\n```";
+    let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": ["inv-a", "inv-b"],
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "inv-partial",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[("FAKE_EVENTS", events.to_str().unwrap())],
+    );
+    assert!(out.status.success());
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "failed");
+    assert_eq!(r["reason"]["code"], "internal_error");
+    assert_eq!(
+        r["invariant_items"][0]["id"], "inv-a",
+        "the partial claim stays recorded evidence"
+    );
+    assert!(matches!(
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+        ReportClassification::Failure { .. }
+    ));
+}
+
+/// The same cross-check refuses an off-set or duplicated claim set —
+/// including one carrying a `violates` member, which must never
+/// reach the wire as a `negative` judgment the coordinator could
+/// pause on as confirmed evidence.
+#[test]
+fn invariant_check_off_set_claims_are_a_typed_failure() {
+    for (tag, items) in [
+        (
+            "inv-unknown",
+            "[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"bogus\",\"verdict\":\"conforms\"}]",
+        ),
+        (
+            "inv-dup",
+            "[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"inv-a\",\"verdict\":\"violates\"}]",
+        ),
+        // A violation inside partial coverage is diagnostic only —
+        // never the `negative` claim.
+        (
+            "inv-partial-viol",
+            "[{\"id\":\"inv-a\",\"verdict\":\"violates\"}]",
+        ),
+    ] {
+        let dir = tmp(tag);
+        let fake = fake_runtime(&dir);
+        let ws = workspace(&dir);
+        let block = format!("```taisan-result\n{{\"invariant_items\":{items}}}\n```");
+        let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+        let req = request_json(
+            "invariant_check",
+            json!({
+                "kind": "invariant_check",
+                "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+                "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+            }),
+            &ws,
+            true,
+        );
+        let set = canonical_json(&json!({
+            "format": "taisan.invariant-set/1",
+            "id": "set-1",
+            "revision": 2,
+            "items": ["inv-a", "inv-b"],
+        }));
+        let (request_path, _, out_dir) = dispatch(
+            tag,
+            &req,
+            &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+        );
+        let out = run_shim(
+            &fake,
+            &request_path,
+            &out_dir,
+            &ws,
+            &[("FAKE_EVENTS", events.to_str().unwrap())],
+        );
+        assert!(out.status.success(), "{tag}");
+        let r = report(&out_dir);
+        assert_eq!(r["status"], "failed", "{tag}");
+        assert_eq!(r["reason"]["code"], "internal_error", "{tag}");
+        assert!(matches!(
+            classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+            ReportClassification::Failure { .. }
+        ));
+    }
+}
+
 #[test]
 fn invariant_check_prompt_carries_verification_evidence() {
     let dir = tmp("inv-ev");

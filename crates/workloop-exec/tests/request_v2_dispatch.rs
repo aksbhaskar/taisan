@@ -6178,6 +6178,196 @@ fn a_new_pending_subject_gets_its_own_recheck_bound() {
     );
 }
 
+// -------------------------------------------------------------------
+// #660 batch D (M05): the real `taisan-worker-claude` serializer's
+// report — produced by the reference adapter binary driving a
+// scriptable fake runtime through the same dispatch path the fixture
+// worker uses, never a hand-shaped body — runs the whole pipeline:
+// envelope validation, approved-set resolution, exact-coverage
+// verification, member-derived classification, assessment binding,
+// and the gate's disposition. Local collection shares the classifier
+// and binding the remote inline/chunked/terminal and replay paths
+// call with the identical `ReportBinding`, so one real-serializer
+// body proves the contract across every collection surface.
+// -------------------------------------------------------------------
+
+/// The reference-adapter binary this dispatch path launches.
+fn shim_bin() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/taisan-worker-claude")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A scriptable fake `claude` runtime: answers the `--version` probe,
+/// then emits one stream-json `result` event whose text carries the
+/// fenced `taisan-result` block the real serializer extracts.
+fn fake_claude_result(dir: &Path, result_block_json: &str) -> PathBuf {
+    let path = dir.join("fake-claude");
+    let event = serde_json::json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": format!("assessed\n\n```taisan-result\n{result_block_json}\n```"),
+        "num_turns": 2,
+        "duration_ms": 10,
+    });
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo \"fake-claude 9.9.9\"; exit 0; fi\ndone\nprintf '%s\\n' '{event}'\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// An `assess_rig` whose worker is the reference shim driving the
+/// fake runtime — every report its invocations collect is the real
+/// serializer's output.
+fn assess_shim_rig(
+    tag: &str,
+    result_block_json: &str,
+    with_target: bool,
+    cfg: &WorkloopConfig,
+) -> AssessRig {
+    let dir = tmp_root(&format!("{tag}-fake"));
+    let fake = fake_claude_result(&dir, result_block_json);
+    assess_rig_cfg(
+        tag,
+        vec![
+            shim_bin(),
+            "--runtime".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+        with_target,
+        cfg,
+    )
+}
+
+/// A complete conforming claim from the real serializer classifies
+/// `success`, binds the complete assessment, and leaves the lane
+/// ready to publish — the same disposition a fixture body earns.
+#[test]
+fn a_reference_serializer_success_runs_the_full_pipeline() {
+    let mut cfg = config();
+    // The request deadline anchors at the Execution's recorded start
+    // (the test clock's NOW) — the shim's real wall clock must still
+    // see it in the future, so the limit spans both clocks.
+    cfg.budget.runtime_limit_seconds = 100 * 365 * 24 * 3600;
+    let rig = assess_shim_rig(
+        "ic-shim-ok",
+        r#"{"invariant_items":[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"conforms"}]}"#,
+        true,
+        &cfg,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    assert_eq!(
+        *classification,
+        ReportClassification::Success,
+        "the real serializer's exact claim classifies positive"
+    );
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(facts[0].0, "exact verified coverage binds complete");
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Positive),
+            ("tests-pass".to_string(), AssessmentVerdict::Positive),
+        ]
+    );
+}
+
+/// A complete-but-unproven claim from the real serializer classifies
+/// `unproven` and settles the pending lane into the named
+/// `invariant_unproven` terminal — a normal complete Unproven reaches
+/// its proper end, never a publish and never a silent pass.
+#[test]
+fn a_reference_serializer_unproven_settles_the_pending_lane() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.budget.runtime_limit_seconds = 100 * 365 * 24 * 3600;
+    let rig = assess_shim_rig(
+        "ic-shim-inc",
+        r#"{"invariant_items":[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]}"#,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    assert_eq!(
+        *classification,
+        ReportClassification::Unproven,
+        "the real serializer's unproven claim classifies unproven"
+    );
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+    assert!(
+        work_intents(&rig).is_empty(),
+        "a verified unproven never publishes"
+    );
+}
+
+/// A partial claim from the real serializer is the shim's own typed
+/// failure (the member-contract cross-check), which the lane records
+/// as `invariant_check_failed` — a repair pause, never a publish and
+/// never a settled verdict.
+#[test]
+fn a_reference_serializer_typed_failure_pauses_for_repair() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.budget.runtime_limit_seconds = 100 * 365 * 24 * 3600;
+    let rig = assess_shim_rig(
+        "ic-shim-partial",
+        r#"{"invariant_items":[{"id":"no-todo","verdict":"conforms"}]}"#,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let _ = rid;
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    assert!(
+        matches!(classification, ReportClassification::Failure { .. }),
+        "the shim's member-contract failure classifies failure: {classification:?}"
+    );
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_check_failed"),
+        "the typed failure pauses for repair: {decisions:?}"
+    );
+    assert!(
+        work_intents(&rig).is_empty(),
+        "a member-contract failure never publishes"
+    );
+}
 
 #[test]
 fn an_invariant_check_on_a_moved_head_never_binds() {
