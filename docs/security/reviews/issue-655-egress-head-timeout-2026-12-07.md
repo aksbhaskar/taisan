@@ -86,11 +86,15 @@
 
 - **Pumps now block for the life of the tunnel by design**: a Worker
   can hold each CONNECT (and its two pump threads) open until its
-  sandbox exits — bounded by the relay's per-Invocation connection
-  count and the sandbox lifetime. Resource exhaustion inside declared
-  per-Invocation limits is an accepted non-goal (AGENTS.md "Out of
-  scope"), and a tunnel that outlives the Invocation dies with its
-  namespace.
+  sandbox exits. No application-level connection cap exists — the
+  proxy accept loop and the relay each spawn a thread per accepted
+  connection (egress.rs:186-192, :443-448), and the proxy itself
+  persists for the boundary's life, not one Invocation's
+  (boundary.rs:137-140). The operative bounds are the sandbox
+  lifetime — the relay is the sandbox's init, so its exit severs
+  every proxy-side socket and ends the tunnel — plus OS thread/fd
+  limits; resource exhaustion inside the untrusted Worker's reach
+  stays within the declared non-goal (AGENTS.md "Out of scope").
 - **Both socket-option resets ignore errors**: a failed
   `set_nonblocking(false)` leaves a socket whose head read fails fast
   (connection dropped), and a failed `set_read_timeout(None)` keeps
