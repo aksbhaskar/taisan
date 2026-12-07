@@ -983,7 +983,15 @@ fn drive_run(
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["launch_config"] = material.launch_config.clone();
                 payload["launch_config_digest"] = json!(run.launch_config_digest);
-                payload["items"] = Value::Array(inline_items(&material));
+                // The inline-vs-chunked decision is priced from the
+                // staged byte counts before any wire shape is built:
+                // the canonical command is strictly larger than the
+                // raw bodies it base64-encodes, so a raw total past
+                // the frame bound can only ride the transfer legs —
+                // materializing the oversized inline shape just to
+                // measure it would hold several hundred MB for a
+                // `max_input_bytes`-sized closure on every pass.
+                let raw_items: u64 = material.items.iter().map(|i| i.body.len() as u64).sum();
                 // The inline prepare stays the wire shape whenever the
                 // sealed command fits one `MAX_COMMAND_BYTES` frame —
                 // byte-identical to the pre-transfer path. Past the
@@ -992,21 +1000,24 @@ fn drive_run(
                 // finalize sequence Invocation dispatch drives, the
                 // endpoint's journaled store resuming exactly where a
                 // faulted pass left off.
-                let chunked = mint_command(
-                    &fields,
-                    OperationKind::Prepare,
-                    detail
-                        .op_counts
-                        .get(OperationKind::Prepare.as_str())
-                        .copied()
-                        .unwrap_or(0) as usize,
-                    payload.clone(),
-                )
-                .map_err(|e| HandoffError::Transport(format!("{e:?}")))?
-                .to_canonical_bytes()
-                .map_err(|e| HandoffError::Transport(format!("prepare command: {e}")))?
-                .len() as u64
-                    > MAX_COMMAND_BYTES;
+                let chunked = raw_items > MAX_COMMAND_BYTES || {
+                    payload["items"] = Value::Array(inline_items(&material));
+                    mint_command(
+                        &fields,
+                        OperationKind::Prepare,
+                        detail
+                            .op_counts
+                            .get(OperationKind::Prepare.as_str())
+                            .copied()
+                            .unwrap_or(0) as usize,
+                        payload.clone(),
+                    )
+                    .map_err(|e| HandoffError::Transport(format!("{e:?}")))?
+                    .to_canonical_bytes()
+                    .map_err(|e| HandoffError::Transport(format!("prepare command: {e}")))?
+                    .len() as u64
+                        > MAX_COMMAND_BYTES
+                };
                 if chunked {
                     // The chunked sequence is the endpoint's declared
                     // mechanism — an endpoint that only speaks the
