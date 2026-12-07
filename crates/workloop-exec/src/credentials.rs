@@ -26,6 +26,8 @@ use std::time::Duration;
 
 use workloop_core::credential::CredentialProvider;
 
+use crate::spawn_retry::spawn_with_retry;
+
 /// Bound on one `command:` provider run — a secret lookup is a local
 /// operation; a wedged provider is `unresolvable`, never a hang.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -212,7 +214,11 @@ fn resolve_command_bounded(
     bound: Duration,
 ) -> Result<ResolvedCredential, CredentialError> {
     let program = argv.first().expect("parse guarantees a non-empty argv");
-    let mut child = std::process::Command::new(program)
+    // Anchored before the spawn: a retried `ETXTBSY` spends the
+    // lookup's own bound.
+    let deadline = std::time::Instant::now() + bound;
+    let mut command = std::process::Command::new(program);
+    command
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -220,8 +226,8 @@ fn resolve_command_bounded(
         // Its own process group: a provider that forks a descendant
         // holding the stdout pipe is reaped as a unit on timeout — the
         // reader thread and the fd never leak on a dead child's pipe.
-        .process_group(0)
-        .spawn()
+        .process_group(0);
+    let mut child = spawn_with_retry(&mut command, Some(deadline))
         .map_err(|_| unresolvable("command provider: failed to start"))?;
     let kill_group = |child: &std::process::Child| {
         // SAFETY: the child spawned in its own process group, so the
@@ -246,7 +252,6 @@ fn resolve_command_bounded(
     });
     // Bounded wait: poll try_wait like the verification runner — a
     // provider that wedges past the bound is killed and refused.
-    let deadline = std::time::Instant::now() + bound;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -462,6 +467,80 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "the lookup hung on the inherited pipe"
         );
+    }
+
+    /// #530: the provider spawn retries `ETXTBSY` through the real
+    /// spawn path. While the program file is held open for writing
+    /// every execve fails, so the lookup spends the whole retry
+    /// budget before refusing; once the fd is closed the same lookup
+    /// resolves.
+    #[test]
+    fn command_provider_retries_a_busy_program_then_resolves_once_it_is_free() {
+        let dir = std::env::temp_dir().join(format!("cred-etxtbsy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = dir.join("provider.sh");
+        std::fs::write(&provider, "#!/bin/sh\nprintf busy-secret\n").unwrap();
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let argv = vec![provider.display().to_string()];
+        let Some(hold) = crate::spawn_retry::hold_program_busy(&provider) else {
+            return;
+        };
+        let bound = Duration::from_secs(30);
+        let started = std::time::Instant::now();
+        let err = match resolve_command_bounded(&argv, bound) {
+            Ok(_) => panic!("a program held open for writing cannot start"),
+            Err(e) => e,
+        };
+        let refused = started.elapsed();
+        assert_eq!(err.class, "credential.unresolvable");
+        assert!(err.to_string().contains("failed to start"), "{err}");
+        assert!(
+            refused >= Duration::from_millis(200),
+            "the refusal arrived after the retry budget, not on the first attempt: {refused:?}"
+        );
+        assert!(
+            refused < Duration::from_secs(5),
+            "the retry is bounded by its count, not by the lookup bound: {refused:?}"
+        );
+        drop(hold);
+        let resolved = match resolve_command_bounded(&argv, bound) {
+            Ok(resolved) => resolved,
+            Err(e) => panic!("the freed program must resolve: {e}"),
+        };
+        assert_eq!(resolved.bytes(), b"busy-secret");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #530: the provider's retry gate reads the lookup's own bound.
+    /// Without the deadline a permanently busy program would spend the
+    /// whole retry count (250 ms); under a 60 ms bound the refusal has
+    /// to arrive well inside that.
+    #[test]
+    fn a_busy_command_provider_is_refused_inside_the_lookup_bound() {
+        use crate::spawn_retry::{ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, hold_program_busy};
+        let dir = std::env::temp_dir().join(format!("cred-etxtbsy-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = dir.join("provider.sh");
+        std::fs::write(&provider, "#!/bin/sh\nprintf busy-secret\n").unwrap();
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(_hold) = hold_program_busy(&provider) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let err = match resolve_command_bounded(
+            &[provider.display().to_string()],
+            Duration::from_millis(60),
+        ) {
+            Ok(_) => panic!("a program held open for writing cannot start"),
+            Err(e) => e,
+        };
+        let refused = started.elapsed();
+        assert_eq!(err.class, "credential.unresolvable");
+        assert!(
+            refused < ETXTBSY_RETRIES * ETXTBSY_RETRY_DELAY,
+            "the retry stopped at the lookup bound, not at the retry count: {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use workloop_core::domain::{VerificationOutcome, canonical_json, sha256_hex};
 use workloop_core::ports::WorkerEnv;
 
+use crate::spawn_retry::spawn_with_retry;
+
 pub enum VerificationRun {
     Finished(std::process::ExitStatus),
     TimedOut,
@@ -55,7 +57,11 @@ pub fn run_verification_command(
         Ok(f) => f,
         Err(e) => return VerificationRun::SpawnFailed(e),
     };
-    let mut child = match Command::new(program)
+    // Anchored before the spawn: a retried `ETXTBSY` spends the
+    // runner's own wall clock.
+    let deadline = Instant::now() + timeout;
+    let mut command = Command::new(program);
+    command
         .args(&argv[1..])
         .current_dir(cwd)
         .env_clear()
@@ -65,13 +71,11 @@ pub fn run_verification_command(
         // Own process group so a timeout kill reaches grandchildren
         // the runner spawned — the same containment the supervisor's
         // own spawn applies.
-        .process_group(0)
-        .spawn()
-    {
+        .process_group(0);
+    let mut child = match spawn_with_retry(&mut command, Some(deadline)) {
         Ok(child) => child,
         Err(e) => return VerificationRun::SpawnFailed(e),
     };
-    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return VerificationRun::Finished(status),
@@ -202,4 +206,48 @@ fn collect_path_manifest(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::spawn_retry::{ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, hold_program_busy};
+
+    /// #530: the runner's retry gate reads the runner's own wall
+    /// clock. Without the deadline a permanently busy program would
+    /// spend the whole retry count (250 ms); under a 60 ms timeout the
+    /// refusal has to arrive well inside that.
+    #[test]
+    fn a_busy_verification_program_is_refused_inside_the_timeout() {
+        let dir = std::env::temp_dir().join(format!("verify-cmd-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("verify.sh");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(_hold) = hold_program_busy(&program) else {
+            return;
+        };
+        let started = Instant::now();
+        let run = run_verification_command(
+            &[program.display().to_string()],
+            &dir,
+            &dir.join("verify.log"),
+            &WorkerEnv::default(),
+            Duration::from_millis(60),
+        );
+        let refused = started.elapsed();
+        match run {
+            VerificationRun::SpawnFailed(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ETXTBSY));
+            }
+            _ => panic!("a program held open for writing cannot start"),
+        }
+        assert!(
+            refused < ETXTBSY_RETRIES * ETXTBSY_RETRY_DELAY,
+            "the retry stopped at the runner's timeout, not at the retry count: {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

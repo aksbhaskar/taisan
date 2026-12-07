@@ -29,6 +29,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::spawn_retry::spawn_with_retry;
+
 /// The loopback endpoint the in-sandbox relay binds. Every sandbox
 /// has its own network namespace, so one fixed port cannot collide.
 pub const RELAY_LISTEN: &str = "127.0.0.1:18080";
@@ -447,13 +449,15 @@ pub fn relay_main(proxy_sock: &Path, listen: &str, command: &[String]) -> i32 {
             std::thread::spawn(move || relay_conn(tcp, &sock));
         }
     });
-    match std::process::Command::new(program)
+    let mut child = std::process::Command::new(program);
+    child
         .args(&command[1..])
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::inherit());
+    // The relay has no wall-clock bound of its own: the retry count
+    // alone bounds the wait on a transiently busy program.
+    match spawn_with_retry(&mut child, None) {
         Ok(mut child) => match child.wait() {
             Ok(status) => status.code().unwrap_or(1),
             Err(_) => 1,

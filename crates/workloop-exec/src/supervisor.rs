@@ -11,7 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
 use workloop_core::observation::{
@@ -37,6 +37,7 @@ use crate::boundary::{BoundaryGrant, RuntimeBoundary};
 use crate::containment::{self, Gate, MountPlan};
 use crate::isolation;
 use crate::request_v2::V2Dispatch;
+use crate::spawn_retry::spawn_with_retry;
 
 /// How long an unidentified launch must stay unexplained — no found
 /// writer and no unexplained child — before its absence is reported.
@@ -804,7 +805,9 @@ impl PosixProcessControl {
         let mut cmd = Command::new(program);
         cmd.args(&argv[1..]).current_dir(cwd).process_group(0);
         apply_worker_env(&mut cmd, env);
-        let child = cmd.spawn().map_err(|e| SpawnError::Refused {
+        // A launch carries no wall-clock bound of its own: the retry
+        // count alone bounds the wait on a transiently busy program.
+        let child = spawn_with_retry(&mut cmd, None).map_err(|e| SpawnError::Refused {
             reason: format!("spawn {program}: {e}"),
         })?;
         let pid = child.id() as i32;
@@ -1116,9 +1119,13 @@ impl ProcessControlPort for PosixProcessControl {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         apply_worker_env(&mut cmd, env);
-        let mut child = cmd.spawn().map_err(|e| SpawnError::Refused {
-            reason: format!("spawn {program}: {e}"),
-        })?;
+        // The bound is anchored before the spawn so a retried
+        // `ETXTBSY` spends the probe's own budget, never extends it.
+        let deadline = Instant::now() + timeout;
+        let mut child =
+            spawn_with_retry(&mut cmd, Some(deadline)).map_err(|e| SpawnError::Refused {
+                reason: format!("spawn {program}: {e}"),
+            })?;
         let pid = child.id() as i32;
         // Record the leader's `pid + lstart` while the pid is provably
         // still ours — the handle is held, so it cannot have been
@@ -1143,7 +1150,7 @@ impl ProcessControlPort for PosixProcessControl {
         std::thread::spawn(move || {
             let _ = sender.send(child.wait_with_output());
         });
-        match receiver.recv_timeout(timeout) {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(output)) => Ok(ProbeOutcome::Exited {
                 stdout: output.stdout,
                 success: output.status.success(),
@@ -7467,6 +7474,42 @@ mod tests {
             "a same-group straggler must be killed with the probe leader"
         );
         let _ = std::fs::remove_file(&marker);
+    }
+
+    /// #530: the probe's retry gate reads the probe's own bound. A
+    /// program held open for writing refuses every execve, so a call
+    /// site that passed no deadline would spend the whole retry count
+    /// (250 ms) before refusing; under a 60 ms bound the refusal has
+    /// to arrive well inside that.
+    #[test]
+    fn a_busy_probe_program_is_refused_inside_the_probe_bound() {
+        use crate::spawn_retry::{ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, hold_program_busy};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("workloop-probe-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("probe.sh");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(_hold) = hold_program_busy(&program) else {
+            return;
+        };
+        let started = Instant::now();
+        let outcome = PosixProcessControl.run_probe(
+            &[program.display().to_string()],
+            &dir,
+            &WorkerEnv::default(),
+            Duration::from_millis(60),
+        );
+        let refused = started.elapsed();
+        assert!(
+            matches!(outcome, Err(SpawnError::Refused { .. })),
+            "a busy program is a spawn refusal: {outcome:?}"
+        );
+        assert!(
+            refused < ETXTBSY_RETRIES * ETXTBSY_RETRY_DELAY,
+            "the retry stopped at the probe bound, not at the retry count: {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `spawn` forks on the process-lifetime launcher thread, never on
