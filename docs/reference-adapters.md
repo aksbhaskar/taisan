@@ -258,7 +258,8 @@ session handle.
   report — a malformed member or missing block is a typed `failed`
   report, never a silently dropped member and never an empty success.
   A completed `invariant_check` pass reports `negative` when any
-  member verdicts `violates`, `inconclusive` when any verdicts
+  member verdicts `violates` — the violation claim wins over any
+  `inconclusive` member — `inconclusive` when any verdicts
   `inconclusive` (a completed-but-unproven assessment — never
   `success`, never `failed`), and `success` only when every member
   conforms.
