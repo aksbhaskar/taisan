@@ -29,7 +29,7 @@ use workloop_core::executor::{
     ExecutorCollectionRecord, ExecutorCollectionState, ExecutorCommandV1, ExecutorIdentity,
     ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, ExecutorTransferV1, HandoffArtifact,
     HandoffRepository, OperationKind, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1, TransferItemV1,
-    collection_digest, item_content_digest,
+    VerificationRunRecord, collection_digest, item_content_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
@@ -4378,6 +4378,124 @@ fn a_finished_collect_reclaims_its_scratch_trees() {
     assert_eq!(
         report_classifications(&rig.store, &seeded.execution_id),
         vec!["Success".to_string()]
+    );
+}
+
+/// A remote-verification chunked pull journals into the same
+/// `remote-collect-transfer` container the sweep owns, keyed by
+/// verification id — the keep set covers every non-terminal run on an
+/// open handoff, so a reconcile pass never reclaims an in-flight
+/// pull's staged prefix mid-resume (#658).
+#[test]
+fn a_live_verify_pull_journal_survives_the_collect_sweep() {
+    let rig = rig("verify-journal-sweep");
+    let (driver, _factory) = ScriptedFactory::up_collect_chunked(vec![]);
+    let artifact_id = "inv-verify/artifact.json".to_string();
+    let verification_id = format!("verify/{artifact_id}");
+    let verify_run = |phase: &str, seq: i64| VerificationRunRecord {
+        verification_id: verification_id.clone(),
+        artifact_id: artifact_id.clone(),
+        endpoint_id: "exec-a".into(),
+        bound_incarnation_id: INCARNATION.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW + 3600,
+        phase: phase.into(),
+        stop_intent: true,
+        collection_body: None,
+        collection_digest: None,
+        detail: Some(r#"{"collect_pull":true}"#.into()),
+        updated_seq: seq,
+    };
+    let (work_id, execution_id, request_id) = admit(&rig.store, "verify-journal");
+    let run_seq = rig
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-verify".into()),
+                    request_id: request_id.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            let handoff_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: artifact_id.clone(),
+                    invocation_id: InvocationId("inv-verify".into()),
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: execution_id.clone(),
+                    base: "b".repeat(40),
+                    produced: Some("p".repeat(40)),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Imported,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: handoff_seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: verify_run("stopping", seq),
+                expected_seq: 0,
+            })?;
+            Ok(seq)
+        })
+        .unwrap();
+    // The staged prefix a faulted pass journaled — the resume depends
+    // on it outliving any reconcile pass while the run stays open.
+    let journal = rig
+        .scratch
+        .join("remote-collect-transfer")
+        .join(workloop_exec::isolation::sanitize_key(&verification_id));
+    std::fs::create_dir_all(journal.join("items")).unwrap();
+    let drive = || {
+        drive_remote(
+            &rig.store,
+            &config(),
+            driver.as_ref(),
+            &sweep_env(&rig),
+            None,
+            NOW,
+        )
+        .unwrap();
+    };
+    drive();
+    drive();
+    assert!(
+        journal.is_dir(),
+        "an in-flight verify pull's journal survives the reconcile sweep"
+    );
+    // The run's terminal row releases the staging — the next pass
+    // reclaims it under the same lifecycle a finished request gets.
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: verify_run("acknowledged", seq),
+                expected_seq: run_seq,
+            })
+        })
+        .unwrap();
+    drive();
+    assert!(
+        !journal.exists(),
+        "a terminal run's journal is reclaimed on the next pass"
     );
 }
 

@@ -20,12 +20,11 @@ use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, Comman
 use workloop_core::domain::*;
 use workloop_core::executor::{
     CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorChunkV1, ExecutorCommandV1, ExecutorIdentity,
-    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository,
-    OperationKind, TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord,
-    VerifyCommandEvidence, VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1,
-    collection_digest, input_transfer_id, item_content_digest, output_transfer_id,
-    request_collection_id, verify_argv_digest, verify_command_set_digest,
-    verify_environment_digest, verify_result_set_digest,
+    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, OperationKind,
+    TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord, VerifyCommandEvidence,
+    VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1, collection_digest, input_transfer_id,
+    item_content_digest, output_transfer_id, request_collection_id, verify_argv_digest,
+    verify_command_set_digest, verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
@@ -2040,6 +2039,63 @@ fn a_limit_exceeded_collect_without_the_capability_refuses() {
         .filter(|c| c.operation_kind == OperationKind::Collect)
         .count();
     assert_eq!(collects, 1, "only the bare probe ran");
+}
+
+#[test]
+fn a_resumed_collect_pull_never_mints_on_a_non_capable_session() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("collect-pull-nocap", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // A pull recorded in flight under a session that declared
+    // `chunked_collect`: the row resumes straight into the pull on
+    // the next pass, skipping the bare probe — the live session's
+    // capability set is what licenses `transfer` members, never the
+    // recording session's (#650 honesty rule, #658 verify pull).
+    let run = VerificationRunRecord {
+        verification_id: verification_id.clone(),
+        artifact_id: aid.clone(),
+        endpoint_id: EXECUTOR.into(),
+        bound_incarnation_id: INCARNATION.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW + 3600,
+        phase: "stopping".into(),
+        stop_intent: true,
+        collection_body: None,
+        collection_digest: None,
+        detail: Some(json!({"stop_receipt": "d".repeat(64), "collect_pull": true}).to_string()),
+        updated_seq: 0,
+    };
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = run.clone();
+            row.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // `chunked_prepare` declared but `chunked_collect` absent — the
+    // resume mints no leg at all; the pull waits for a session that
+    // can serve it, bounded by the run's deadline.
+    let (driver, factory) =
+        ScriptedFactory::capable(vec![], vec!["artifact_verification", "chunked_prepare"]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert!(
+        factory.sent().is_empty(),
+        "a non-capable session sees no transfer legs: {:?}",
+        factory.sent()
+    );
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
 }
 
 #[test]

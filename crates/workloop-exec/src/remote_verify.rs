@@ -422,7 +422,7 @@ pub fn drive(
     )
 }
 
-fn is_terminal(phase: &str) -> bool {
+pub(crate) fn is_terminal(phase: &str) -> bool {
     matches!(phase, "refused" | "lost" | "acknowledged")
 }
 
@@ -1657,6 +1657,20 @@ fn drive_collect_pull(
     fields: &ExecutorBindingFields,
     now_unix_seconds: i64,
 ) -> Result<CollectLeg, HandoffError> {
+    // Capability honesty is per session, not per pull (#650): both
+    // entries into a recorded pull — the persisted `collect_pull`
+    // resume and the faulted bare probe's fallback — re-check the
+    // live session before any leg mints, so a session that does not
+    // declare `chunked_collect` never sees a `transfer` member. The
+    // pull stays open: a later capable session resumes it from the
+    // journaled position, and the run's deadline bounds the wait.
+    if !transport
+        .capabilities()
+        .iter()
+        .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+    {
+        return Ok(CollectLeg::Pending);
+    }
     let store_root = remote
         .scratch_root
         .join("remote-collect-transfer")
