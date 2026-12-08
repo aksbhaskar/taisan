@@ -2083,6 +2083,19 @@ fn paused_exhaustion_effects(
     let Some(limit) = execution.budget_exhaustion(&InvocationRole::Coding) else {
         return Ok(None);
     };
+    paused_limit_effects(tx, work, execution, limit, now_unix_seconds).map(Some)
+}
+
+/// The terminal commit for a `paused` Execution that exhausted `limit`:
+/// `failed` recording the limit, the pause closed, pending intents
+/// retired, and the write-resource reservation released.
+fn paused_limit_effects(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    limit: BudgetLimit,
+    now_unix_seconds: i64,
+) -> Result<(Vec<Effect>, EventSequence, u64), StoreError> {
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Failed;
@@ -2125,7 +2138,7 @@ fn paused_exhaustion_effects(
     effects.push(Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     });
-    Ok(Some((effects, seq, next_version)))
+    Ok((effects, seq, next_version))
 }
 
 /// Whether the current diff target's latest sealed round carries a
@@ -8607,10 +8620,7 @@ fn sweep_one(
                     return Ok(SweepOutcome::TerminalFailure);
                 }
             }
-            let over_runtime = execution.started_unix_seconds.is_some_and(|s| {
-                now_unix_seconds - s > execution.budget.runtime_limit_seconds as i64
-            });
-            if over_runtime {
+            if execution.over_runtime(now_unix_seconds) {
                 let mut next = execution.clone();
                 next.state = ExecutionState::Stopping;
                 next.desired_action = Some(DesiredAction::Fail);
@@ -8625,6 +8635,32 @@ fn sweep_one(
         ExecutionState::Queued => {
             // An absolute deadline would be checked here; v0.1 has
             // none configured. Queue time never consumes runtime.
+        }
+        ExecutionState::Paused => {
+            // The runtime deadline is absolute: paused wall time counts
+            // against it, and past it no dispatch can admit, so the
+            // Execution settles instead of parking. The pause already
+            // proves no writer can act; only an outstanding host write
+            // defers the terminal commit.
+            if execution.over_runtime(now_unix_seconds)
+                && let Some(work) = tx.work(&execution.work_id)?
+            {
+                let limit = BudgetLimit::Runtime;
+                if defer_terminal_while_outstanding(
+                    tx,
+                    &work.id,
+                    &execution.id,
+                    limit.terminal_code(),
+                )? {
+                    return Ok(SweepOutcome::Unchanged);
+                }
+                let (effects, _seq, _version) =
+                    paused_limit_effects(tx, &work, &execution, limit, now_unix_seconds)?;
+                for effect in &effects {
+                    tx.apply(effect)?;
+                }
+                return Ok(SweepOutcome::TerminalFailure);
+            }
         }
         _ => {}
     }

@@ -7287,6 +7287,176 @@ fn sweep_bounds_precede_completion_reassessment() {
     assert_eq!(e.desired_action, Some(DesiredAction::Fail));
 }
 
+/// Admit a submitted Execution at `NOW` (anchoring its runtime budget)
+/// and park it `paused` with its slot released and reservations held.
+fn admit_then_pause(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    force_state(store, &e1, ExecutionState::Paused);
+    apply_effects(
+        store,
+        &[Effect::ReleaseSlot {
+            execution_id: e1.clone(),
+        }],
+    );
+    (work_id, e1)
+}
+
+/// #581: the runtime deadline is absolute, so a `paused` Execution
+/// past `started + runtime_limit_seconds` settles `failed` with the
+/// runtime-budget code instead of parking; up to the deadline the
+/// sweep leaves it alone.
+#[test]
+fn sweep_fails_a_paused_execution_past_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr1");
+    assert_eq!(read_execution(&store, &e1).started_unix_seconds, Some(NOW));
+    let held = store.transact(|tx| tx.reservations()).unwrap().len();
+    assert!(held > 0, "the pause retains the reservation");
+
+    let at_deadline = NOW + 6 * 3600;
+    let report = sweep(&store, &config(), at_deadline).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "within budget: untouched");
+    assert!(e.terminal_code.is_none() && e.outcome.is_none());
+    assert_eq!(store.transact(|tx| tx.reservations()).unwrap().len(), held);
+
+    let report = sweep(&store, &config(), at_deadline + 1).unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    assert_eq!(report.stops_recorded, 0, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    let outcome = e.outcome.expect("terminal code plus recorded Outcome");
+    assert_eq!(outcome.code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "the terminal commit releases the write-resource reservation"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.nonterminal_executions())
+            .unwrap()
+            .iter()
+            .all(|e| e.work_id != work_id),
+        "nothing is left parked"
+    );
+}
+
+/// #581: a within-budget `paused` Execution survives the sweep and
+/// `resume` requeues it exactly as before.
+#[test]
+fn sweep_leaves_a_within_budget_paused_execution_resumable() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr2");
+    let before = serde_json::to_value(read_execution(&store, &e1)).unwrap();
+
+    let report = sweep(&store, &config(), NOW + 3600).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(
+        serde_json::to_value(read_execution(&store, &e1)).unwrap(),
+        before
+    );
+
+    let resume = req(
+        "pr2-resume",
+        CommandBody::Resume {
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    let d = handle_command(&store, &config(), &resume, NOW + 3600).unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.started_unix_seconds, Some(NOW), "the anchor is kept");
+}
+
+/// #581: an outstanding host write defers the paused runtime settle
+/// the same way it defers every other terminal outcome, and the next
+/// sweep after reconciliation records the failure.
+#[test]
+fn sweep_defers_the_paused_runtime_failure_while_a_host_write_is_outstanding() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr3");
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-paused-runtime".into(),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("artifact-digest"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Pending,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+
+    let over = NOW + 6 * 3600 + 1;
+    let report = sweep(&store, &config(), over).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert!(e.terminal_code.is_none());
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e1
+                && d.reason == "outbox_reconciliation"
+                && d.diagnostic.contains("runtime_budget_exhausted")),
+        "the stall names the deferred terminal code"
+    );
+    assert!(
+        !store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "a deferred settle releases nothing"
+    );
+
+    apply_effects(
+        &store,
+        &[Effect::UpdateHostActionIntent {
+            action_id: "act-paused-runtime".into(),
+            status: HostActionStatus::Applied,
+            authenticated_actor: Some(publisher()),
+            effects: vec![],
+        }],
+    );
+    let report = sweep(&store, &config(), over).unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e1),
+        "the settled Execution carries no stall explanation"
+    );
+    assert!(store.transact(|tx| tx.reservations()).unwrap().is_empty());
+}
+
 /// A store wrapper that fails exactly ONE `transact` call — the Nth —
 /// so a test can inject a per-item store conflict at a precise sweep
 /// boundary (the same harness shape contract_queries.rs uses).
