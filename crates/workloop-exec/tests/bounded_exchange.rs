@@ -474,6 +474,14 @@ fn live_group_member_count(pgid: i32) -> usize {
         .args(["-axo", "pgid=,stat="])
         .output()
         .expect("ps runs");
+    // A failed lookup prints a partial or empty table, which would
+    // read as an empty group and pass the teardown check vacuously.
+    assert!(
+        out.status.success(),
+        "ps failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
