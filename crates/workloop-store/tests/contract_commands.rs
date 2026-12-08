@@ -7380,6 +7380,108 @@ fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     assert_eq!(e.started_unix_seconds, Some(NOW), "the anchor is kept");
 }
 
+/// The deadline binds every way out of `paused`, not only the sweep: a
+/// `resume` arriving past it settles `failed` instead of requeueing.
+#[test]
+fn resume_fails_a_paused_execution_past_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr4");
+    let past = NOW + config().budget.runtime_limit_seconds as i64 + 1;
+
+    let resume = req(
+        "pr4-resume",
+        CommandBody::Resume {
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    let d = handle_command(&store, &config(), &resume, past).unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "the terminal settlement releases the reservation"
+    );
+}
+
+/// A scheduled requeue firing past the deadline settles the same way.
+#[test]
+fn recovery_requeue_fails_a_paused_execution_past_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr5");
+    // Record the pause instant so the wait is charged as human-decision
+    // time and the Work-wide time ceiling stays out of the way.
+    let mut paused = read_execution(&store, &e1);
+    paused.paused_since_unix_seconds = Some(NOW);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: paused,
+            expected_state: ExecutionState::Paused,
+        }],
+    );
+    apply_effects(
+        &store,
+        &[Effect::InsertRecoveryIntent {
+            intent: RecoveryIntent {
+                intent_id: "ri-pr5".into(),
+                work_id: work_id.clone(),
+                execution_id: Some(e1.clone()),
+                kind: "requeue".into(),
+                due_at_unix_seconds: 0,
+                generation: 0,
+                evidence_basis: "test".into(),
+                state: RecoveryIntentState::Pending,
+                retirement_reason: None,
+                retirement_generation: None,
+                scheduled_seq: 0,
+            },
+        }],
+    );
+
+    fire_due_recovery(
+        &store,
+        NOW + config().budget.runtime_limit_seconds as i64 + 1,
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(store.transact(|tx| tx.reservations()).unwrap().is_empty());
+}
+
+/// An Execution resumed inside its budget can cross the deadline while
+/// `queued`; admission then refuses the dispatch and records the failure
+/// rather than launching a writer the sweep would have to stop.
+#[test]
+fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr6");
+    let deadline = NOW + config().budget.runtime_limit_seconds as i64;
+    let resume = req(
+        "pr6-resume",
+        CommandBody::Resume {
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, deadline).unwrap());
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, deadline + 1)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
 /// #581: an outstanding host write defers the paused runtime settle
 /// the same way it defers every other terminal outcome, and the next
 /// sweep after reconciliation records the failure.
